@@ -246,7 +246,7 @@ test("every route's 402 header names the receipt in one line (the full schema is
 test("payee delegations in the registration file: ERC-8478 version 2, signed by the agent wallet for agent #97520 on this origin, at most 90 days", async () => {
   const { recoverTypedDataAddress } = await import("viem");
   const payees = agentRegistration("https://presign-guard.fizzl.eu").services.find((x) => x.name === "x402").payees;
-  assert.deepEqual(payees.map((p) => p.network.split(":")[0]), ["solana", "xrpl", "xrpl", "algorand", "stellar", "near"]); // the second XRPL one for XRP (RLUSD first); $AFUEL is signed again when its option is back in the 402
+  assert.deepEqual(payees.map((p) => p.network.split(":")[0]), ["solana", "xrpl", "xrpl", "algorand", "stellar", "solana", "near"]); // the second XRPL one for XRP (RLUSD first), the second Solana one for $AFUEL (signed again 1 Dec 2026)
   const types = { PayeeDelegation: [["chainId", "uint256"], ["registry", "address"], ["agentId", "uint256"], ["agentWallet", "address"], ["walletSetAt", "uint64"], ["network", "string"], ["payTo", "string"], ["asset", "string"], ["origin", "string"], ["validAfter", "uint64"], ["validUntil", "uint64"], ["nonce", "bytes32"]].map(([name, type]) => ({ name, type })) };
   for (const p of payees) {
     const m = p.delegation.message;
