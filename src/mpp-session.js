@@ -161,8 +161,12 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
     }
     return settled;
   }
-  const timer = setInterval(() => { sweep().catch(() => {}); }, SWEEP_MS);
-  timer.unref?.();
+  // BACKGROUND_JOBS=off (a second copy of the service, such as the old host while moving): no sweep here, so two copies
+  // don't both settle the same channel.
+  if (process.env.BACKGROUND_JOBS !== "off") {
+    const timer = setInterval(() => { sweep().catch(() => {}); }, SWEEP_MS);
+    timer.unref?.();
+  }
 
   return { middleware, challengeHeader, routeOf, sweep, offer, operator: account.address, recipient, chainId, currency: known.currency };
 }
