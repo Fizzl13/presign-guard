@@ -279,3 +279,15 @@ test("A2A agent card: every paid route as a skill, the free quick check, openapi
   const { describePresignCall } = await import("../src/usage.js");
   assert.deepEqual(describePresignCall({ method: "GET", path: "/.well-known/agent-card.json", query: {}, get: () => undefined }, { statusCode: 200 }, {}), { route: "agent card", via: "discovery", input: {}, result: { status: 200 } });
 });
+
+test("poppy.json: signed-out Personal Agent Protocol 1.0 document naming the serving host and the APIs", async () => {
+  const { presignPoppy, servingHost } = await import("../src/poppy.js");
+  const doc = presignPoppy("Presign-Guard.fizzl.eu:443", "https://presign-guard.fizzl.eu", "https://presign-guard.fizzl.eu/media/icon.png");
+  assert.equal(doc.protocol_version, "1.0");
+  assert.deepEqual(doc.organization, { name: "Presign Guard", domain: "presign-guard.fizzl.eu", logo_uri: "https://presign-guard.fizzl.eu/media/icon.png" });
+  assert.deepEqual(doc.apis.map((a) => [a.type, a.url]), [["openapi", "https://presign-guard.fizzl.eu/openapi.json"], ["mcp", "https://presign-guard.fizzl.eu/mcp"]]);
+  assert.equal(doc.auth, undefined, "signed out only");
+  assert.equal(presignPoppy("presign-guard.onrender.com", "https://presign-guard.fizzl.eu").organization.domain, "presign-guard.onrender.com", "the host that served it (spec 3.1)");
+  assert.equal(servingHost("evil/x"), null);
+  assert.equal(presignPoppy("evil/x", "https://presign-guard.fizzl.eu").organization.domain, "presign-guard.fizzl.eu");
+});
