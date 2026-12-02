@@ -46,7 +46,7 @@ test("withAfuel is a no-op unless AFUEL_PAYMENTS=on", () => {
   assert.equal(createAfuel({ env: {} }).withAfuel(routes), routes);
 });
 
-async function paywalled(afuel, { pay = null } = {}) {
+async function paywalled(afuel, { pay = null, request = {} } = {}) {
   const seen = [];
   const facilitatorUrl = await listen(async (req, res) => {
     res.setHeader("content-type", "application/json");
@@ -81,9 +81,11 @@ async function paywalled(afuel, { pay = null } = {}) {
   app.use(paymentMiddleware(routes, resourceServer));
   app.get("/paid", (_req, res) => res.json({ ok: true }));
   const base = await listen(app);
-  const res = await fetch(`${base}/paid`);
+  const res = await fetch(`${base}/paid${request.query ?? ""}`, { headers: request.headers ?? {} });
   assert.equal(res.status, 402);
-  const accepts = JSON.parse(Buffer.from(res.headers.get("payment-required"), "base64").toString("utf8")).accepts;
+  const required = JSON.parse(Buffer.from(res.headers.get("payment-required"), "base64").toString("utf8"));
+  const accepts = required.accepts;
+  accepts.required = required;
   if (!pay) return accepts;
   const accepted = pay(accepts);
   const paid = await fetch(`${base}/paid`, { headers: { "payment-signature": Buffer.from(JSON.stringify({ x402Version: 2, accepted, payload: { transaction: "AAAA" } })).toString("base64") } });
@@ -141,4 +143,25 @@ test("a payment in AFUEL is verified and settled against the AFUEL option", asyn
   assert.equal(verify.body.paymentRequirements.asset, AFUEL_MINT);
   assert.equal(verify.body.paymentRequirements.amount, "375000000");
   assert.ok(seen.some((s) => s.path.endsWith("/settle")));
+});
+
+test("AFUEL goes first only when the caller asks for it, and the 402 says how and where to buy it", async () => {
+  const afuel = createAfuel({ env: { AFUEL_PAYMENTS: "on" } });
+  afuel.setPriceForTest(0.00002);
+  const plain = await paywalled(afuel);
+  assert.notEqual(plain[0].asset, AFUEL_MINT);
+  assert.match(plain.required.resource.description, /X-Pay-With: AFUEL/);
+  assert.match(plain.required.resource.description, new RegExp(`https://pump\\.fun/coin/${AFUEL_MINT}`));
+  const byHeader = await paywalled(afuel, { request: { headers: { "X-Pay-With": "AFUEL" } } });
+  assert.equal(byHeader[0].asset, AFUEL_MINT);
+  assert.deepEqual(byHeader.map((a) => a.asset).sort(), plain.map((a) => a.asset).sort());
+  const byQuery = await paywalled(afuel, { request: { query: "?payWith=afuel" } });
+  assert.equal(byQuery[0].asset, AFUEL_MINT);
+});
+
+test("without an AFUEL price the 402 has no AFUEL hint", async () => {
+  const afuel = createAfuel({ env: { AFUEL_PAYMENTS: "on" }, fetchImpl: async () => { throw new Error("offline"); } });
+  const accepts = await paywalled(afuel, { request: { headers: { "X-Pay-With": "AFUEL" } } });
+  assert.ok(!accepts.some((a) => a.asset === AFUEL_MINT));
+  assert.doesNotMatch(accepts.required.resource.description ?? "", /AFUEL/);
 });

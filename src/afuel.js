@@ -35,6 +35,13 @@ export function usdOf(price) {
   return m ? Number(m[1]) : null;
 }
 
+/** True when the request asks to pay in AFUEL: header X-Pay-With: AFUEL or query ?payWith=afuel. */
+function asksForAfuel(context) {
+  const adapter = context?.adapter;
+  const values = [adapter?.getHeader?.("x-pay-with"), adapter?.getQueryParam?.("payWith")];
+  return values.some((v) => String(Array.isArray(v) ? v[0] : (v ?? "")).trim().toLowerCase() === "afuel");
+}
+
 /** AFUEL base units for a dollar price at a given AFUEL price in USD, after the discount; at least 1. */
 export function afuelAmount(usd, afuelUsd, discountPct) {
   const discounted = (usd * (100 - discountPct)) / 100;
@@ -158,19 +165,45 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
 
   // x402 builds accepts[] from every option and fails the whole 402 when one price can't be resolved; this
   // leaves the AFUEL options out (USDC stays) while there is no fresh AFUEL price.
+  //
+  // Most x402 clients pay with the first option they support without checking which asset they hold, so AFUEL is
+  // never first by default: a USDC-only agent would try AFUEL and fail. A caller that asks for it (X-Pay-With: AFUEL
+  // or ?payWith=afuel) gets the AFUEL options first. Every 402 that offers AFUEL says how, and where to buy it.
   function attach(resourceServer) {
     if (!enabled) return resourceServer;
     const build = resourceServer.buildPaymentRequirementsFromOptions.bind(resourceServer);
     resourceServer.buildPaymentRequirementsFromOptions = async (options, context) => {
       const kept = [];
+      const afuelFirst = [];
+      const wantsAfuel = asksForAfuel(context);
       for (const option of options) {
         if (!option?.[AFUEL_OPTION]) { kept.push(option); continue; }
         const price = await option[AFUEL_OPTION]();
-        if (price) kept.push({ scheme: option.scheme, network: option.network, payTo: option.payTo, price });
+        if (price) (wantsAfuel ? afuelFirst : kept).push({ scheme: option.scheme, network: option.network, payTo: option.payTo, price });
       }
-      return build(kept, context);
+      return build([...afuelFirst, ...kept], context);
     };
+    const respond = resourceServer.createPaymentRequiredResponse?.bind(resourceServer);
+    if (respond) {
+      resourceServer.createPaymentRequiredResponse = async (...args) => {
+        const response = await respond(...args);
+        if (response?.resource && (response.accepts ?? []).some((a) => a?.asset === mint)) {
+          response.resource = { ...response.resource, description: withHint(response.resource.description) };
+        }
+        return response;
+      };
+    }
     return resourceServer;
+  }
+
+  /** Where to buy AFUEL. */
+  const buyUrl = `https://pump.fun/coin/${mint}`;
+
+  /** The resource description plus how to pay in AFUEL and where to buy it. */
+  function withHint(description) {
+    const hint = `Pay in AFUEL for ${discountPct}% off: send X-Pay-With: AFUEL to get it as the first option. Buy AFUEL at ${buyUrl}`;
+    const base = String(description ?? "").trim();
+    return base ? `${base.replace(/[.\s]+$/, "")}. ${hint}` : hint;
   }
 
   return {
@@ -179,6 +212,8 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     discountPct,
     withAfuel,
     attach,
+    withHint,
+    buyUrl,
     ensurePrice,
     usdPrice,
     priceFor,
