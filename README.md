@@ -804,6 +804,8 @@ With XRPL on (mainnet, `XRPL_PAY_TO`), MPP also offers method `xrpl`, the charge
 
 `MPP_TEMPO_OPERATOR_KEY` (optional, with `MPP_TEMPO_RECIPIENT` and `CREDITS_REDIS_URL`) adds MPP sessions (intent `session`, mppx): the agent opens a payment channel on Tempo once and pays each call with a signed voucher, no transaction per call. The channel pays out to `MPP_TEMPO_RECIPIENT`; the key is a separate operator account that only settles and closes channels and pays the gas (a few dollars of USDC.e on Tempo is plenty). Channel state lives in Redis; spend is settled on-chain after $0.50 or 10 minutes. Since 5 Nov 2026 the session is not offered in the 402 or in `openapi.json` (its challenge took 0.8 KB of the response headers, and Node clients refuse 16 KB); `MPP_SESSION_OFFER=on` offers it again. A channel that is already open still pays and is still settled.
 
+`BACKGROUND_JOBS=off` (optional): the server answers requests but pings no search engine (IndexNow) and settles no MPP sessions. For a second copy of the service, such as the old host while moving to a new one (where it keeps redirecting its onrender.com address), so nothing runs twice. `TRUST_PROXY_HOPS` sets how many proxies in front append to `X-Forwarded-For` (default 3, measured on Render; 1 on Railway).
+
 `PAY_TO` must be an EVM address (`0x` + 40 hex characters). Surrounding spaces are trimmed; anything else stops the server at startup with a clear error, so a typo can't publish an unpayable 402.
 
 ## Data sources

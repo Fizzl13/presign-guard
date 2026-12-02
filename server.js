@@ -274,7 +274,8 @@ app.get("/", (_req, res) => res.json({
 // The videos come from jsDelivr (a free CDN for public GitHub repos), pinned to the deployed commit, so a view
 // (5–10 MB) costs no Render bandwidth. Served from here when the commit isn't known (a local run).
 const MEDIA_DIR = fileURLToPath(new URL("./public/media", import.meta.url));
-const MEDIA_COMMIT = /^[0-9a-f]{40}$/.test(process.env.RENDER_GIT_COMMIT ?? "") ? process.env.RENDER_GIT_COMMIT : null;
+const DEPLOYED_COMMIT = process.env.RENDER_GIT_COMMIT || process.env.RAILWAY_GIT_COMMIT_SHA || "";
+const MEDIA_COMMIT = /^[0-9a-f]{40}$/.test(DEPLOYED_COMMIT) ? DEPLOYED_COMMIT : null;
 app.get("/media/:file", (req, res, next) => {
   const file = req.params.file;
   if (!MEDIA_COMMIT || !/^[\w-]+\.mp4$/.test(file) || !existsSync(`${MEDIA_DIR}/${file}`)) return next();
@@ -437,6 +438,12 @@ errorReporter.installProcessHooks();
 
 app.listen(PORT, () => {
   console.log(`presign-guard on :${PORT} (${NETWORK}${MAINNET ? ", MAINNET" : ""})`);
+  // BACKGROUND_JOBS=off: a second copy (the old host while moving) answers requests but pings no one and settles no
+  // MPP sessions (src/mpp-session.js).
+  if (process.env.BACKGROUND_JOBS === "off") {
+    console.log("[jobs] BACKGROUND_JOBS=off: no IndexNow and no MPP session sweep in this copy");
+    return;
+  }
   // Tell Bing (and so ChatGPT search and Copilot) about the pages; on Render only.
   indexNow.scheduleIndexNow({ host: new URL(PUBLIC_URL).host, urls: SITEMAP_PATHS.map((p) => PUBLIC_URL + p) });
 });
