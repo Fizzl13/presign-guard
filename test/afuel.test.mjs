@@ -165,3 +165,13 @@ test("without an AFUEL price the 402 has no AFUEL hint", async () => {
   assert.ok(!accepts.some((a) => a.asset === AFUEL_MINT));
   assert.doesNotMatch(accepts.required.resource.description ?? "", /AFUEL/);
 });
+
+// x402-doctor#703: Coinbase's facilitator refuses a payment whose resource.description is over 500 characters.
+test("withHint keeps resource.description within CDP's 500 characters: full hint, short hint, or none", () => {
+  const afuel = createAfuel({ env: { AFUEL_PAYMENTS: "on" } });
+  afuel.setPriceForTest(0.00002);
+  assert.match(afuel.withHint("Short."), /pump\.fun/);
+  const mid = afuel.withHint("x".repeat(400));
+  assert.ok(mid.length <= 500 && /X-Pay-With: AFUEL\.$/.test(mid) && !mid.includes("pump.fun"));
+  assert.equal(afuel.withHint("y".repeat(480)), "y".repeat(480));
+});

@@ -36,6 +36,9 @@ export function usdOf(price) {
 }
 
 /** True when the request asks to pay in AFUEL: header X-Pay-With: AFUEL or query ?payWith=afuel. */
+/** The longest resource.description Coinbase's facilitator (CDP) accepts in a payment. */
+const DESCRIPTION_MAX = 500;
+
 function asksForAfuel(context) {
   const adapter = context?.adapter;
   const values = [adapter?.getHeader?.("x-pay-with"), adapter?.getQueryParam?.("payWith")];
@@ -200,10 +203,21 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   const buyUrl = `https://pump.fun/coin/${mint}`;
 
   /** The resource description plus how to pay in AFUEL and where to buy it. */
+  // Within the 500 characters Coinbase's facilitator (CDP) takes in a payment's resource.description: over it, CDP refuses
+  // the payment at verify ("must match one of [x402V2PaymentPayload ...]", HTTP 400) and the buyer gets a second 402.
+  // On 2-3 Dec 2026 the full hint did that to every Base payment to x402 Doctor (x402-doctor#703); /v1/check here was
+  // 635 characters. The full hint where it fits, else the short one without the buy link, else none.
   function withHint(description) {
-    const hint = `Pay in AFUEL for ${discountPct}% off: send X-Pay-With: AFUEL to get it as the first option. Buy AFUEL at ${buyUrl}`;
     const base = String(description ?? "").trim();
-    return base ? `${base.replace(/[.\s]+$/, "")}. ${hint}` : hint;
+    const hints = [
+      `Pay in AFUEL for ${discountPct}% off: send X-Pay-With: AFUEL to get it as the first option. Buy AFUEL at ${buyUrl}`,
+      `Pay in AFUEL for ${discountPct}% off: send X-Pay-With: AFUEL.`,
+    ];
+    for (const hint of hints) {
+      const text = base ? `${base.replace(/[.\s]+$/, "")}. ${hint}` : hint;
+      if ([...text].length <= DESCRIPTION_MAX) return text;
+    }
+    return base || hints[1];
   }
 
   return {
