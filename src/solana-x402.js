@@ -1,0 +1,144 @@
+// x402 on Solana, payer side: before an agent signs a Solana "exact" payment, does the transaction pay what the
+// seller's 402 asked, to whom it asked, and nothing else? Since x402 scheme_exact_svm §5 (@x402/svm 2.33.0, 1 Dec
+// 2026) one payment can also pay up to 8 split recipients (extra.splits), each a fixed amount, with payTo getting the
+// remainder. So every leg counts: payTo's remainder and each split, at its own associated token account, in the asset
+// asked. A transfer from the wallet to anyone else, or more than a leg asks, is red; a leg the transaction leaves
+// out (the facilitator then refuses it) or less than a leg asks is orange. Offline apart from deriving token accounts.
+import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
+const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const TOKEN_PROGRAMS = [TOKEN, TOKEN_2022];
+const ASSOCIATED_TOKEN = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+const V1_MAINNET = "solana";
+const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const AMOUNT = /^[1-9][0-9]*$/;
+const U64_MAX = (1n << 64n) - 1n;
+const MAX_SPLITS = 8;
+const MAX_SPLIT_MEMO_BYTES = 566;
+
+export class SolanaX402Error extends Error {
+  constructor(message) { super(message); this.status = 400; }
+}
+
+// The requirements the agent says it is paying ({ accepted: {...} } or the entry itself), kept as sent: splits are
+// judged against the reference rules in paymentLegs, so a seller's broken splits become a reason, not a 400.
+export function parseSolanaRequirements(raw) {
+  const a = raw && typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : raw;
+  if (!a || typeof a !== "object" || Array.isArray(a)) throw new SolanaX402Error("x402 must be the payment requirements you are paying: { accepted: { scheme, network, amount, asset, payTo, extra } }");
+  const amount = a.amount ?? a.maxAmountRequired;
+  if (typeof a.payTo !== "string" || !BASE58.test(a.payTo)) throw new SolanaX402Error("x402 payTo must be a Solana address");
+  if (typeof a.asset !== "string" || !BASE58.test(a.asset)) throw new SolanaX402Error("x402 asset must be the token's mint address");
+  if (amount === undefined || !AMOUNT.test(String(amount))) throw new SolanaX402Error("x402 amount must be a positive integer in the token's smallest unit");
+  return {
+    scheme: typeof a.scheme === "string" ? a.scheme.slice(0, 32) : undefined,
+    network: typeof a.network === "string" ? a.network.slice(0, 64) : undefined,
+    amount: String(amount),
+    asset: a.asset,
+    payTo: a.payTo,
+    extra: a.extra && typeof a.extra === "object" && !Array.isArray(a.extra) ? a.extra : {},
+  };
+}
+
+// The legs of the payment, as the reference implementation (parsePaymentLegs) reads them: payTo's remainder first,
+// then one per split. Returns { legs } or { error } when a split rule is broken (every facilitator refuses then).
+export function paymentLegs(x) {
+  const raw = x.extra.splits ?? [];
+  const fail = (error) => ({ error });
+  if (!Array.isArray(raw)) return fail("extra.splits must be an array");
+  if (raw.length > MAX_SPLITS) return fail(`extra.splits allows at most ${MAX_SPLITS}`);
+  const total = BigInt(x.amount);
+  if (total > U64_MAX) return fail("amount exceeds u64");
+  const seen = new Set([x.payTo]);
+  const legs = [];
+  let splitTotal = 0n;
+  for (const [i, s] of raw.entries()) {
+    const f = `extra.splits[${i}]`;
+    if (!s || typeof s !== "object") return fail(`${f} must be an object`);
+    if (typeof s.payTo !== "string" || !BASE58.test(s.payTo)) return fail(`${f}.payTo is not a valid address`);
+    if (seen.has(s.payTo)) return fail(`${f}.payTo duplicates another recipient`);
+    seen.add(s.payTo);
+    if (typeof s.amount !== "string" || !AMOUNT.test(s.amount) || BigInt(s.amount) > U64_MAX) return fail(`${f}.amount must be a positive integer string`);
+    if (s.memo !== undefined && (typeof s.memo !== "string" || Buffer.byteLength(s.memo, "utf8") > MAX_SPLIT_MEMO_BYTES)) return fail(`${f}.memo must be a string of at most ${MAX_SPLIT_MEMO_BYTES} bytes`);
+    splitTotal += BigInt(s.amount);
+    legs.push({ owner: s.payTo, amount: BigInt(s.amount), primary: false });
+  }
+  if (splitTotal >= total) return fail("the splits take the whole amount or more, so nothing is left for payTo");
+  return { legs: [{ owner: x.payTo, amount: total - splitTotal, primary: true }, ...legs] };
+}
+
+async function ata(owner, tokenProgram, mint) {
+  const enc = getAddressEncoder();
+  const [pda] = await getProgramDerivedAddress({ programAddress: address(ASSOCIATED_TOKEN), seeds: [enc.encode(address(owner)), enc.encode(address(tokenProgram)), enc.encode(address(mint))] });
+  return String(pda);
+}
+
+const u64 = (d, o) => (d.length >= o + 8 ? new DataView(d.buffer, d.byteOffset).getBigUint64(o, true) : null);
+
+// Token transfers the wallet (or an agent wallet it executes for) signs: Transfer and TransferChecked.
+function walletTransfers(req) {
+  const mine = new Set([req.wallet, ...(req.agentWallets ?? [])]);
+  const ixs = [...req.instructions, ...(req.agentExecutes ?? []).map((e) => e.inner).filter(Boolean)];
+  const out = [];
+  for (const ix of ixs) {
+    if (!TOKEN_PROGRAMS.includes(ix.program)) continue;
+    const op = ix.data?.[0];
+    if (op === 3 && mine.has(ix.accounts[2])) out.push({ program: ix.program, destination: ix.accounts[1], mint: null, amount: u64(ix.data, 1) });
+    if (op === 12 && mine.has(ix.accounts[3])) out.push({ program: ix.program, destination: ix.accounts[2], mint: ix.accounts[1], amount: u64(ix.data, 1) });
+  }
+  return out;
+}
+
+// Reasons for the x402 check of a Solana transaction: { code, severity, subject, details }.
+export async function solanaX402Reasons(req, x) {
+  const out = [];
+  const add = (code, severity, subject, details) => out.push({ code, severity, subject, details });
+  if (x.network && x.network !== SOLANA_MAINNET && x.network !== V1_MAINNET) {
+    add("X402_NETWORK_MISMATCH", "red", x.payTo, { reason: `the seller asked for ${x.network}; this is a Solana mainnet transaction` });
+  }
+  if (x.scheme && x.scheme !== "exact") add("X402_SCHEME_UNEXPECTED", "orange", x.payTo, { reason: `scheme "${x.scheme}"; only "exact" is checked leg by leg` });
+  const parsed = paymentLegs(x);
+  if (parsed.error) {
+    add("X402_SPLITS_INVALID", "orange", x.payTo, { reason: `the seller's splits break the x402 rules (${parsed.error}); every facilitator refuses this payment` });
+    return out;
+  }
+  const legs = parsed.legs;
+  const transfers = walletTransfers(req);
+  // Each leg's token account, for every token program the transaction uses (classic Token or Token-2022).
+  const programs = [...new Set(transfers.map((t) => t.program))];
+  const accountOf = new Map(); // token account -> leg
+  for (const leg of legs) for (const p of programs.length ? programs : [TOKEN]) accountOf.set(await ata(leg.owner, p, x.asset), leg);
+  const paid = new Map(); // leg -> amount
+  for (const t of transfers) {
+    if (t.mint && t.mint !== x.asset) {
+      add("X402_ASSET_MISMATCH", "red", t.destination, { reason: `pays mint ${t.mint}; the seller asked for ${x.asset}` });
+      continue;
+    }
+    const leg = accountOf.get(t.destination);
+    if (!leg) {
+      add("X402_RECIPIENT_MISMATCH", "red", t.destination, { reason: "pays a token account the seller's 402 doesn't name (neither payTo nor a split recipient)", amount: t.amount === null ? null : String(t.amount) });
+      continue;
+    }
+    paid.set(leg, (paid.get(leg) ?? 0n) + (t.amount ?? 0n));
+  }
+  for (const leg of legs) {
+    const got = paid.get(leg) ?? 0n;
+    const who = leg.primary ? "payTo" : "split recipient";
+    if (got > leg.amount) add("X402_AMOUNT_ABOVE_REQUIRED", "red", leg.owner, { reason: `pays the ${who} ${got}, more than the ${leg.amount} the seller asked`, required: String(leg.amount), paid: String(got) });
+    else if (got === 0n) add(leg.primary ? "X402_RECIPIENT_MISMATCH" : "X402_SPLIT_LEG_MISSING", leg.primary ? "red" : "orange", leg.owner, { reason: leg.primary ? "pays nothing to the seller's payTo" : `leaves out the split of ${leg.amount} the seller asked; the facilitator refuses the payment` });
+    else if (got < leg.amount) add("X402_AMOUNT_BELOW_REQUIRED", "orange", leg.owner, { reason: `pays the ${who} ${got}, less than the ${leg.amount} asked; the facilitator refuses it`, required: String(leg.amount), paid: String(got) });
+  }
+  const splits = legs.filter((l) => !l.primary);
+  if (splits.length) {
+    const total = BigInt(x.amount);
+    const toSplits = splits.reduce((s, l) => s + l.amount, 0n);
+    const recipients = legs.map((l) => ({ address: l.owner, amount: String(l.amount), payTo: l.primary }));
+    if (toSplits * 2n > total) add("X402_SPLIT_MAJORITY", "orange", x.payTo, { reason: `most of the payment (${toSplits} of ${total}) goes to split recipients, not to payTo; a check of payTo alone doesn't cover them`, recipients });
+    else add("X402_SPLITS", "info", x.payTo, { reason: `one payment to ${legs.length} recipients`, recipients });
+  }
+  if (!out.some((r) => r.severity === "red" || r.severity === "orange" && r.code !== "X402_SPLIT_MAJORITY" && r.code !== "X402_SCHEME_UNEXPECTED")) {
+    add("X402_REQUIREMENTS_MATCH", "info", x.payTo, { amount: x.amount, legs: legs.length });
+  }
+  return out;
+}
