@@ -58,6 +58,7 @@ import { decodeMessage, parseSignIn, siteOf } from "./message.js";
 import { createHistory, poisoningReasons, transferRecipients, knownLookalikeReasons } from "./poisoning.js";
 import { parseSolanaRequest, instructionReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients } from "./solana-tx.js";
 import { parseSolanaRequirements, solanaX402Reasons } from "./solana-x402.js";
+import { verifyPayeeName, ensReader } from "./payee-name.js";
 import { parseAlgorandRequest, algorandReasons, simulateAlgorand, algorandSimulationReasons, describeAlgorandTxn, ALGORAND_NETWORKS } from "./algorand-tx.js";
 import { xrplAccept } from "./xrpl-facilitator.js";
 import { algorandAccept } from "./algorand.js";
@@ -700,6 +701,10 @@ export function parseRequest(body) {
     const host = originHost(body.origin);
     if (host === undefined) throw new ValidationError("origin must be a URL or hostname");
     if (host) req.origin = host;
+    // The full origin (scheme, host, port) for ENS payee-name, which matches origins exactly; a bare hostname is https.
+    if (host) {
+      try { const raw = body.origin.trim(); req.originUrl = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).origin; } catch { /* host only */ }
+    }
   }
   // Optional: what the agent says this is for, in its own words ("swap 10 USDC for ETH on Uniswap"); Jev checks
   // that signing does that and nothing more (src/jev.js intentCheck).
@@ -726,7 +731,47 @@ export function parseRequest(body) {
     if (req.kind !== "transfer_authorization") throw new ValidationError("x402 applies to EIP-3009 payment signatures (TransferWithAuthorization)");
     try { req.x402 = parseRequirements(body.x402); } catch (err) { throw new ValidationError(err.message); }
   }
+  if (req.x402) req.x402PayeeName = parsePayeeName(body.x402);
   return req;
+}
+
+// ENS payee-name (src/payee-name.js): the 402's extensions["payee-name"], passed along with the requirements as
+// x402: { accepted, extensions }. Only the name is kept.
+function parsePayeeName(raw) {
+  const name = raw?.extensions?.["payee-name"]?.info?.name;
+  if (name === undefined) return null;
+  if (typeof name !== "string" || name.length < 1 || name.length > 255) throw new ValidationError("x402.extensions[\"payee-name\"].info.name must be an ENS name (up to 255 characters)");
+  return name;
+}
+
+let payeeNameReader = null;
+// Tests swap the ENS reader (no Ethereum calls); null restores the real one.
+export function setPayeeNameReader(reader) { payeeNameReader = reader; }
+
+// Reasons for an x402 payment whose 402 names an ENS name: does that name, set by its owner on Ethereum, list the site
+// the agent is on (origin) and the account this signature pays on that network? A name that never authorized the site
+// or the account is orange (the seller presents an identity that doesn't cover this payment); a lookup that fails is
+// info, never a warning.
+async function payeeNameReasons(req, network, payTo, add) {
+  const name = req.x402PayeeName;
+  if (!name) return;
+  if (!req.originUrl) { add("X402_PAYEE_NAME_NO_ORIGIN", "info", payTo, { name, reason: "the 402 names an ENS payee; pass origin (the site that asked for this payment) to check that the name lists it" }); return; }
+  if (!network) { add("X402_PAYEE_NAME_INCONCLUSIVE", "info", payTo, { name, reason: "no network in the requirements" }); return; }
+  let v;
+  try {
+    [v] = await verifyPayeeName({ accepts: [{ network, payTo }], extensions: { "payee-name": { info: { name } } } }, req.originUrl, payeeNameReader || ensReader());
+  } catch (err) {
+    add("X402_PAYEE_NAME_INCONCLUSIVE", "info", payTo, { name, reason: String(err?.message || err).slice(0, 160) });
+    return;
+  }
+  const d = { name: v.name, reason: v.reason, ...(v.detail && { detail: v.detail }), ...(v.expires_at && { expiresAt: v.expires_at }), ...(v.parent_can_control !== undefined && { parentCanControl: v.parent_can_control }) };
+  if (v.reason === "payee-bound") add("X402_PAYEE_NAME_BOUND", "info", payTo, { ...d, matchedBy: v.matched_by });
+  else if (v.reason === "origin-not-listed") add("X402_PAYEE_NAME_ORIGIN_NOT_LISTED", "orange", payTo, d);
+  else if (v.reason === "payto-not-listed" && v.detail?.field === "payTo") add("X402_PAYEE_NAME_PAYTO_NOT_LISTED", "orange", payTo, d);
+  else if (v.reason === "payto-not-listed") add("X402_PAYEE_NAME_NETWORK_UNLISTED", "info", payTo, d);
+  else if (v.reason === "name-expired") add("X402_PAYEE_NAME_EXPIRED", "orange", payTo, d);
+  else if (v.reason === "name-not-normalized") add("X402_PAYEE_NAME_NOT_NORMALIZED", "orange", payTo, d);
+  else add("X402_PAYEE_NAME_INCONCLUSIVE", "info", payTo, d);
 }
 
 // A plain message signature: { type: "message", method: "personal_sign" | "eth_sign", message, chainId?, from? }.
@@ -898,6 +943,7 @@ async function analyzeSolana(req) {
   for (const r of instructionReasons(req)) add(r.code, r.severity, r.subject, r.details);
   // Not what the seller asked (x402 requirements, every leg incl. splits): paying more or someone else is red.
   if (req.x402) for (const r of await solanaX402Reasons(req, req.x402)) add(r.code, r.severity, r.subject, r.details);
+  if (req.x402) await payeeNameReasons(req, req.x402.network === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : req.x402.network, req.x402.payTo, add);
   const sim = await simulation;
   const shown = new Set(reasons.map((r) => r.code));
   for (const r of solanaSimulationReasons(sim, req, shown)) add(r.code, r.severity, r.subject, r.details);
@@ -1585,6 +1631,7 @@ async function analyzeAny(req) {
     for (const w of x.warnings) { const { code, ...d } = w; add(code, "orange", g.spender, d); }
     for (const n of x.notes) { const { code, ...d } = n; add(code, "info", g.spender, d); }
     if (x.ok) add("X402_REQUIREMENTS_MATCH", "info", g.spender, { amount: g.amount.toString() });
+    await payeeNameReasons(req, req.x402.network ?? `eip155:${req.chainId}`, g.spender, add);
   }
 
   // Outside the agent's mandate is red: signing would spend beyond what the principal granted.

@@ -99,7 +99,7 @@ const CHECK_INPUT = {
   typedData: z.union([z.record(z.string(), z.any()), z.string()]).optional().describe("signature: the exact eth_signTypedData_v4 payload (Permit, Permit2, EIP-3009 x402 payment, Seaport)"),
   origin: z.string().optional().describe("optional: the site asking for the signature or transaction (URL or hostname); a domain under 30 days old is orange"),
   intent: z.string().max(500).optional().describe("optional: what you are trying to do, in one sentence (e.g. \"swap 10 USDC for ETH on Uniswap\"); orange INTENT_MISMATCH when signing would do more or something else"),
-  x402: z.record(z.string(), z.any()).optional().describe("optional, EIP-3009 payments only: the x402 payment requirements you are paying ({ accepted: { scheme, network, amount, asset, payTo, maxTimeoutSeconds, extra } }, one entry of the 402's accepts); red when the signature pays more, someone else, another token or chain"),
+  x402: z.record(z.string(), z.any()).optional().describe("optional, EIP-3009 payments only: the x402 payment requirements you are paying ({ accepted: { scheme, network, amount, asset, payTo, maxTimeoutSeconds, extra } }, one entry of the 402's accepts); red when the signature pays more, someone else, another token or chain. Add extensions (the 402's own, with \"payee-name\") and origin to check the seller's ENS name lists that site and this payTo (orange when it doesn't)"),
 };
 const EXPLAIN_INPUT = { ...CHECK_INPUT, lang: z.enum(["en", "nl"]).optional().describe("Language of the explanation (default en)") };
 
