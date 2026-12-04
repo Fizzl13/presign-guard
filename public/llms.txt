@@ -33,6 +33,9 @@ On red: don't sign. On orange: tell the owner why before going on. Every orange 
 - [Agent wallet with these checks built in](https://wallet.fizzl.eu/skill.md)
 - [Source code](https://github.com/Fizzl13/presign-guard)
 
+## Partner keys
+Marketplaces that resell presign-guard's paid calls get a partner key from Fizzl. Send it as `X-API-Key: <key>` (or `Authorization: Bearer <key>`) on any paid route above, with no payment: the call is answered and billed to the partner at the listed price. A wrong key gets 401; no key and no payment gets the usual 402. A request that carries a payment, a credit key or a Fizzl Pass is handled as before.
+
 ## Fizzl Pass
 A Fizzl Pass holder (Bronze comes with Agent Wallet Pro) sends its signed proof in the `X-Fizzl-Pass` header and gets 5 times the free limits, counted per pass instead of per IP. The proof comes from the Agent Wallet dashboard; anyone can check a wallet's pass at https://wallet.fizzl.eu/v1/pass/status?wallet=<address>.
 
