@@ -3,7 +3,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
-import { createCheckRouter } from "../src/presign-guard.js";
+import { createCheckRouter, setPayeeNameReader } from "../src/presign-guard.js";
 import { serializeTransaction } from "viem";
 import { generateKeyPairSync, sign as edSign } from "node:crypto";
 import { jcs, mandateDigest, eip3009Binding } from "../src/mandate.js";
@@ -1230,6 +1230,46 @@ test("intent check: signing that does more than the agent says is orange INTENT_
 
 // x402 requirements (src/x402-requirements.js): the signature against the 402 entry the agent is paying.
 const accepted = (over = {}) => ({ accepted: { scheme: "exact", network: "eip155:8453", amount: "20000", asset: TOKEN, payTo: EOA, maxTimeoutSeconds: 300, extra: { name: "USD Coin", version: "2" }, ...over } });
+
+// ENS payee-name (src/payee-name.js): a fake ENS reader, so no Ethereum call.
+function ensFake({ origins = "https://weather.example.com", addr = EOA, fail = false } = {}) {
+  return {
+    now: async () => { if (fail) throw new Error("429 Too Many Requests"); return 1_796_000_000n; },
+    text: async (n, key) => (key === "org.x402.origins" ? origins : null),
+    addr: async (n, ct) => (ct === 2147492101n ? addr : null),
+    registryOwner: async () => "0x000000000000000000000000000000000000dEaD",
+    wrapperData: async () => null,
+    secondLevel: async () => ({ expiry: 1_900_000_000n, grace: 0n }),
+    extendedResolver: async () => false,
+  };
+}
+const named = (name = "weather.402api.eth") => ({ ...accepted(), extensions: { "payee-name": { info: { name } } } });
+const payeeName = (r) => r.body.reasons.find((x) => x.code.startsWith("X402_PAYEE_NAME_"));
+
+test("x402 with an ENS payee-name: bound is info; a name that doesn't list the site or payTo, or a lookalike, is orange; a failed lookup is info", async () => {
+  try {
+    setPayeeNameReader(ensFake());
+    let r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "https://weather.example.com/v1/forecast" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).severity, payeeName(r).details.matchedBy], ["X402_PAYEE_NAME_BOUND", "info", "addr"]);
+    r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "weather-example.com" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).severity], ["X402_PAYEE_NAME_ORIGIN_NOT_LISTED", "orange"]);
+    assert.equal(payeeName(r).details.detail.expected, "https://weather-example.com", "a bare hostname is taken as https");
+    setPayeeNameReader(ensFake({ addr: GOOD }));
+    r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "https://weather.example.com" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).severity], ["X402_PAYEE_NAME_PAYTO_NOT_LISTED", "orange"]);
+    assert.notEqual(r.body.verdict, "green");
+    r = await check({ ...payment(EOA, "20000"), x402: named("Weather.402api.eth"), origin: "https://weather.example.com" });
+    assert.equal(payeeName(r).code, "X402_PAYEE_NAME_NOT_NORMALIZED");
+    setPayeeNameReader(ensFake({ fail: true }));
+    r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "https://weather.example.com" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).severity], ["X402_PAYEE_NAME_INCONCLUSIVE", "info"]);
+    r = await check({ ...payment(EOA, "20000"), x402: named() });
+    assert.equal(payeeName(r).code, "X402_PAYEE_NAME_NO_ORIGIN", "without the site there is nothing to compare");
+    r = await check({ ...payment(EOA, "20000"), x402: accepted(), origin: "https://weather.example.com" });
+    assert.equal(payeeName(r), undefined, "no name declared, nothing asked");
+    assert.equal((await check({ ...payment(EOA, "20000"), x402: named("x".repeat(300)) })).status, 400);
+  } finally { setPayeeNameReader(null); }
+});
 
 test("x402 payment that matches what the seller asked: green with X402_REQUIREMENTS_MATCH", async () => {
   const r = await check({ ...payment(EOA, "20000"), x402: accepted() });
