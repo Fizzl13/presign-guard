@@ -1,6 +1,7 @@
 import { presignPoppy } from "./src/poppy.js";
 import { createPassVerifier, limitKeyOf } from "./src/fizzl-pass.js";
 import { createVault, redisVault } from "./src/fizzl-vault.js";
+import { partnerKeys } from "./src/partner-keys.js";
 import { createRefusalRoutes, PATH as REFUSAL_PATH } from "./src/refusal.js";
 import { createRefusalLog } from "./src/refusal-log.js";
 import { createErrorReporter } from "./src/error-report.js";
@@ -334,6 +335,7 @@ app.use(usageLog.middleware((req, res, body) => {
   if (req.method === "POST" && req.path === REFUSAL_PATH) return { route: "refusal received", via: "api", input: res.locals.refusal || {}, result: { status: res.statusCode, error: body && body.error } };
   const d = describePresignCall(req, res, body);
   if (d && req.fizzlInternal) return { ...d, via: "internal" };
+  if (d && req.fizzlCredits?.partner) return { ...d, via: `partner:${req.fizzlCredits.partner}`, paid: res.statusCode < 400, partner_usd: req.fizzlCredits.usd };
   if (d && req.fizzlCredits?.holder) return { ...d, via: "holder", tier: req.fizzlCredits.holder, payer: req.fizzlCredits.wallet };
   if (d && req.fizzlCredits?.vault) return { ...d, via: "vault" };
   if (d && req.fizzlCredits) return { ...d, via: "credits", credits: req.fizzlCredits.cost };
@@ -411,6 +413,8 @@ app.use(holders.payWithHolding(routeUsd));
 if (creditStore) app.use(payWithCredits({ store: creditStore, costs: CREDIT_COSTS }));
 // A Fizzl Pass proof (X-Fizzl-Pass) with enough credit in its vault pays the call too (CREDIT_COSTS are cents).
 app.use(vault.payFromVault(routeUsd));
+// A marketplace partner key (X-API-Key, e.g. Orthogonal) pays the call too, billed to the partner (src/partner-keys.js).
+app.use(partnerKeys({ priceOf: routeUsd }));
 // A retry with an x402 payment id this service already answered (same route and input, same payer) gets that answer
 // again, without a second charge (src/payment-retry.js). /v1/check's body is parsed above; /v1/injection's here.
 const injectionJson = express.json({ limit: "160kb" });
