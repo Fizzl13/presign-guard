@@ -57,6 +57,7 @@ import { isOwsContext, owsToCheck, owsResult } from "./ows.js";
 import { decodeMessage, parseSignIn, siteOf } from "./message.js";
 import { createHistory, poisoningReasons, transferRecipients, knownLookalikeReasons } from "./poisoning.js";
 import { parseSolanaRequest, instructionReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients } from "./solana-tx.js";
+import { parseSolanaRequirements, solanaX402Reasons } from "./solana-x402.js";
 import { parseAlgorandRequest, algorandReasons, simulateAlgorand, algorandSimulationReasons, describeAlgorandTxn, ALGORAND_NETWORKS } from "./algorand-tx.js";
 import { xrplAccept } from "./xrpl-facilitator.js";
 import { algorandAccept } from "./algorand.js";
@@ -721,7 +722,7 @@ export function parseRequest(body) {
   }
   // Optional: the x402 payment requirements this EIP-3009 payment answers (one entry of the 402's accepts list,
   // as { accepted: {…} } or the entry itself); x402-requirements.js checks the signature pays exactly that.
-  if (body.x402 !== undefined && body.x402 !== null && req.kind !== "userop" && req.kind !== "signed_transaction") {
+  if (body.x402 !== undefined && body.x402 !== null && req.kind !== "userop" && req.kind !== "signed_transaction" && req.kind !== "solana") {
     if (req.kind !== "transfer_authorization") throw new ValidationError("x402 applies to EIP-3009 payment signatures (TransferWithAuthorization)");
     try { req.x402 = parseRequirements(body.x402); } catch (err) { throw new ValidationError(err.message); }
   }
@@ -772,7 +773,14 @@ function parseAuthorization(body, chainId) {
 function parseSubject(body) {
   if (!body || typeof body !== "object") throw new ValidationError("JSON body required");
   if (body.type === "message") return parseMessage(body);
-  if (body.type === "solana") return { kind: "solana", offchain: false, value: 0n, grants: [], target: null, ...parseSolanaRequest(body) };
+  if (body.type === "solana") {
+    const req = { kind: "solana", offchain: false, value: 0n, grants: [], target: null, ...parseSolanaRequest(body) };
+    // Optional: the x402 requirements this Solana payment answers (src/solana-x402.js checks every leg, splits too).
+    if (body.x402 !== undefined && body.x402 !== null) {
+      try { req.x402 = parseSolanaRequirements(body.x402); } catch (err) { throw new ValidationError(err.message); }
+    }
+    return req;
+  }
   if (body.type === "algorand") return { kind: "algorand", offchain: false, value: 0n, grants: [], target: null, ...parseAlgorandRequest(body) };
   if (body.type === "stellar") return { kind: "stellar", offchain: false, value: 0n, grants: [], target: null, ...parseStellarRequest(body) };
   if (body.type === "near") return { kind: "near", offchain: false, value: 0n, grants: [], target: null, ...parseNearRequest(body) };
@@ -888,6 +896,8 @@ async function analyzeSolana(req) {
     : Promise.resolve({ reasons: [], sources: [] });
 
   for (const r of instructionReasons(req)) add(r.code, r.severity, r.subject, r.details);
+  // Not what the seller asked (x402 requirements, every leg incl. splits): paying more or someone else is red.
+  if (req.x402) for (const r of await solanaX402Reasons(req, req.x402)) add(r.code, r.severity, r.subject, r.details);
   const sim = await simulation;
   const shown = new Set(reasons.map((r) => r.code));
   for (const r of solanaSimulationReasons(sim, req, shown)) add(r.code, r.severity, r.subject, r.details);
