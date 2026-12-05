@@ -144,7 +144,7 @@ let rpcMethods = [];
 // Issuer control getters by token and selector (sent as one batch); anything else reverts.
 const word = (hex) => "0x" + hex.padStart(64, "0");
 const CONTROLS = {
-  [TOKEN]: { "0x5c975abb": word("0"), "0x9fd0506d": word("1ac78dfcae082e9fe286d1ccb12c17a3e906b906"), "0xbd102430": word("158cfa498b1f72f458acf8df993c709efca11e31"), "0xfe575a87": word("0") },
+  [TOKEN]: { "0x5c975abb": word("0"), "0x9fd0506d": word("1ac78dfcae082e9fe286d1ccb12c17a3e906b906"), "0xbd102430": word("158cfa498b1f72f458acf8df993c709efca11e31"), "0xfe575a87": word("0"), "0x313ce567": word("6") },
   [PAUSED_TOKEN]: { "0x5c975abb": word("1") },
 };
 function mockRpc(opts) {
@@ -377,6 +377,29 @@ test("effectively unlimited: uint96 and uint128 maxima count as unlimited (Grok'
   assert.ok(codes(await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: (2n ** 96n - 1n).toString() })).includes("UNLIMITED_APPROVAL"));
   const big = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: (10n ** 27n).toString() });
   assert.ok(!codes(big).includes("UNLIMITED_APPROVAL"), "a large exact amount below 2^96 stays exact");
+});
+
+test("intent amount (a rule, no AI): granting more of the token than the intent names is orange, also below the unlimited line (Leo's case, 5 Dec 2026)", async () => {
+  const intent = "swap 10 USDC for ETH on Uniswap";
+  const huge = (10n ** 27n).toString(); // exact, under 2^96: no UNLIMITED_APPROVAL
+  assert.equal((await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: huge })).body.verdict, "green", "without intent it stays green");
+  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: huge, intent });
+  assert.equal(r.body.verdict, "orange");
+  const x = r.body.reasons.find((y) => y.code === "INTENT_AMOUNT_EXCEEDED");
+  assert.equal(x.severity, "orange");
+  assert.deepEqual([x.details.symbol, x.details.intent_amount, x.details.granted, x.details.decidedBy], ["USDC", "10", huge, "rule"]);
+  assert.equal(x.fix.retry, "change");
+  const unl = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: MAX256, intent });
+  assert.equal(unl.body.verdict, "orange");
+  assert.equal(unl.body.reasons.find((y) => y.code === "INTENT_AMOUNT_EXCEEDED").details.granted, "unlimited");
+  // The amount the intent names (or within 5%) is fine, and a dollar amount counts for USDC.
+  for (const [amount, said] of [["10000000", intent], ["10400000", intent], ["10000", "pay $0.01 for a price API"]]) {
+    const ok = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount, intent: said });
+    assert.ok(!codes(ok).includes("INTENT_AMOUNT_EXCEEDED"), `${amount} for "${said}"`);
+    assert.equal(ok.body.verdict, "green");
+  }
+  // An intent without an amount of this token isn't read by the rule.
+  assert.ok(!codes(await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: huge, intent: "swap 10 ETH for something" })).includes("INTENT_AMOUNT_EXCEEDED"));
 });
 
 test("the check gives a fix per orange or red reason: an unlimited approval says approve the exact amount; a flagged spender says don't sign", async () => {
