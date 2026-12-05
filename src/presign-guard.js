@@ -49,6 +49,7 @@ export const NEW_WALLET_DAYS = 7;
 export const BRAND_NEW_WALLET_DAYS = 1;
 import { metamaskSiteScan } from "./site-scan.js";
 import { secondOpinion, intentCheck, CLAUDE_MODEL, claudeModelParams } from "./jev.js";
+import { intentAmountReasons } from "./intent-amount.js";
 import { checkMandatePayment } from "./mandate.js";
 import { parseRequirements, checkX402Payment } from "./x402-requirements.js";
 import { createSimulator, simulationReasons, simulationEffects, SIMULATED_CHAINS } from "./simulate.js";
@@ -464,6 +465,16 @@ async function issuerControls(chainId, address) {
     pausable: Boolean((pauser && pauser !== zeroAddress) || word(r.pauserRole) || bool(r.paused) !== null),
     blacklist: Boolean((blacklister && blacklister !== zeroAddress) || bool(r.isBlacklisted) !== null || bool(r.isBlackListed) !== null),
   };
+}
+
+// A token's decimals() from the chain (null when it can't be read), for the intent amount rule.
+async function tokenDecimals(chainId, token) {
+  try {
+    const [r] = await ethCalls(chainId, token, ["0x313ce567"]);
+    const w = word(r);
+    const d = w ? Number(BigInt(w)) : null;
+    return d !== null && d <= 36 ? d : null;
+  } catch { return null; }
 }
 
 // Only asked when GoPlus has no answer for these fields, so a normal token costs no RPC calls.
@@ -1468,6 +1479,11 @@ async function analyzeAny(req) {
   const intentAnswer = req.intent
     ? simulation.then((sim) => intentCheck({ intent: req.intent, effects: { ...effectsOf(req, tokenMeta), ...(sim && { simulated: simulationEffects(sim, req.from) }) } })).catch(() => ({ reasons: [], sources: [] }))
     : null;
+  // The amount the intent names against the amount granted: a rule, so it holds when the AI check is off or silent.
+  const intentAmounts = req.intent
+    ? Promise.all(tokens.map(async (t) => [t, { symbol: tokenMeta.get(t)?.symbol ?? null, decimals: await tokenDecimals(req.chainId, t) }]))
+      .then((pairs) => intentAmountReasons(req.intent, req.grants, new Map(pairs))).catch(() => [])
+    : Promise.resolve([]);
   const isContract = (address) => flag(results.get(address)?.contract?.is_contract) && !results.get(address).delegated;
   const now = Math.floor(Date.now() / 1000);
 
@@ -1605,6 +1621,7 @@ async function analyzeAny(req) {
   // The agent's stated intent against what signing does: INTENT_MISMATCH is orange, a match an info line.
   const intent = intentAnswer ? await intentAnswer : { reasons: [], sources: [] };
   for (const r of intent.reasons) add(r.code, r.severity, r.subject, r.details);
+  for (const r of await intentAmounts) add(r.code, r.severity, r.subject, r.details);
 
   // The simulation: an approval or NFT leaving the wallet that the decoded call doesn't show, or a transaction
   // that would fail, is orange; what leaves and arrives is an info line and the answer's `simulation` field.
