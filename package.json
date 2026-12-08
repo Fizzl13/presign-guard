@@ -47,6 +47,9 @@
   "overrides": {
     "@stellar/stellar-sdk": {
       "axios": "^1.20.0"
+    },
+    "@coinbase/x402": {
+      "zod": "$zod"
     }
   }
 }
