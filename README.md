@@ -93,7 +93,7 @@ curl -X POST https://presign-guard.fizzl.eu/v1/check -H 'x-credit-key: pgc_…' 
 curl https://presign-guard.fizzl.eu/v1/credits -H 'x-credit-key: pgc_…'
 ```
 
-A call that fails (400 or 5xx) gives its credits back. With no key, a malformed or unknown key, or too few credits, the call gets the normal 402 (`x-credit-status` says why), so a client can always fall back to paying per call. Keep the key secret: anyone who has it can spend the credits, and it cannot be recovered (only a SHA-256 of it is stored). Credits work over HTTP; MCP tools are paid per call.
+A call that fails (400 or 5xx) gives its credits back. With no key, a malformed or unknown key, or too few credits, the call gets the normal 402 (`x-credit-status` says why), so a client can always fall back to paying per call. Keep the key secret: anyone who has it can spend the credits, and it cannot be recovered (only a SHA-256 of it is stored). Credits work over MCP too: send the key as `x-credit-key` or as `Authorization: Bearer pgc_…` on the request to https://presign-guard.fizzl.eu/mcp, and a paid tool call without an x402 payment is paid from the credits (result `_meta["fizzl/credits"]` with `credits_remaining`). The Bearer form is what an MCP client that only sends a bearer token can use, such as a Claude Managed Agents vault credential (`static_bearer` for this URL). Over MCP a key that can't pay is refused with the reason (nothing charged) instead of answering with the payment request.
 
 Packs are only offered when balances persist: set `CREDITS_REDIS_URL` (a persistent Redis, for example a free Upstash database; Render only). Without it the credit routes don't exist.
 

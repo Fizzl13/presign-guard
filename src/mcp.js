@@ -41,6 +41,7 @@ import { walletApprovals, parseApprovalsRequest } from "./approvals.js";
 import { screenAddress, parseScreenRequest } from "./screen.js";
 import { checkText, parseInjectionRequest, SOURCES, MAX_TEXT_CHARS, QUICK_MAX_CHARS } from "./injection.js";
 import { paymentOf } from "./receipt.js";
+import { CREDIT_HEADER, hashKey, isKey } from "./credits.js";
 import { withFixes } from "./fixes.js";
 import { withCoverage } from "./coverage.js";
 import {
@@ -132,6 +133,26 @@ const INJECTION_INPUT = {
 
 const text = (value) => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
 const toolError = (message) => ({ ...text(message), isError: true });
+
+// A prepaid credit key (src/credits.js) on an MCP request: the x-credit-key header, or Authorization: Bearer <key> when
+// the token looks like a credit key (pgc_…). The Bearer form is for MCP clients that can only send a bearer token, such
+// as a Claude Managed Agents vault credential (static_bearer, matched to this server's URL). Any other Bearer token is
+// left alone.
+export function creditKeyOf(req) {
+  const h = (req && req.headers) || {};
+  const x = Array.isArray(h[CREDIT_HEADER]) ? h[CREDIT_HEADER][0] : h[CREDIT_HEADER];
+  if (typeof x === "string" && x.trim()) return x.trim();
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(String(h.authorization || ""));
+  return m && isKey(m[1]) ? m[1] : null;
+}
+
+const creditRefusal = (taken, cost, publicUrl) => {
+  const buy = `Buy a pack with GET ${publicUrl}/v1/credits/100 ($0.80 for 100 credits) or pay this call over x402 without the key.`;
+  if (taken.reason === "invalid") return `The credit key is not a presign-guard credit key (pgc_…). Nothing was charged. ${buy}`;
+  if (taken.reason === "insufficient") return `This credit key has ${taken.credits} credit${taken.credits === 1 ? "" : "s"} left; this call costs ${cost}. Nothing was charged. ${buy}`;
+  if (taken.reason === "unavailable") return "Credits are unavailable right now; nothing was charged. Try again later, or pay this call over x402 without the key.";
+  return `This credit key has no credits (never bought, used up and expired, or mistyped). Nothing was charged. ${buy}`;
+};
 // A successful answer: the JSON as text (for clients that read text) and as structuredContent (matching the tool's outputSchema).
 const json = (value) => (value && typeof value === "object" && !Array.isArray(value) ? { ...text(value), structuredContent: value } : text(value));
 
@@ -441,7 +462,7 @@ function paidWrapperFactory({ resourceServer, network, payTo, solana, xrpl, algo
 
 // free: only the free tools, for directories whose clients don't pay (POST /mcp/free, e.g. Claude's connectors
 // directory): no paid tool, no feedback tool, and descriptions and answers that don't point to paid tools.
-function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLIC_URL, feedback = null, caller = {}, free = false, vault = null }) {
+function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLIC_URL, feedback = null, caller = {}, free = false, vault = null, credits = null }) {
   const server = new McpServer({ name: "presign-guard", version: VERSION, title: "presign-guard", websiteUrl: "https://presign-guard.fizzl.eu", icons: [{ src: "https://presign-guard.fizzl.eu/media/icon.png", mimeType: "image/png", sizes: ["512x512"] }] });
   const limitReached = (paid) => toolError(free ? "Free limit reached for this hour. Try again later." : `Free limit reached (${FREE_CALLS_PER_HOUR}/hour). Use ${paid}.`);
 
@@ -546,6 +567,32 @@ function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLI
         // The receipt's request id, known before the run, so token_check's share link can name it.
         const requestId = randomUUID();
         const ctx = { signer, publicUrl, requestId };
+        // No payment, but a credit key (x-credit-key, or Bearer pgc_…): paid from its prepaid credits, given back when the
+        // check fails. A key that can't pay is refused with the reason, never charged and never silently ignored.
+        const creditKey = !offered && credits ? creditKeyOf(caller.req) : null;
+        if (creditKey) {
+          const cost = Math.round(Number(price.replace("$", "")) * 100);
+          let taken;
+          if (!isKey(creditKey)) taken = { ok: false, reason: "invalid" };
+          else {
+            try { taken = await credits.take(hashKey(creditKey), cost); } catch (err) {
+              console.warn(`[mcp] credits take failed: ${err.message}`);
+              taken = { ok: false, reason: "unavailable" };
+            }
+          }
+          if (!taken.ok) return toolError(creditRefusal(taken, cost, publicUrl));
+          const refund = () => credits.refund(hashKey(creditKey), cost).catch((err) => console.warn(`[mcp] credits refund failed: ${err.message}`));
+          if (caller.req) caller.req.fizzlCredits = { cost };
+          try {
+            const result = await tool.run(checked.request, args, ctx);
+            const out = json(signer && result && typeof result === "object" ? await signer.sign(result, { route: `mcp ${tool.name}`, input: args, payment: null, requestId }) : result);
+            if (out && out.isError) { refund(); return out; }
+            return { ...out, _meta: { ...(out._meta || {}), "fizzl/credits": { paid: true, credits: cost, credits_remaining: taken.credits } } };
+          } catch (err) {
+            refund();
+            return toolError(`could not check: ${err.message} (the credits were given back)`);
+          }
+        }
         // No payment, but a Fizzl Pass proof on the request with enough credit: paid from the pass's vault.
         const fromVault = !offered && vault ? await vault.take(caller.req, Number(price.replace("$", ""))).catch(() => null) : null;
         if (fromVault) {
@@ -619,7 +666,7 @@ export async function serverCard(server) {
 }
 
 // Express router for POST /mcp (stateless: a server and transport per request).
-export function createMcpRouter({ resourceServer, network, payTo, solana = null, xrpl = null, algorand = null, stellar = null, xlayer = null, monad = null, extraEvm = [], signer = null, publicUrl = PUBLIC_URL, limiter = createRateLimiter(FREE_CALLS_PER_HOUR, 60 * 60 * 1000), shared = createRateLimiter(SHARED_FREE_CALLS_PER_HOUR, 60 * 60 * 1000), feedback = null, pass = null, vault = null }) {
+export function createMcpRouter({ resourceServer, network, payTo, solana = null, xrpl = null, algorand = null, stellar = null, xlayer = null, monad = null, extraEvm = [], signer = null, publicUrl = PUBLIC_URL, limiter = createRateLimiter(FREE_CALLS_PER_HOUR, 60 * 60 * 1000), shared = createRateLimiter(SHARED_FREE_CALLS_PER_HOUR, 60 * 60 * 1000), feedback = null, pass = null, vault = null, credits = null }) {
   const router = express.Router();
   const paidWrappers = Object.fromEntries(PAID_TOOLS.map((tool) => [tool.name, paidWrapperFactory({ resourceServer, network, payTo, solana, xrpl, algorand, stellar, xlayer, monad, extraEvm, tool })]));
   const allowFreeFor = (ip) => () => (isAnthropicIp(ip) ? shared("anthropic") : limiter(ip));
@@ -628,7 +675,7 @@ export function createMcpRouter({ resourceServer, network, payTo, solana = null,
   const handle = (free) => async (req, res) => {
     // A Fizzl Pass (X-Fizzl-Pass) counts per pass, with the tier's higher limit (src/fizzl-pass.js).
     const held = await limitKeyOf(pass, req);
-    const server = buildServer({ paidWrappers, allowFree: held.claims ? () => limiter(held.key, held.factor) : allowFreeFor(req.ip), signer, publicUrl, feedback, caller: { ip: req.ip, userAgent: req.headers["user-agent"], req }, free, vault });
+    const server = buildServer({ paidWrappers, allowFree: held.claims ? () => limiter(held.key, held.factor) : allowFreeFor(req.ip), signer, publicUrl, feedback, caller: { ip: req.ip, userAgent: req.headers["user-agent"], req }, free, vault, credits });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       transport.close();
