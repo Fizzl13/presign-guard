@@ -23,6 +23,8 @@ import feedbackModule from "../src/feedback.cjs";
 import crypto from "node:crypto";
 import { createPassVerifier } from "../src/fizzl-pass.js";
 import { createVault, memoryVault } from "../src/fizzl-vault.js";
+import { memoryStore, newKey, hashKey } from "../src/credits.js";
+import { creditKeyOf } from "../src/mcp.js";
 
 const feedbackEvents = [];
 const feedback = feedbackModule.createFeedback({ service: "presign", record: (e) => feedbackEvents.push(e), log: { log() {}, error() {} } });
@@ -463,4 +465,73 @@ test("vault: a paid presign_check earns 10% back; then a check with the proof an
   assert.ok(again.isError, "empty vault: the normal payment request");
   assert.equal(again._meta?.["fizzl/vault"], undefined);
   await plain.close();
+});
+
+// Prepaid credit keys over MCP: x-credit-key, or Authorization: Bearer pgc_… (what a Claude Managed Agents vault
+// credential sends). Paid from the credits, no x402 payment; a key that can't pay is refused, never charged.
+async function creditServer(store) {
+  const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: facilitatorUrl })).register(BASE, new ServerEvmScheme());
+  const app = express();
+  app.use(createMcpRouter({ resourceServer, network: BASE, payTo: PAY_TO, signer: SIGNER, credits: store }));
+  const s = await new Promise((resolve) => { const x = app.listen(0, "127.0.0.1", () => resolve(x)); });
+  servers.push(s);
+  return new URL(`http://127.0.0.1:${s.address().port}/mcp`);
+}
+async function clientWith(url, headers) {
+  const client = new Client({ name: "credit-agent", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+  return client;
+}
+
+test("credit key: which header counts", () => {
+  const key = newKey();
+  assert.equal(creditKeyOf({ headers: { authorization: `Bearer ${key}` } }), key);
+  assert.equal(creditKeyOf({ headers: { "x-credit-key": key } }), key);
+  assert.equal(creditKeyOf({ headers: { "x-credit-key": "nope" } }), "nope", "a bad x-credit-key is refused later, not ignored");
+  assert.equal(creditKeyOf({ headers: { authorization: "Bearer some-partner-or-oauth-token" } }), null, "other bearer tokens are left alone");
+  assert.equal(creditKeyOf({ headers: { authorization: "Payment abc" } }), null);
+  assert.equal(creditKeyOf({ headers: {} }), null);
+});
+
+test("credit key as Bearer pays a paid tool from credits, without an x402 payment", async () => {
+  const store = memoryStore();
+  const key = newKey();
+  await store.issue(hashKey(key), 2, 1);
+  const client = await clientWith(await creditServer(store), { authorization: `Bearer ${key}` });
+  const settled = state.settle;
+  const r = await client.callTool({ name: "presign_check", arguments: APPROVAL });
+  assert.ok(!r.isError, JSON.stringify(r.content));
+  assert.equal(JSON.parse(r.content[0].text).verdict, "green");
+  assert.deepEqual(r._meta["fizzl/credits"], { paid: true, credits: 1, credits_remaining: 1 });
+  assert.equal(state.settle, settled, "no payment");
+  const explain = await client.callTool({ name: "presign_check_explain", arguments: { ...APPROVAL, lang: "en" } });
+  assert.ok(explain.isError, "costs 3, 1 left");
+  assert.match(explain.content[0].text, /1 credit left; this call costs 3\. Nothing was charged/);
+  assert.equal((await store.balance(hashKey(key))).credits, 1);
+  await client.close();
+});
+
+test("credit key: unknown or malformed keys are refused, not charged; free tools still work", async () => {
+  const store = memoryStore();
+  const url = await creditServer(store);
+  const unknown = await clientWith(url, { authorization: `Bearer ${newKey()}` });
+  const r = await unknown.callTool({ name: "presign_check", arguments: APPROVAL });
+  assert.ok(r.isError);
+  assert.match(r.content[0].text, /no credits/);
+  assert.ok(!(await unknown.callTool({ name: "presign_quick_check", arguments: APPROVAL })).isError);
+  await unknown.close();
+  const bad = await clientWith(url, { "x-credit-key": "not-a-key" });
+  const b = await bad.callTool({ name: "presign_check", arguments: APPROVAL });
+  assert.ok(b.isError);
+  assert.match(b.content[0].text, /not a presign-guard credit key/);
+  await bad.close();
+});
+
+test("credit key: another Bearer token gets the normal x402 payment request", async () => {
+  const client = await clientWith(await creditServer(memoryStore()), { authorization: "Bearer not-a-credit-key-at-all" });
+  const r = await client.callTool({ name: "presign_check", arguments: APPROVAL });
+  assert.ok(r.isError);
+  assert.equal(r._meta?.["fizzl/credits"], undefined);
+  assert.ok(r.structuredContent?.accepts?.length, "the payment requirement");
+  await client.close();
 });
