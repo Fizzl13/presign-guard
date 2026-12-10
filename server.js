@@ -27,7 +27,7 @@ import { ExactNearScheme } from "@x402/near/exact/server";
 import { nearConfig, nearFacilitator, nearStatus, NEAR_NETWORK } from "./src/near-pay.js";
 import { xlayerConfig, xlayerFacilitator, XLAYER_NETWORK } from "./src/xlayer.js";
 import { monadConfig, monadFacilitator, MONAD_NETWORK } from "./src/monad.js";
-import { extraEvmConfig, EXTRA_EVM_FACILITATOR } from "./src/extra-evm.js";
+import { extraEvmConfig, EXTRA_EVM_FACILITATOR, celoConfig, celoFacilitator, CELO_NETWORK } from "./src/extra-evm.js";
 import { facilitator as cdpFacilitator } from "@coinbase/x402";
 import { createCheckRouter, x402Routes } from "./src/presign-guard.js";
 import { createAfuel } from "./src/afuel.js";
@@ -107,6 +107,11 @@ const MONAD_FALLBACK = MONAD ? monadFacilitator() : null;
 // otherwise; CDP settles a network where it lists it, else PayAI.
 const EXTRA_EVM = MAINNET ? extraEvmConfig(process.env, PAY_TO) : [];
 const EXTRA_EVM_NETWORKS = EXTRA_EVM.map((e) => e.network);
+// USDC on Celo (src/extra-evm.js), mainnet only and only with CELO_X402_API_KEY, settled by Celo's own facilitator.
+// It rides in the routes with the extra EVM networks (PAY_EVM); PayAI is never asked for it.
+const CELO = MAINNET ? celoConfig(process.env, PAY_TO) : null;
+const CELO_F = CELO ? celoFacilitator() : null;
+const PAY_EVM = [...EXTRA_EVM, ...(CELO && CELO_F ? [CELO] : [])];
 
 if (MAINNET && !(process.env.CDP_API_KEY_ID && process.env.CDP_API_KEY_SECRET)) {
   throw new Error("Mainnet needs CDP_API_KEY_ID and CDP_API_KEY_SECRET for the CDP facilitator");
@@ -136,6 +141,8 @@ const facilitators = MAINNET
     ...(ALGORAND ? [onlyNetworks(new HTTPFacilitatorClient({ url: process.env.ALGORAND_FACILITATOR_URL || ALGORAND_FACILITATOR }), (n) => n.startsWith("algorand:"))] : []),
     ...(STELLAR ? [onlyNetworks(stellarFacilitator(), (n) => n.startsWith("stellar:"))] : []),
     ...(XLAYER ? [onlyNetworks(xlayerFacilitator(), (n) => n === XLAYER_NETWORK)] : []),
+    // Celo's own facilitator with our key, only for Celo, before the others.
+    ...(CELO && CELO_F ? [onlyNetworks(CELO_F, (n) => n === CELO_NETWORK)] : []),
     cdp,
     // After CDP, so CDP settles Monad wherever it lists it.
     ...(MONAD_FALLBACK ? [onlyNetworks(MONAD_FALLBACK, (n) => n === MONAD_NETWORK)] : []),
@@ -156,9 +163,10 @@ if (STELLAR) resourceServer.register(STELLAR_NETWORK, new ExactStellarScheme());
 if (XLAYER) resourceServer.register(XLAYER_NETWORK, new ExactEvmScheme());
 if (MONAD) resourceServer.register(MONAD_NETWORK, new ExactEvmScheme());
 for (const n of EXTRA_EVM_NETWORKS) resourceServer.register(n, new ExactEvmScheme());
+if (CELO && CELO_F) resourceServer.register(CELO_NETWORK, new ExactEvmScheme());
 if (NEAR) resourceServer.register(NEAR_NETWORK, new ExactNearScheme());
-facilitatorStart.attach(resourceServer, [NETWORK, ...(SOLANA ? [SOLANA_NETWORK] : []), ...(XRPL ? [XRPL_NETWORK] : []), ...(ALGORAND ? [ALGORAND_NETWORK] : []), ...(STELLAR ? [STELLAR_NETWORK] : []), ...(XLAYER ? [XLAYER_NETWORK] : []), ...(MONAD ? [MONAD_NETWORK] : []), ...EXTRA_EVM_NETWORKS, ...(NEAR ? [NEAR_NETWORK] : [])]);
-const ROUTES = x402Routes(PAY_TO, NETWORK, SOLANA, XRPL, ALGORAND, process.env.BUILDER_CODE, STELLAR, XLAYER, MONAD, EXTRA_EVM, NEAR);
+facilitatorStart.attach(resourceServer, [NETWORK, ...(SOLANA ? [SOLANA_NETWORK] : []), ...(XRPL ? [XRPL_NETWORK] : []), ...(ALGORAND ? [ALGORAND_NETWORK] : []), ...(STELLAR ? [STELLAR_NETWORK] : []), ...(XLAYER ? [XLAYER_NETWORK] : []), ...(MONAD ? [MONAD_NETWORK] : []), ...EXTRA_EVM_NETWORKS, ...(CELO && CELO_F ? [CELO_NETWORK] : []), ...(NEAR ? [NEAR_NETWORK] : [])]);
+const ROUTES = x402Routes(PAY_TO, NETWORK, SOLANA, XRPL, ALGORAND, process.env.BUILDER_CODE, STELLAR, XLAYER, MONAD, PAY_EVM, NEAR);
 // Prepaid credit packs (src/credits.js): only sold when balances persist in Redis.
 let creditStore = null;
 if (process.env.CREDITS_REDIS_URL) {
@@ -169,7 +177,7 @@ const CREDIT_COSTS = creditCosts(ROUTES);
 // $AFUEL (src/afuel.js): with AFUEL_PAYMENTS=on, every USDC-on-Solana option also gets an AFUEL option, discounted.
 const afuel = createAfuel();
 if (afuel.enabled && SOLANA) afuel.attach(resourceServer);
-const PAYWALL_ROUTES = (afuel.enabled && SOLANA ? afuel.withAfuel : (r) => r)(creditStore ? { ...withCreditsHint(ROUTES), ...packRoutes(NETWORK, PAY_TO, SOLANA, XRPL, ALGORAND, STELLAR, XLAYER, MONAD, EXTRA_EVM, NEAR) } : ROUTES);
+const PAYWALL_ROUTES = (afuel.enabled && SOLANA ? afuel.withAfuel : (r) => r)(creditStore ? { ...withCreditsHint(ROUTES), ...packRoutes(NETWORK, PAY_TO, SOLANA, XRPL, ALGORAND, STELLAR, XLAYER, MONAD, PAY_EVM, NEAR) } : ROUTES);
 if (afuel.enabled && SOLANA) afuel.ensurePrice().catch(() => {});
 // $AFUEL holders (src/afuel-holders.js): a wallet that signs and holds Bronze or more gets a few paid calls a day free.
 const holders = createHolders();
@@ -381,7 +389,7 @@ app.use((req, res, next) => { if (req.path.startsWith("/v1/credits/")) res.local
 app.use(vault.creditBack());
 app.get("/v1/vault", vault.balanceHandler());
 const allowFreeQuick = async (ip, req) => { const { key, factor } = await limitKeyOf(passVerifier, req, ip); return freeLimiter(key, factor); };
-app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, xrpl: XRPL, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: EXTRA_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore }));
+app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, xrpl: XRPL, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: PAY_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore }));
 // Free token verdict over HTTP, also for the live demo on fizzl.eu (CORS), before the paywall.
 app.use("/v1/token/quick", fizzlCors);
 app.use(createTokenQuickRouter({ allowFree: allowFreeQuick }));
