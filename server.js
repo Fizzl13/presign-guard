@@ -217,7 +217,7 @@ const SIGNER = createSigner();
 const app = express();
 app.set("trust proxy", trustProxyHops());
 // The Render address sends every request to presign-guard.fizzl.eu (src/canonical-host.js), the health check aside.
-app.use(canonicalHost(PUBLIC_URL));
+app.use(canonicalHost(PUBLIC_URL, { redirectRailway: process.env.BACKGROUND_JOBS !== "off" }));
 // Search-word paths (/v1/sanctions-screening and others, src/bazaar-aliases.js): the same routes, listed in the Bazaar
 // under the words buyers search for.
 app.use(bazaarAliases(PRESIGN_ALIASES));
