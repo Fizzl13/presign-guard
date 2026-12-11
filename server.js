@@ -7,6 +7,7 @@ import { createRefusalLog } from "./src/refusal-log.js";
 import { createErrorReporter } from "./src/error-report.js";
 import express from "express";
 import { securityHeaders } from "./src/security-headers.js";
+import { securityTxtRoute } from "./src/security-txt.js";
 import { headGuard } from "./src/head-guard.js";
 import { nohumansClaim } from "./src/nohumans-claim.js";
 import { fileURLToPath } from "node:url";
@@ -293,6 +294,8 @@ app.get("/openapi.json", (_req, res) => {
   if (MPP) mppPayModule.addMppOffers(spec, { categories: ["security", "payments", "blockchain"], docs: { homepage: PUBLIC_URL, apiReference: `${PUBLIC_URL}/openapi.json`, llms: `${PUBLIC_URL}/skill.md` }, contact: CONTACT, include: (path, method) => `${method} ${path}` in ROUTES, tempo: MPP.tempo, session: MPP_SESSION?.offer ? { currency: MPP_SESSION.currency } : null, xrpl: MPP.xrpl });
   res.json(spec);
 });
+// Where to report a security problem (RFC 9116).
+for (const p of ["/.well-known/security.txt", "/security.txt"]) app.get(p, securityTxtRoute(PUBLIC_URL));
 app.get("/.well-known/x402", (_req, res) => res.json(wellKnown(PUBLIC_URL, { credits: Boolean(creditStore) })));
 app.get("/.well-known/x402-trust.txt", x402TrustTxtRoute());
 
