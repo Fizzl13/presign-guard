@@ -35,9 +35,9 @@
     "@x402/xrpl": "^2.34.0",
     "algosdk": "^3.9.0",
     "express": "^5.2.1",
-    "mppx": "^0.22.1",
+    "mppx": "^0.22.11",
     "redis": "^5.12.5",
-    "ripple-binary-codec": "^2.11.0",
+    "ripple-binary-codec": "^2.11.1",
     "viem": "^2.58.12",
     "zod": "^4.6.7"
   },
