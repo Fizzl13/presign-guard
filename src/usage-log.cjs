@@ -72,6 +72,7 @@ const NETWORK_NAMES = {
   'eip155:137': 'polygon',
   'eip155:42161': 'arbitrum',
   'eip155:43114': 'avalanche',
+  'eip155:42220': 'celo',
 };
 const RLUSD_HEX = '524C555344000000000000000000000000000000';
 
