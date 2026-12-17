@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { keccak256, stringToBytes, recoverMessageAddress, isAddress, getAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bindingFor } from "./binding.js";
+import { createPqSigner, verifyPqCosignature, wantsPq } from "./pq-cosign.js";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -162,7 +163,9 @@ function retiredSigners(env) {
     .filter(Boolean);
 }
 
-export function createSigner(env = process.env) {
+// pq: the ML-DSA-65 cosigner (src/pq-cosign.js, PQ_SIGNER_SEED); a receipt gets receipt.pq_cosignature only when the
+// caller asks for it (sign(..., { pq: true })).
+export function createSigner(env = process.env, { pq: pqSigner = createPqSigner(env, { label: "presign-guard" }) } = {}) {
   const secret = String(env.RECEIPT_SIGNER_SECRET || "").trim();
   if (secret.length < 32) return null; // unset (or too short to be a real secret): no signing
   const account = privateKeyToAccount(keccak256(stringToBytes(`presign-guard receipt signer v1:${secret}`)));
@@ -174,7 +177,8 @@ export function createSigner(env = process.env) {
     signers: [{ address: account.address, status: "current", valid_from: env.RECEIPT_SIGNER_SINCE || null, valid_until: null }, ...retired.map((r) => ({ ...r, status: "retired" }))],
     // Returns the body with a signed receipt added; the verdict fields are untouched. requestId: one the route already
     // put in its answer (the share link of POST /v1/token/verdict names it); a fresh one otherwise.
-    async sign(body, { route, input, payment = null, requestId = null }) {
+    pq: pqSigner || null,
+    async sign(body, { route, input, payment = null, requestId = null, pq = false }) {
       const cert = await certificate;
       // A transaction check is bound to the exact transaction and valid only for a short time (see binding.js).
       const binding = /(^POST \/v1\/check(\/explain)?$)|(^mcp presign_check(_explain)?$)/.test(route) ? bindingFor(input) : null;
@@ -189,9 +193,11 @@ export function createSigner(env = process.env) {
         signer: account.address,
         algorithm: "eip191-canonical-json-v1",
       };
-      const unsigned = { ...body, receipt };
-      const signature = await account.signMessage({ message: canonicalJson(unsigned) });
-      return { ...body, receipt: { ...receipt, signature } };
+      const message = canonicalJson({ ...body, receipt });
+      const signature = await account.signMessage({ message });
+      // The PQ cosignature binds the same bytes: SHA-256 of the message the EIP-191 signature covers.
+      const pqCosignature = pq && pqSigner ? pqSigner.cosign(sha256(message)) : null;
+      return { ...body, receipt: { ...receipt, signature, ...(pqCosignature && { pq_cosignature: pqCosignature }) } };
     },
     // EIP-191 personal_sign over a text by the same key: the share links of POST /v1/token/verdict (src/token-share.js),
     // which carry their own prefix so a share signature never reads as a receipt.
@@ -203,13 +209,16 @@ export function createSigner(env = process.env) {
 
 // Checks a signed body: the signature recovers to receipt.signer, and (with a
 // signer list) that address is one of ours. Optionally checks the input hash.
-export async function verifyReceipt(body, { signers = [], route, input, authority = AUTHORITY, service = SERVICE } = {}) {
+// pqKeyIds: the published PQ key ids (SHA-256 of the public key); when given, a cosignature by another key fails.
+export async function verifyReceipt(body, { signers = [], route, input, authority = AUTHORITY, service = SERVICE, pqKeyIds = null } = {}) {
   const r = body && body.receipt;
   if (!r || typeof r.signature !== "string") return { valid: false, reason: "no receipt.signature in the body" };
-  const { signature, ...rest } = r;
+  // pq_cosignature is added after the EIP-191 signature, so it is not part of the signed message.
+  const { signature, pq_cosignature: pqCosignature, ...rest } = r;
+  const message = canonicalJson({ ...body, receipt: rest });
   let recovered;
   try {
-    recovered = await recoverMessageAddress({ message: canonicalJson({ ...body, receipt: rest }), signature });
+    recovered = await recoverMessageAddress({ message, signature });
   } catch (err) {
     return { valid: false, reason: `signature does not parse: ${err.message}` };
   }
@@ -226,6 +235,12 @@ export async function verifyReceipt(body, { signers = [], route, input, authorit
   if (route !== undefined && input !== undefined) out.input_matches = inputHash(route, input) === r.input_sha256;
   if ((signers.length || r.cert) && !known) return { ...out, valid: false, reason: "signed, but not by a presign-guard signer" };
   if (out.input_matches === false) return { ...out, valid: false, reason: "signed, but for a different request input" };
+  // Present means checked, fail-closed (Agent OS pq-hybrid-v1): a receipt with a broken cosignature is not valid.
+  if (pqCosignature !== undefined) {
+    const pq = verifyPqCosignature(pqCosignature, sha256(message), { trustedKeyIds: pqKeyIds });
+    out.pq_cosignature = pq;
+    if (!pq.valid) return { ...out, valid: false, reason: `the post-quantum cosignature failed: ${pq.code} (${pq.reason})` };
+  }
   return out;
 }
 
@@ -239,8 +254,10 @@ export function signPaidResponses(signer, paidRoutes) {
     const json = res.json.bind(res);
     res.json = (body) => {
       if (res.statusCode !== 200 || !body || typeof body !== "object" || Array.isArray(body)) return json(body);
-      const input = req.method === "GET" ? { ...req.query } : req.body;
-      signer.sign(body, { route, input, payment: paymentFromHeaders(req.headers), requestId: res.locals.receiptRequestId }).then(json, (err) => {
+      // ?pq=1 asks for the post-quantum cosignature; it is not part of the request input.
+      const { pq: _pq, ...query } = req.query || {};
+      const input = req.method === "GET" ? query : req.body;
+      signer.sign(body, { route, input, payment: paymentFromHeaders(req.headers), requestId: res.locals.receiptRequestId, pq: wantsPq(req) }).then(json, (err) => {
         console.warn(`receipt signing failed on ${route}: ${err.message}`);
         json(body); // an unsigned verdict beats no verdict
       });

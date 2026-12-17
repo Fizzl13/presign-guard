@@ -7,6 +7,7 @@ import { createRefusalLog } from "./src/refusal-log.js";
 import { createErrorReporter } from "./src/error-report.js";
 import express from "express";
 import { securityHeaders } from "./src/security-headers.js";
+import { securityTxtRoute } from "./src/security-txt.js";
 import { headGuard } from "./src/head-guard.js";
 import { nohumansClaim } from "./src/nohumans-claim.js";
 import { fileURLToPath } from "node:url";
@@ -225,7 +226,7 @@ const SIGNER = createSigner();
 const app = express();
 app.set("trust proxy", trustProxyHops());
 // The Render address sends every request to presign-guard.fizzl.eu (src/canonical-host.js), the health check aside.
-app.use(canonicalHost(PUBLIC_URL));
+app.use(canonicalHost(PUBLIC_URL, { redirectRailway: process.env.BACKGROUND_JOBS !== "off" }));
 // Search-word paths (/v1/sanctions-screening and others, src/bazaar-aliases.js): the same routes, listed in the Bazaar
 // under the words buyers search for.
 app.use(bazaarAliases(PRESIGN_ALIASES));
@@ -301,6 +302,8 @@ app.get("/openapi.json", (_req, res) => {
   if (MPP) mppPayModule.addMppOffers(spec, { categories: ["security", "payments", "blockchain"], docs: { homepage: PUBLIC_URL, apiReference: `${PUBLIC_URL}/openapi.json`, llms: `${PUBLIC_URL}/skill.md` }, contact: CONTACT, include: (path, method) => `${method} ${path}` in ROUTES, tempo: MPP.tempo, session: MPP_SESSION?.offer ? { currency: MPP_SESSION.currency } : null, xrpl: MPP.xrpl });
   res.json(spec);
 });
+// Where to report a security problem (RFC 9116).
+for (const p of ["/.well-known/security.txt", "/security.txt"]) app.get(p, securityTxtRoute(PUBLIC_URL));
 app.get("/.well-known/x402", (_req, res) => res.json(wellKnown(PUBLIC_URL, { credits: Boolean(creditStore) })));
 app.get("/.well-known/x402-trust.txt", x402TrustTxtRoute());
 
@@ -329,10 +332,14 @@ app.use(signPageRouter({
   localSigner: async () => ({ signing: Boolean(SIGNER), signers: SIGNER ? SIGNER.signers : [], certificate: SIGNER ? await SIGNER.certificate() : null }),
   remotes: { "x402-doctor": `${DOCTOR_URL}/.well-known/x402-doctor-signer.json` },
 }));
+// The post-quantum receipt key (src/pq-cosign.js): published even when off, so a client can see it is off.
+const pqKeys = () => (SIGNER && SIGNER.pq ? SIGNER.pq.keyFile(SERVICE) : { service: SERVICE, keys: [], note: "Post-quantum cosignatures are off (no PQ_SIGNER_SEED)." });
+app.get("/.well-known/fizzl-pq-keys.json", (_req, res) => res.set("cache-control", "public, max-age=300").set("access-control-allow-origin", "*").json({ ...pqKeys(), how: "Ask for a cosignature with the header X-Fizzl-PQ: 1 or ?pq=1 on a paid HTTP route; it is in receipt.pq_cosignature. Signed bytes: UTF-8 of domainPrefix + payload_digest, payload_digest = SHA-256 of the message the EIP-191 signature covers (canonical JSON of the body with the receipt minus signature and pq_cosignature). key id = SHA-256 of the public key. POST /v1/verify checks both signatures." }));
+app.get("/.well-known/jwks.json", (_req, res) => res.set("cache-control", "public, max-age=300").set("access-control-allow-origin", "*").json({ keys: SIGNER && SIGNER.pq ? [SIGNER.pq.jwk()] : [] }));
 app.post("/v1/verify", express.json({ limit: "256kb" }), async (req, res) => {
   const { response, route, input } = req.body || {};
   const body = response && typeof response === "object" ? response : req.body;
-  res.json(await verifyReceipt(body, { signers: SIGNER ? SIGNER.signers : [], route, input, authority: AUTH }));
+  res.json(await verifyReceipt(body, { signers: SIGNER ? SIGNER.signers : [], route, input, authority: AUTH, pqKeyIds: SIGNER && SIGNER.pq ? [SIGNER.pq.keyId] : null }));
 });
 
 // Usage log: every check with what was sent, for the dashboard at

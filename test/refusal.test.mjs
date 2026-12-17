@@ -14,6 +14,13 @@ test("every paid route's 402 names presign-guard's refusal endpoint", () => {
   }
 });
 
+test("every paid route's 402 also says how to reach us about a monthly plan", () => {
+  for (const [key, r] of Object.entries(x402Routes(EVM, "eip155:8453"))) {
+    assert.deepEqual(r.extensions.contact.info, { email: "frits@fizzl.eu", note: "Running this check on every payment in your product? Ask about a monthly plan." }, key);
+    assert.ok(JSON.stringify(r.extensions.contact).length < 200, "small: the 402 travels in a header too");
+  }
+});
+
 test("the offer hash matches x402-doctor's (the same canonical JSON)", () => {
   // Doctor's test/refusal.test.js uses this entry too; both must hash it alike, whatever the key order.
   const a = { scheme: "exact", network: "eip155:8453", amount: "10000", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", payTo: EVM, maxTimeoutSeconds: 60, extra: { name: "USD Coin", version: "2" } };

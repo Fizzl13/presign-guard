@@ -1788,10 +1788,17 @@ export async function explain(result, lang) {
 // builderCode: optional Base Builder Code (env BUILDER_CODE), so Base can attribute the payments to Fizzl.
 // stellar: optional { network, payTo }; every route can then also be paid in USDC on Stellar.
 // extraEvm: [{ network, payTo }] for USDC on Polygon, Arbitrum and Avalanche (src/extra-evm.js).
+// A way for whoever pays our checks in a product to reach us (17 Dec 2026): x402 gives us a wallet, not a contact, and
+// repeat payers we can't identify can't ask for a monthly plan. Kept tiny: the 402 also travels base64 in a header.
+export const CONTACT = { email: "frits@fizzl.eu", note: "Running this check on every payment in your product? Ask about a monthly plan." };
+export function contactExtension() {
+  return { contact: { info: { ...CONTACT } } };
+}
+
 export function x402Routes(payTo, network = "eip155:8453", solana = null, xrpl = null, algorand = null, builderCode = null, stellar = null, xlayer = null, monad = null, extraEvm = [], near = null) {
   if (!payTo) throw new Error("PAY_TO address is required");
   // refusal (draft, src/refusal.js): where a buyer that doesn't pay can say why.
-  const sellerExtensions = { ...merchantExtension, ...builderCodeExtension(builderCode), ...paymentIdentifierExtension, ...refusalExtension(process.env.PUBLIC_URL ?? "https://presign-guard.fizzl.eu") };
+  const sellerExtensions = { ...merchantExtension, ...builderCodeExtension(builderCode), ...paymentIdentifierExtension, ...refusalExtension(process.env.PUBLIC_URL ?? "https://presign-guard.fizzl.eu"), ...contactExtension() };
   const route = (path, description) => ({
     accepts: [
       { scheme: "exact", price: `$${ROUTES[path].price}`, network, payTo },
