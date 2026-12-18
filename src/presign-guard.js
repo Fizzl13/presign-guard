@@ -52,6 +52,7 @@ import { secondOpinion, intentCheck, CLAUDE_MODEL, claudeModelParams } from "./j
 import { intentAmountReasons } from "./intent-amount.js";
 import { checkMandatePayment } from "./mandate.js";
 import { parseRequirements, checkX402Payment } from "./x402-requirements.js";
+import { handlesScheme, checkX402Scheme } from "./x402-schemes.js";
 import { createSimulator, simulationReasons, simulationEffects, SIMULATED_CHAINS } from "./simulate.js";
 import { isXrplRequest, parseXrplRequest, analyzeXrpl } from "./xrpl.js";
 import { isOwsContext, owsToCheck, owsResult } from "./ows.js";
@@ -586,7 +587,7 @@ function parseSignature(raw, chainId) {
     if (!verifying) throw new ValidationError(`${primaryType} signatures need domain.verifyingContract`);
     return verifying;
   };
-  const base = { primaryType, target: verifying, grants: [], revoke: false, ...(typeof domain.name === "string" && domain.name && { domainName: domain.name.slice(0, 64) }), ...(typeof domain.version === "string" && domain.version && { domainVersion: domain.version.slice(0, 16) }) };
+  const base = { primaryType, typed: { domain, message }, target: verifying, grants: [], revoke: false, ...(typeof domain.name === "string" && domain.name && { domainName: domain.name.slice(0, 64) }), ...(typeof domain.version === "string" && domain.version && { domainVersion: domain.version.slice(0, 16) }) };
 
   // TapeRelay (TapeOut containers' relay servers): session and developer keys, revocations, messages (taperelay.js)
   const tapeRelay = parseTapeRelay(primaryType, domain, message);
@@ -736,10 +737,11 @@ export function parseRequest(body) {
       payment: { chainId: req.chainId, from: toAddress(msg.from, "message.from"), to: req.grants[0].spender, token: req.grants[0].token, value: req.grants[0].amount, nonce: String(msg.nonce ?? "") },
     };
   }
-  // Optional: the x402 payment requirements this EIP-3009 payment answers (one entry of the 402's accepts list,
-  // as { accepted: {…} } or the entry itself); x402-requirements.js checks the signature pays exactly that.
+  // Optional: the x402 payment requirements this payment answers (one entry of the 402's accepts list, as
+  // { accepted: {…}, payload?: { salt, saltNonce } } or the entry itself). x402-requirements.js checks an "exact"
+  // EIP-3009 payment; x402-schemes.js checks upto, auth-capture and exact through Permit2.
   if (body.x402 !== undefined && body.x402 !== null && req.kind !== "userop" && req.kind !== "signed_transaction" && req.kind !== "solana") {
-    if (req.kind !== "transfer_authorization") throw new ValidationError("x402 applies to EIP-3009 payment signatures (TransferWithAuthorization)");
+    if (req.kind !== "transfer_authorization" && req.kind !== "permit2_transfer") throw new ValidationError("x402 applies to x402 payment signatures: EIP-3009 (TransferWithAuthorization, ReceiveWithAuthorization) or a Permit2 transfer (PermitTransferFrom, PermitWitnessTransferFrom)");
     try { req.x402 = parseRequirements(body.x402); } catch (err) { throw new ValidationError(err.message); }
   }
   if (req.x402) req.x402PayeeName = parsePayeeName(body.x402);
@@ -1559,6 +1561,12 @@ async function analyzeAny(req) {
 
   if (req.revoke) add("REVOKES_APPROVAL", "info", req.revokedSpender ?? req.target);
   const walletAges = await ages;
+  // upto, auth-capture and exact-through-Permit2 (src/x402-schemes.js): offline, so judged up front. A Permit2
+  // transfer to the canonical x402 proxy or collector whose witness or nonce binds the seller is an x402 payment,
+  // not an open signature transfer.
+  const x402Scheme = req.x402 && req.typed && handlesScheme(req.x402, req.primaryType)
+    ? checkX402Scheme(req.x402, { chainId: req.chainId, primaryType: req.primaryType, domain: req.typed.domain, message: req.typed.message }, { now })
+    : null;
 
   for (const g of req.grants) {
     const token = { token: g.token };
@@ -1574,7 +1582,10 @@ async function analyzeAny(req) {
     if (g.allForAll) add("APPROVAL_FOR_ALL", "orange", g.spender, token);
     else if (g.unlimited) add(g.mode === "transfer" ? "UNLIMITED_TRANSFER" : "UNLIMITED_APPROVAL", "orange", g.spender, token);
 
-    if (g.mode === "transfer") add("SIGNATURE_TRANSFER", "orange", g.spender, token);
+    if (g.mode === "transfer") {
+      if (x402Scheme?.permit2Verified) add("X402_PERMIT2_PAYMENT", "info", g.spender, { ...token, amount: g.amount.toString() });
+      else add("SIGNATURE_TRANSFER", "orange", g.spender, token);
+    }
 
     if (!isContract(g.spender)) {
       // Signatures granting a plain wallet access are almost always phishing.
@@ -1642,13 +1653,14 @@ async function analyzeAny(req) {
 
   // Not what the seller asked (x402 requirements): paying more, someone else, another token or chain is red.
   if (req.x402) {
-    const g = req.grants[0];
-    const x = checkX402Payment(req.x402, { chainId: req.chainId, to: g.spender, token: g.token, value: g.amount, validBefore: g.expiresAt, domainName: req.domainName, domainVersion: req.domainVersion }, { now });
+    const g = req.grants[0] ?? { spender: req.target, amount: 0n };
+    const x = x402Scheme ?? checkX402Payment(req.x402, { chainId: req.chainId, to: g.spender, token: g.token, value: g.amount, validBefore: g.expiresAt, domainName: req.domainName, domainVersion: req.domainVersion }, { now });
     for (const f of x.failures) { const { code, ...d } = f; add(code, "red", g.spender, d); }
     for (const w of x.warnings) { const { code, ...d } = w; add(code, "orange", g.spender, d); }
     for (const n of x.notes) { const { code, ...d } = n; add(code, "info", g.spender, d); }
     if (x.ok) add("X402_REQUIREMENTS_MATCH", "info", g.spender, { amount: g.amount.toString() });
-    await payeeNameReasons(req, req.x402.network ?? `eip155:${req.chainId}`, g.spender, add);
+    // The seller is payTo, not the proxy or collector this signature names.
+    await payeeNameReasons(req, req.x402.network ?? `eip155:${req.chainId}`, x402Scheme && req.x402.payTo ? req.x402.payTo : g.spender, add);
   }
 
   // Outside the agent's mandate is red: signing would spend beyond what the principal granted.

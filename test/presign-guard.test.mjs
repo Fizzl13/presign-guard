@@ -1313,6 +1313,47 @@ test("x402 payment for more, to someone else, in another token or on another cha
   assert.ok(!codes(await check({ ...payment(EOA, "20000"), x402: { ...accepted().accepted, network: "base", maxAmountRequired: "20000", amount: undefined } })).includes("X402_NETWORK_MISMATCH"), "v1 network names and maxAmountRequired, without the accepted wrapper");
 });
 
+// upto / auth-capture / exact through Permit2 (src/x402-schemes.js): the agent signs to the canonical x402 proxy or
+// collector, and the seller is bound through the witness or the nonce.
+const UPTO_PROXY = "0x4020A4f3b7b90ccA423B9fabCc0CE57C6C240002";
+const UPTO_FAC = "0x4f1d5c3a8e2b7f9061d3e5a7c9b2f4e6a8d0c1b3";
+const uptoPermit2Sig = (witness = {}) => sig("PermitWitnessTransferFrom", {
+  permitted: { token: TOKEN, amount: "5000000" }, spender: UPTO_PROXY, nonce: "1", deadline: String(Math.floor(Date.now() / 1000) + 300),
+  witness: { to: EOA, facilitator: UPTO_FAC, validAfter: "0", ...witness },
+}, { name: "Permit2" });
+const uptoAccepted = () => ({ accepted: { scheme: "upto", network: "eip155:8453", amount: "5000000", asset: TOKEN, payTo: EOA, maxTimeoutSeconds: 300, extra: { name: "USD Coin", version: "2", facilitatorAddress: UPTO_FAC } } });
+
+test("x402 upto through Permit2 that pays the seller what it asked is green: an x402 payment, not an open signature transfer", async () => {
+  const r = await check({ ...uptoPermit2Sig(), x402: uptoAccepted() });
+  assert.equal(r.body.verdict, "green", JSON.stringify(r.body.reasons));
+  assert.ok(codes(r).includes("X402_PERMIT2_PAYMENT"));
+  assert.ok(codes(r).includes("X402_UPTO_MAXIMUM"));
+  assert.ok(codes(r).includes("X402_REQUIREMENTS_MATCH"));
+  assert.ok(!codes(r).includes("SIGNATURE_TRANSFER"));
+});
+
+test("x402 upto through Permit2 to another recipient is red; without the 402 it stays an orange signature transfer", async () => {
+  const bad = await check({ ...uptoPermit2Sig({ to: GOOD }), x402: uptoAccepted() });
+  assert.equal(bad.body.verdict, "red");
+  assert.ok(codes(bad).includes("X402_RECIPIENT_MISMATCH"));
+  assert.ok(codes(bad).includes("SIGNATURE_TRANSFER"), "not verified, so the transfer warning stays");
+  const bare = await check(uptoPermit2Sig());
+  assert.ok(codes(bare).includes("SIGNATURE_TRANSFER"));
+  assert.ok(!codes(bare).includes("X402_PERMIT2_PAYMENT"));
+});
+
+test("x402 batch-settlement deposit: orange 'not checked', not a false recipient mismatch", async () => {
+  const r = await check({ ...payment(GOOD, "5000000"), x402: { accepted: { ...uptoAccepted().accepted, scheme: "batch-settlement" } } });
+  assert.ok(codes(r).includes("X402_SCHEME_NOT_CHECKED"));
+  assert.ok(!codes(r).includes("X402_RECIPIENT_MISMATCH"));
+  assert.equal(r.body.verdict, "orange");
+});
+
+test("x402 on a Permit2 allowance (PermitSingle) is refused: it is not an x402 payment", async () => {
+  const r = await check({ ...sig("PermitSingle", { details: { token: TOKEN, amount: "5000000", expiration: FAR, nonce: "0" }, spender: GOOD, sigDeadline: FAR }), x402: uptoAccepted() });
+  assert.equal(r.status, 400);
+});
+
 test("x402: a signature valid far beyond the seller's timeout, or another EIP-712 domain, is orange", async () => {
   const long = await check({ ...payment(EOA, "20000", String(Math.floor(Date.now() / 1000) + 7 * 86400)), x402: accepted() });
   assert.equal(long.body.verdict, "orange");
