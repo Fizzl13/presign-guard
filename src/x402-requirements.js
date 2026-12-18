@@ -6,6 +6,8 @@
 // The agent passes the requirements it is paying (`accepted`, one entry of the 402's accepts list); every
 // check reads the payment from the typed data about to be signed, never from a claim. Offline, no sources.
 
+import { parseSchemeExtra, parsePayloadHints } from "./x402-schemes.js";
+
 const AMOUNT_RE = /^(0|[1-9][0-9]*)$/;
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 // x402 v1 network names for the EVM chains presign-guard checks; v2 uses CAIP-2 (eip155:<id>).
@@ -37,6 +39,10 @@ export function parseRequirements(raw) {
     payTo: a.payTo !== undefined ? String(a.payTo).toLowerCase() : undefined,
     maxTimeoutSeconds: a.maxTimeoutSeconds,
     extra: a.extra && typeof a.extra === "object" ? { name: a.extra.name, version: a.extra.version } : undefined,
+    // For upto, auth-capture and exact-through-Permit2 (x402-schemes.js): the extra fields those schemes bind,
+    // and the salt the client put next to its signature (raw.payload, beside accepted).
+    schemeExtra: parseSchemeExtra(a.extra),
+    payload: raw && typeof raw === "object" && raw.payload ? parsePayloadHints(raw.payload) : {},
   };
 }
 
