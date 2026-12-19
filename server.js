@@ -275,7 +275,7 @@ app.get("/", (_req, res) => res.json({
   feedback: `POST ${PUBLIC_URL}/feedback`,
   // Directory listings, also here: crawlers that ask for */* get this JSON, not the page.
   listings: {
-    smithery: "https://smithery.ai/servers/frits-zwager/presign-guard",
+    glama: "https://glama.ai/mcp/connectors/io.github.Fizzl13/presign-guard",
     agentic_market: "https://agentic.market/services/presign-guard-fizzl-eu",
     mcpservers: "https://mcpservers.org/servers/presign-guard-fizzl-eu",
   },
