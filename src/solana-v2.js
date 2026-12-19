@@ -70,15 +70,16 @@ export function decodeV1V2(bytes) {
   const keys = [];
   for (let i = 0; i < numAddresses; i++) keys.push(addr(take(32, "the addresses")));
   if (new Set(keys).size !== keys.length) throw new SolanaV2Error("an address appears twice");
-  // SIMD-0385: bits 0-1 the priority fee (both or neither), 2 compute units, 3 loaded data size, 4 heap size.
-  if (configMask & ~0x1f) throw new SolanaV2Error("unknown config mask bits");
+  // SIMD-0385: bits 0-1 the priority fee (both or neither), 2 compute units, 3 loaded data size, 4 heap size. Bits
+  // past 4 are refused by choice (the spec keeps them for future fields): a field we cannot read is not judged.
+  if (configMask & ~0x1f) throw new SolanaV2Error("unknown config mask bits (a field this check does not know yet)");
   if ((configMask & 3) === 1 || (configMask & 3) === 2) throw new SolanaV2Error("the priority fee needs both config bits 0 and 1");
   let popcount = 0;
   for (let m = configMask; m; m &= m - 1) popcount++;
   const configValues = [];
   for (let i = 0; i < popcount; i++) {
     const v = take(4, "the config values");
-    configValues.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] * 2 ** 24));
+    configValues.push((v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] << 24)) >>> 0); // unsigned u32
   }
   // The priority fee in total lamports (u64 from the first two values), charged even when the transaction fails.
   const priorityFee = (configMask & 3) === 3 ? BigInt(configValues[0]) + (BigInt(configValues[1]) << 32n) : 0n;

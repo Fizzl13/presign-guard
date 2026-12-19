@@ -173,6 +173,15 @@ test("v1 config: the priority fee is shown (orange above 0.01 SOL); one fee bit 
   const big = fee(5_000_000_000).find((r) => r.code === "SOLANA_PRIORITY_FEE"); // 5 SOL, above 2^32 lamports
   assert.equal(big.severity, "orange");
   assert.equal(big.details.lamports, "5000000000");
+  // Halves of 2^31 or more stay unsigned: 3 SOL (low half 3e9), and a high half of 2^31.
+  const three = fee(3_000_000_000).find((r) => r.code === "SOLANA_PRIORITY_FEE");
+  assert.equal(three.details.lamports, "3000000000");
+  assert.equal(three.severity, "orange");
+  const huge = solanaFormatReasons(parseSolanaRequest({ transaction: b64(v1Approve({ mask: 3, values: [5000, 2 ** 31] }).bytes) })).find((r) => r.code === "SOLANA_PRIORITY_FEE");
+  assert.equal(huge.details.lamports, String((2n ** 31n << 32n) + 5000n));
+  // The orange edge: exactly 0.01 SOL is info, one lamport more is orange.
+  assert.equal(fee(10_000_000).find((r) => r.code === "SOLANA_PRIORITY_FEE").severity, "info");
+  assert.equal(fee(10_000_001).find((r) => r.code === "SOLANA_PRIORITY_FEE").severity, "orange");
   assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 1, values: [1] }).bytes) }), /both config bits/);
   assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 32, values: [1] }).bytes) }), /unknown config mask bits/);
   assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 16, values: [1000] }).bytes) }), /heap size/);
