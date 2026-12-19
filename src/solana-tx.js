@@ -53,7 +53,7 @@ export function parseSolanaRequest(body) {
   if (!raw || raw.length > MAX_V2_CHARS || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw new SolanaValidationError("transaction must be the base64 wire transaction about to be signed (as returned by the dapp or getBase64EncodedWireTransaction)");
   const bytes = new Uint8Array(Buffer.from(raw, "base64"));
   if (isV1OrV2(bytes)) return parseV1V2Request(body, raw, bytes);
-  if (raw.length > MAX_TX_CHARS) throw new SolanaValidationError("transaction is longer than a legacy or v0 Solana transaction can be (1,232 bytes)");
+  if (raw.length > MAX_TX_CHARS || bytes.length > 1232) throw new SolanaValidationError("transaction is longer than a legacy or v0 Solana transaction can be (1,232 bytes)");
   let message;
   try {
     const tx = getTransactionDecoder().decode(getBase64Encoder().encode(raw));
@@ -91,7 +91,7 @@ function parseV1V2Request(body, raw, bytes) {
   const agentExecutes = instructions.map((ix, index) => coreExecuteOf(ix, index)).filter(Boolean);
   return {
     transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes,
-    agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: tx.version, usesLookupTables: false,
+    agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: tx.version, usesLookupTables: false, priorityFee: tx.priorityFee,
     ...(tx.version === 2 ? { cluster: "edgenet", network: EDGENET, typedSigners: typedSigners(tx) } : { cluster: "mainnet", network: SOLANA_MAINNET_NETWORK }),
   };
 }
@@ -99,9 +99,18 @@ function parseV1V2Request(body, raw, bytes) {
 // What the v2 format itself says: it runs only on test clusters, and who signs with which scheme. An ML-DSA-44
 // signer whose key and bump don't derive its address, or whose signature (when present) doesn't verify, is refused by
 // every validator: orange, the payment won't go through.
+const HIGH_PRIORITY_FEE = 10_000_000n; // lamports (0.01 SOL): typical priority fees are well under 0.001 SOL
+
 export function solanaFormatReasons(req) {
-  if (req.cluster !== "edgenet") return [];
-  const out = [{ code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: "a v2 transaction (SIMD-0759): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it" } }];
+  const fee = [];
+  // v1/v2 carry the priority fee as total lamports in the header (SIMD-0385), paid by the fee payer even if the
+  // transaction fails.
+  if (req.priorityFee > 0n) {
+    const high = req.priorityFee > HIGH_PRIORITY_FEE;
+    fee.push({ code: "SOLANA_PRIORITY_FEE", severity: high ? "orange" : "info", subject: req.feePayer, details: { lamports: String(req.priorityFee), sol: Number(req.priorityFee) / 1e9, note: high ? "a priority fee far above what transactions normally pay; the fee payer pays it even if the transaction fails" : "the priority fee the fee payer pays, even if the transaction fails" } });
+  }
+  if (req.cluster !== "edgenet") return fee;
+  const out = [...fee, { code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: "a v2 transaction (SIMD-0759): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it" } }];
   for (const s of req.typedSigners ?? []) {
     const base = { signerIndex: s.index, scheme: "ML-DSA-44 (NIST FIPS 204)", feePayer: s.feePayer };
     if (!s.addressMatches) {

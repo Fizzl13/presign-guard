@@ -64,7 +64,7 @@ test("reasons: a valid PQ signer is info; a broken one is orange; every v1/v2 tr
   assert.match(r.details.note, /does not verify/);
   const otherKey = parseSolanaRequest({ transaction: b64(with_(SIG_AT + 2, (b, o) => { b[o] ^= 0xff; })) });
   assert.match(solanaFormatReasons(otherKey).find((x) => x.code === "SOLANA_TYPED_SIGNER_INVALID").details.note, /another address/);
-  // A legacy/v0 transaction has no format reasons.
+  // A legacy/v0 transaction (and a v1 one without a priority fee) has no format reasons.
   assert.deepEqual(solanaFormatReasons({ cluster: "mainnet" }), []);
 });
 
@@ -81,12 +81,13 @@ test("malformed v2: an unknown scheme, bytes after the signatures, or a cut-off 
 });
 
 // A hand-built v1 transaction (VersionByte 129, Ed25519 signatures): an unlimited token Approve by the wallet.
-function v1Approve() {
+function v1Approve({ mask = 0, values = [] } = {}) {
   const W = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", TA = "2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", OTHER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM", TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
   const enc = (a) => [...k.getAddressEncoder().encode(k.address(a))];
   const data = [4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-  const bytes = [129, 1, 0, 2, 0, 0, 0, 0, ...new Array(32).fill(7), 1, 4, ...enc(W), ...enc(TA), ...enc(OTHER), ...enc(TOKEN),
-    3, 3, data.length, 0, 1, 2, 0, ...data, ...new Array(64).fill(0)];
+  const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  const bytes = [129, 1, 0, 2, ...u32(mask), ...new Array(32).fill(7), 1, 4, ...enc(W), ...enc(TA), ...enc(OTHER), ...enc(TOKEN),
+    ...values.flatMap(u32), 3, 3, data.length, 0, 1, 2, 0, ...data, ...new Array(64).fill(0)];
   return { bytes: new Uint8Array(bytes), W, OTHER };
 }
 
@@ -153,6 +154,7 @@ test("the check end to end: a v1 transaction is solana:mainnet, simulated on mai
   assert.equal(answer.subject.network, "solana:mainnet");
   assert.ok(!codes(answer.reasons).includes("SOLANA_TEST_CLUSTER_TX"));
   assert.ok(codes(answer.reasons).includes("SOLANA_UNLIMITED_DELEGATE"));
+  assert.ok(urls.includes("https://api.mainnet-beta.solana.com"));
   assert.ok(urls.filter((u) => u.includes("solana")).every((u) => !u.includes("edgenet")));
 });
 
@@ -161,4 +163,22 @@ test("typed signer address: the System Program derived address of (typed-signer,
   const s = tx.signatures[0];
   assert.equal(typedSignerAddress(1, s.publicKey, 254).address, PAYER);
   assert.notEqual(typedSignerAddress(2, s.publicKey, 254).address, PAYER); // the scheme is part of the address
+});
+
+test("v1 config: the priority fee is shown (orange above 0.01 SOL); one fee bit alone, unknown bits or a bad heap size are refused", () => {
+  const fee = (lamports) => solanaFormatReasons(parseSolanaRequest({ transaction: b64(v1Approve({ mask: 3, values: [lamports % 2 ** 32, Math.floor(lamports / 2 ** 32)] }).bytes) }));
+  const small = fee(5000).find((r) => r.code === "SOLANA_PRIORITY_FEE");
+  assert.equal(small.severity, "info");
+  assert.equal(small.details.lamports, "5000");
+  const big = fee(5_000_000_000).find((r) => r.code === "SOLANA_PRIORITY_FEE"); // 5 SOL, above 2^32 lamports
+  assert.equal(big.severity, "orange");
+  assert.equal(big.details.lamports, "5000000000");
+  assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 1, values: [1] }).bytes) }), /both config bits/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 32, values: [1] }).bytes) }), /unknown config mask bits/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(v1Approve({ mask: 16, values: [1000] }).bytes) }), /heap size/);
+  assert.equal(parseSolanaRequest({ transaction: b64(v1Approve({ mask: 16 | 4, values: [200000, 64 * 1024] }).bytes) }).version, 1);
+});
+
+test("legacy/v0: over 1,232 bytes is refused even within the old 2,400-character limit", () => {
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(1500).fill(1)) }), /1,232 bytes/);
 });

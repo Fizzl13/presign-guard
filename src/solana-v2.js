@@ -1,4 +1,5 @@
-// Solana v1 and v2 transactions (SIMD-0385, SIMD-0759): the formats Anza's post-quantum test cluster Edgenet runs.
+// Solana v1 and v2 transactions (SIMD-0385, SIMD-0759): v1 is live on mainnet; v2 runs on Anza's post-quantum test
+// cluster Edgenet.
 // v1 (VersionByte 129) is the larger, simpler encoding: header, config mask, lifetime, addresses, config values,
 // instruction headers and payloads, then 64-byte Ed25519 signatures. v2 (VersionByte 130) replaces the signatures with
 // typed signatures: a scheme byte (0x00 Ed25519, 0x01 ML-DSA-44), then for ML-DSA-44 a bump, the 1,312-byte public key
@@ -69,12 +70,23 @@ export function decodeV1V2(bytes) {
   const keys = [];
   for (let i = 0; i < numAddresses; i++) keys.push(addr(take(32, "the addresses")));
   if (new Set(keys).size !== keys.length) throw new SolanaV2Error("an address appears twice");
+  // SIMD-0385: bits 0-1 the priority fee (both or neither), 2 compute units, 3 loaded data size, 4 heap size.
+  if (configMask & ~0x1f) throw new SolanaV2Error("unknown config mask bits");
+  if ((configMask & 3) === 1 || (configMask & 3) === 2) throw new SolanaV2Error("the priority fee needs both config bits 0 and 1");
   let popcount = 0;
   for (let m = configMask; m; m &= m - 1) popcount++;
   const configValues = [];
   for (let i = 0; i < popcount; i++) {
     const v = take(4, "the config values");
     configValues.push(v[0] | (v[1] << 8) | (v[2] << 16) | (v[3] * 2 ** 24));
+  }
+  // The priority fee in total lamports (u64 from the first two values), charged even when the transaction fails.
+  const priorityFee = (configMask & 3) === 3 ? BigInt(configValues[0]) + (BigInt(configValues[1]) << 32n) : 0n;
+  if (configMask & 16) {
+    let at = 0;
+    for (let m = configMask & 15; m; m &= m - 1) at++;
+    const heap = configValues[at];
+    if (heap % 1024 !== 0 || heap < 32 * 1024 || heap > 256 * 1024) throw new SolanaV2Error("requested heap size must be a multiple of 1 KiB from 32 to 256 KiB");
   }
   const headers = [];
   for (let i = 0; i < numInstructions; i++) {
@@ -102,7 +114,7 @@ export function decodeV1V2(bytes) {
   return {
     version: version === VERSION_V1 ? 1 : 2,
     header: { numSignerAccounts, numReadonlySignerAccounts, numReadonlyNonSignerAccounts },
-    configMask, configValues, lifetime, keys, instructions, messageBytes, signatures,
+    configMask, configValues, priorityFee, lifetime, keys, instructions, messageBytes, signatures,
   };
 }
 
