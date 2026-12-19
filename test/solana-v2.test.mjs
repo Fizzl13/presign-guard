@@ -74,6 +74,9 @@ test("malformed v2: an unknown scheme, bytes after the signatures, or a cut-off 
   assert.throws(() => parseSolanaRequest({ transaction: b64(FIXTURE.subarray(0, FIXTURE.length - 10)) }), /ends inside/);
   // Over Edgenet's 8,192 bytes, or a legacy transaction over 1,232 bytes: too long.
   assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(8300).fill(130)) }), /base64 wire transaction/);
+  // Exactly one byte over: 8,193 bytes for v2, 4,097 for v1.
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(8193).fill(130)) }), /at most 8,192 bytes/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(4097).fill(129)) }), /at most 4,096 bytes/);
   assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(2000).fill(1)) }), /legacy or v0/);
 });
 
@@ -87,23 +90,37 @@ function v1Approve() {
   return { bytes: new Uint8Array(bytes), W, OTHER };
 }
 
-test("v1: decoded like any Solana transaction, so an unlimited Approve is still orange", () => {
+test("v1 is mainnet's (SIMD-0385, Activated): decoded like any mainnet transaction, so an unlimited Approve is still orange", () => {
   const { bytes, W, OTHER } = v1Approve();
   const req = parseSolanaRequest({ transaction: b64(bytes) });
   assert.equal(req.version, 1);
   assert.equal(req.wallet, W);
-  assert.deepEqual(req.typedSigners, []);
-  assert.deepEqual(codes(solanaFormatReasons(req)), ["SOLANA_TEST_CLUSTER_TX"]);
+  assert.equal(req.cluster, "mainnet");
+  assert.equal(req.network, "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+  assert.equal(req.typedSigners, undefined);
+  assert.deepEqual(solanaFormatReasons(req), []);
   const r = instructionReasons(req).find((x) => x.code === "SOLANA_UNLIMITED_DELEGATE");
   assert.equal(r.subject, OTHER);
 });
 
-test("simulation: a v1/v2 transaction is simulated on Edgenet, not on mainnet", async () => {
+test("simulation: a v1 transaction is simulated on mainnet; a v2 one on Edgenet", async () => {
+  const v1 = parseSolanaRequest({ transaction: b64(v1Approve().bytes) });
+  const v1Urls = [];
+  await simulateSolana(v1, { fetchImpl: async (url) => { v1Urls.push(url); return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "stub" } }); } });
+  assert.ok(v1Urls.length > 0);
+  assert.ok(v1Urls.every((u) => u === "https://api.mainnet-beta.solana.com"));
   const req = parseSolanaRequest({ transaction: b64(FIXTURE) });
   const urls = [];
   await simulateSolana(req, { fetchImpl: async (url) => { urls.push(url); return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "stub" } }); } });
   assert.ok(urls.length > 0);
   assert.ok(urls.every((u) => u === "https://edgenet.solana.com"));
+});
+
+test("x402: a v1 transaction answers mainnet requirements, not Edgenet ones", async () => {
+  const v1 = parseSolanaRequest({ transaction: b64(v1Approve().bytes) });
+  const asked = (network) => parseSolanaRequirements({ scheme: "exact", network, amount: "1", asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM" });
+  assert.ok(!codes(await solanaX402Reasons(v1, asked("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"))).includes("X402_NETWORK_MISMATCH"));
+  assert.ok(codes(await solanaX402Reasons(v1, asked(EDGENET))).includes("X402_NETWORK_MISMATCH"));
 });
 
 test("x402: a v2 transaction answers Edgenet requirements; mainnet requirements are a network mismatch", async () => {
@@ -115,7 +132,7 @@ test("x402: a v2 transaction answers Edgenet requirements; mainnet requirements 
   assert.match(r.reason ?? r.details.reason, /Edgenet/);
 });
 
-test("the check end to end: green with the PQ signer and test-cluster notes, network solana:edgenet", async () => {
+test("the check end to end: a v2 transaction is solana:edgenet with the PQ signer and test-cluster notes (no mainnet funds can move)", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, error: { message: "offline" } });
   let answer;
@@ -124,6 +141,19 @@ test("the check end to end: green with the PQ signer and test-cluster notes, net
   assert.equal(answer.verdict, "green");
   assert.ok(codes(answer.reasons).includes("SOLANA_PQ_SIGNER"));
   assert.ok(codes(answer.reasons).includes("SOLANA_TEST_CLUSTER_TX"));
+  assert.ok(codes(answer.reasons).includes("SIMULATION_UNAVAILABLE"));
+});
+
+test("the check end to end: a v1 transaction is solana:mainnet, simulated on mainnet, with no test-cluster note", async () => {
+  const realFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => { urls.push(String(url)); return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "offline" } }); };
+  let answer;
+  try { answer = await analyze(parseRequest({ type: "solana", transaction: b64(v1Approve().bytes) })); } finally { globalThis.fetch = realFetch; }
+  assert.equal(answer.subject.network, "solana:mainnet");
+  assert.ok(!codes(answer.reasons).includes("SOLANA_TEST_CLUSTER_TX"));
+  assert.ok(codes(answer.reasons).includes("SOLANA_UNLIMITED_DELEGATE"));
+  assert.ok(urls.filter((u) => u.includes("solana")).every((u) => !u.includes("edgenet")));
 });
 
 test("typed signer address: the System Program derived address of (typed-signer, scheme, sha256(key), bump)", () => {

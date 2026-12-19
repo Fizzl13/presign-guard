@@ -15,7 +15,7 @@ import { address, getAddressEncoder, getBase64Encoder, getCompiledTransactionMes
 import { decodeV1V2, isV1OrV2, typedSigners, EDGENET, EDGENET_RPC_URL, MAX_V2_BYTES, SolanaV2Error } from "./solana-v2.js";
 
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
-// v1/v2 transactions (SIMD-0385/0759) run only on test clusters; they are simulated on Edgenet.
+// v2 transactions (SIMD-0759) run only on test clusters; they are simulated on Edgenet. v1 (SIMD-0385) is mainnet's.
 const SOLANA_EDGENET_RPC_URL = process.env.SOLANA_EDGENET_RPC_URL || EDGENET_RPC_URL;
 export const SOLANA_MAINNET_NETWORK = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const SYSTEM = "11111111111111111111111111111111";
@@ -33,7 +33,7 @@ const TOKEN_ACCOUNTS = { 3: 3, 4: 3, 6: 2, 9: 3, 12: 4, 13: 4 };
 const U64_MAX = (1n << 64n) - 1n;
 const UNLIMITED = 1n << 63n; // a delegation this large is "unlimited" in practice
 const MAX_TX_CHARS = 2400; // a legacy or v0 wire transaction is at most 1,232 bytes
-const MAX_V2_CHARS = Math.ceil(MAX_V2_BYTES / 3) * 4; // v1/v2 on Edgenet: up to 8,192 bytes
+const MAX_V2_CHARS = Math.ceil(MAX_V2_BYTES / 3) * 4; // the longest base64 of a v2 transaction (Edgenet: 8,192 bytes)
 const AUTHORITY_TYPES = ["MintTokens", "FreezeAccount", "AccountOwner", "CloseAccount"];
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -75,8 +75,8 @@ export function parseSolanaRequest(body) {
   return { transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes, agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: message.version, usesLookupTables: (message.addressTableLookups ?? []).length > 0, cluster: "mainnet", network: SOLANA_MAINNET_NETWORK };
 }
 
-// A v1 or v2 transaction (src/solana-v2.js): the same shape as above, plus the cluster it can run on (Edgenet) and,
-// for v2, its typed signers (ML-DSA-44 address and signature checked offline).
+// A v1 or v2 transaction (src/solana-v2.js): the same shape as above, plus the cluster it can run on (v1: mainnet;
+// v2: Edgenet) and, for v2, its typed signers (ML-DSA-44 address and signature checked offline).
 function parseV1V2Request(body, raw, bytes) {
   let tx;
   try { tx = decodeV1V2(bytes); } catch (err) {
@@ -92,16 +92,16 @@ function parseV1V2Request(body, raw, bytes) {
   return {
     transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes,
     agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: tx.version, usesLookupTables: false,
-    cluster: "edgenet", network: EDGENET, typedSigners: typedSigners(tx),
+    ...(tx.version === 2 ? { cluster: "edgenet", network: EDGENET, typedSigners: typedSigners(tx) } : { cluster: "mainnet", network: SOLANA_MAINNET_NETWORK }),
   };
 }
 
-// What the v1/v2 format itself says: it runs only on test clusters, and who signs with which scheme. An ML-DSA-44
+// What the v2 format itself says: it runs only on test clusters, and who signs with which scheme. An ML-DSA-44
 // signer whose key and bump don't derive its address, or whose signature (when present) doesn't verify, is refused by
 // every validator: orange, the payment won't go through.
 export function solanaFormatReasons(req) {
   if (req.cluster !== "edgenet") return [];
-  const out = [{ code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: `a v${req.version} transaction (SIMD-0385${req.version === 2 ? " and SIMD-0759" : ""}): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it` } }];
+  const out = [{ code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: "a v2 transaction (SIMD-0759): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it" } }];
   for (const s of req.typedSigners ?? []) {
     const base = { signerIndex: s.index, scheme: "ML-DSA-44 (NIST FIPS 204)", feePayer: s.feePayer };
     if (!s.addressMatches) {

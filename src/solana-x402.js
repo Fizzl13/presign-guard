@@ -94,11 +94,11 @@ function walletTransfers(req) {
 export async function solanaX402Reasons(req, x) {
   const out = [];
   const add = (code, severity, subject, details) => out.push({ code, severity, subject, details });
-  // A legacy/v0 transaction is judged as mainnet; a v1/v2 one runs only on a test cluster (Edgenet).
+  // A legacy, v0 or v1 transaction is judged as mainnet; a v2 one runs only on a test cluster (Edgenet).
   const edgenet = req.cluster === "edgenet";
   const ok = edgenet ? [req.network] : [SOLANA_MAINNET, V1_MAINNET];
   if (x.network && !ok.includes(x.network)) {
-    add("X402_NETWORK_MISMATCH", "red", x.payTo, { reason: `the seller asked for ${x.network}; this is a ${edgenet ? `Solana v${req.version} transaction, which runs only on Edgenet (${req.network})` : "Solana mainnet transaction"}` });
+    add("X402_NETWORK_MISMATCH", "red", x.payTo, { reason: `the seller asked for ${x.network}; this is a ${edgenet ? `Solana v2 transaction, which runs only on Edgenet (${req.network})` : "Solana mainnet transaction"}` });
   }
   if (x.scheme && x.scheme !== "exact") add("X402_SCHEME_UNEXPECTED", "orange", x.payTo, { reason: `scheme "${x.scheme}"; only "exact" is checked leg by leg` });
   const parsed = paymentLegs(x);

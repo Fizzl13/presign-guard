@@ -4,15 +4,18 @@
 // typed signatures: a scheme byte (0x00 Ed25519, 0x01 ML-DSA-44), then for ML-DSA-44 a bump, the 1,312-byte public key
 // and the 2,420-byte signature. An ML-DSA-44 signer's address is a System Program derived address of
 // ("typed-signer", scheme, sha256(public key), bump), so it commits to the key, and the key signs the message (the bytes
-// before the signatures) with that address as the FIPS 204 context. Neither format is live on mainnet: SIMD-0759 is at
-// "Idea", and mainnet refuses VersionByte 129/130. All of this is offline: bytes, hashes and ML-DSA verification.
+// before the signatures) with that address as the FIPS 204 context. v1 is live on mainnet (SIMD-0385, Activated, up to
+// 4,096 bytes); v2 is not: SIMD-0759 is at "Idea", mainnet refuses VersionByte 130, and only test clusters such as
+// Edgenet (up to 8,192 bytes) run it. All of this is offline: bytes, hashes and ML-DSA verification.
 import { createHash } from "node:crypto";
 import { address, getAddressDecoder, getAddressEncoder, isOffCurveAddress } from "@solana/kit";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 
 export const VERSION_V1 = 129;
 export const VERSION_V2 = 130;
-export const MAX_V2_BYTES = 8192; // Edgenet's limit (SIMD-0742); SIMD-0385's own limit is 4,096
+export const MAX_V1_BYTES = 4096; // SIMD-0385, mainnet
+export const MAX_V2_BYTES = 8192; // Edgenet's limit (SIMD-0742)
+const MAX_SIGNATURES = 12; // SIMD-0385
 // Edgenet's genesis hash wnK3YuJPu95kQmNkCsSNZVphQBANPDxqXVrwBQndFWk, as a CAIP-2 chain id (first 32 characters).
 export const EDGENET = "solana:wnK3YuJPu95kQmNkCsSNZVphQBANPDxq";
 export const EDGENET_RPC_URL = "https://edgenet.solana.com";
@@ -53,7 +56,9 @@ export function decodeV1V2(bytes) {
   const numSignerAccounts = u8("the header");
   const numReadonlySignerAccounts = u8("the header");
   const numReadonlyNonSignerAccounts = u8("the header");
+  if (bytes.length > (version === VERSION_V1 ? MAX_V1_BYTES : MAX_V2_BYTES)) throw new SolanaV2Error(`a v${version === VERSION_V1 ? 1 : 2} transaction is at most ${version === VERSION_V1 ? "4,096" : "8,192"} bytes`);
   if (numSignerAccounts < 1 || numReadonlySignerAccounts >= numSignerAccounts) throw new SolanaV2Error("header: the fee payer must be a writable signer");
+  if (numSignerAccounts > MAX_SIGNATURES) throw new SolanaV2Error("more than 12 signatures");
   need(4, "the config mask");
   const configMask = new DataView(bytes.buffer, bytes.byteOffset + o, 4).getUint32(0, true); o += 4;
   const lifetime = addr(take(32, "the lifetime specifier"));
