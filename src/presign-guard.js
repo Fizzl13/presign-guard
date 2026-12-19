@@ -58,7 +58,7 @@ import { isXrplRequest, parseXrplRequest, analyzeXrpl } from "./xrpl.js";
 import { isOwsContext, owsToCheck, owsResult } from "./ows.js";
 import { decodeMessage, parseSignIn, siteOf } from "./message.js";
 import { createHistory, poisoningReasons, transferRecipients, knownLookalikeReasons } from "./poisoning.js";
-import { parseSolanaRequest, instructionReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients } from "./solana-tx.js";
+import { parseSolanaRequest, instructionReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients, solanaFormatReasons } from "./solana-tx.js";
 import { parseSolanaRequirements, solanaX402Reasons } from "./solana-x402.js";
 import { verifyPayeeName, ensReader } from "./payee-name.js";
 import { parseAlgorandRequest, algorandReasons, simulateAlgorand, algorandSimulationReasons, describeAlgorandTxn, ALGORAND_NETWORKS } from "./algorand-tx.js";
@@ -953,6 +953,7 @@ async function analyzeSolana(req) {
       } })).catch(() => ({ reasons: [], sources: [] }))
     : Promise.resolve({ reasons: [], sources: [] });
 
+  for (const r of solanaFormatReasons(req)) add(r.code, r.severity, r.subject, r.details);
   for (const r of instructionReasons(req)) add(r.code, r.severity, r.subject, r.details);
   // Not what the seller asked (x402 requirements, every leg incl. splits): paying more or someone else is red.
   if (req.x402) for (const r of await solanaX402Reasons(req, req.x402)) add(r.code, r.severity, r.subject, r.details);
@@ -981,7 +982,7 @@ async function analyzeSolana(req) {
     reasons,
     subject: {
       kind: "solana_transaction",
-      network: "solana:mainnet",
+      network: req.cluster === "edgenet" ? "solana:edgenet" : "solana:mainnet",
       wallet: req.wallet,
       ...(req.origin && { origin: req.origin }),
       programs: [...new Set(req.instructions.map((ix) => ix.program).filter(Boolean))],

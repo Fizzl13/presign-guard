@@ -1,0 +1,134 @@
+// Solana v1/v2 transactions (SIMD-0385, SIMD-0759) as Edgenet runs them, offline. The fixture is a real Edgenet
+// transaction (77791d24…63e5, slot 402500, 18 Dec 2026): one ML-DSA-44 typed signer as fee payer, bump 254.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import * as k from "@solana/kit";
+import { decodeV1V2, typedSigners, typedSignerAddress, EDGENET } from "../src/solana-v2.js";
+import { parseSolanaRequest, solanaFormatReasons, simulateSolana, instructionReasons } from "../src/solana-tx.js";
+import { solanaX402Reasons, parseSolanaRequirements } from "../src/solana-x402.js";
+import { analyze, parseRequest } from "../src/presign-guard.js";
+
+const FIXTURE = new Uint8Array(readFileSync(new URL("./fixtures/edgenet-v2-ml-dsa-44.bin", import.meta.url)));
+const PAYER = "9LfDG5u6UCQj66tUhYYbM5tUbaHVMXaRAyKhsXXsCk1x";
+const b64 = (bytes) => Buffer.from(bytes).toString("base64");
+// The typed signature is the last 3,734 bytes: scheme, bump, public key (1,312), signature (2,420).
+const SIG_AT = FIXTURE.length - 3734;
+const with_ = (offset, fn) => { const b = new Uint8Array(FIXTURE); fn(b, offset); return b; };
+const codes = (reasons) => reasons.map((r) => r.code);
+
+test("v2: the Edgenet transaction decodes, its ML-DSA-44 signer's address derives from its key and the signature verifies", () => {
+  const tx = decodeV1V2(FIXTURE);
+  assert.equal(tx.version, 2);
+  assert.equal(tx.keys[0], PAYER);
+  assert.deepEqual(tx.header, { numSignerAccounts: 1, numReadonlySignerAccounts: 0, numReadonlyNonSignerAccounts: 4 });
+  assert.equal(tx.messageBytes.length, SIG_AT);
+  assert.equal(tx.signatures[0].scheme, "ml-dsa-44");
+  assert.equal(tx.signatures[0].bump, 254);
+  const [s] = typedSigners(tx);
+  assert.equal(s.derivedAddress, PAYER);
+  assert.equal(s.offCurve, true);
+  assert.equal(s.addressMatches, true);
+  assert.equal(s.valid, true);
+  assert.equal(s.feePayer, true);
+});
+
+test("v2: a changed signature byte fails verification; a changed public key derives another address", () => {
+  const badSig = typedSigners(decodeV1V2(with_(SIG_AT + 2 + 1312 + 100, (b, o) => { b[o] ^= 1; })))[0];
+  assert.equal(badSig.addressMatches, true);
+  assert.equal(badSig.valid, false);
+  const badKey = typedSigners(decodeV1V2(with_(SIG_AT + 2 + 10, (b, o) => { b[o] ^= 1; })))[0];
+  assert.equal(badKey.addressMatches, false);
+  assert.equal(badKey.valid, null);
+  const badBump = typedSigners(decodeV1V2(with_(SIG_AT + 1, (b, o) => { b[o] = 253; })))[0];
+  assert.equal(badBump.addressMatches, false);
+});
+
+test("v2: an all-zero signature is 'not signed yet', not invalid", () => {
+  const unsigned = with_(SIG_AT + 2 + 1312, (b, o) => b.fill(0, o));
+  const req = parseSolanaRequest({ transaction: b64(unsigned) });
+  const pq = solanaFormatReasons(req).find((r) => r.code === "SOLANA_PQ_SIGNER");
+  assert.equal(pq.severity, "info");
+  assert.equal(pq.details.signature, "not signed yet");
+});
+
+test("reasons: a valid PQ signer is info; a broken one is orange; every v1/v2 transaction says it runs only on test clusters", () => {
+  const ok = parseSolanaRequest({ transaction: b64(FIXTURE) });
+  assert.equal(ok.cluster, "edgenet");
+  assert.equal(ok.network, EDGENET);
+  assert.deepEqual(codes(solanaFormatReasons(ok)), ["SOLANA_TEST_CLUSTER_TX", "SOLANA_PQ_SIGNER"]);
+  assert.equal(solanaFormatReasons(ok)[1].details.signature, "verified");
+  const bad = parseSolanaRequest({ transaction: b64(with_(SIG_AT + 2 + 1312 + 5, (b, o) => { b[o] ^= 0xff; })) });
+  const r = solanaFormatReasons(bad).find((x) => x.code === "SOLANA_TYPED_SIGNER_INVALID");
+  assert.equal(r.severity, "orange");
+  assert.match(r.details.note, /does not verify/);
+  const otherKey = parseSolanaRequest({ transaction: b64(with_(SIG_AT + 2, (b, o) => { b[o] ^= 0xff; })) });
+  assert.match(solanaFormatReasons(otherKey).find((x) => x.code === "SOLANA_TYPED_SIGNER_INVALID").details.note, /another address/);
+  // A legacy/v0 transaction has no format reasons.
+  assert.deepEqual(solanaFormatReasons({ cluster: "mainnet" }), []);
+});
+
+test("malformed v2: an unknown scheme, bytes after the signatures, or a cut-off transaction are refused (400)", () => {
+  assert.throws(() => parseSolanaRequest({ transaction: b64(with_(SIG_AT, (b, o) => { b[o] = 7; })) }), /unknown scheme 0x07/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array([...FIXTURE, 0])) }), /bytes after the signatures/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(FIXTURE.subarray(0, FIXTURE.length - 10)) }), /ends inside/);
+  // Over Edgenet's 8,192 bytes, or a legacy transaction over 1,232 bytes: too long.
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(8300).fill(130)) }), /base64 wire transaction/);
+  assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(2000).fill(1)) }), /legacy or v0/);
+});
+
+// A hand-built v1 transaction (VersionByte 129, Ed25519 signatures): an unlimited token Approve by the wallet.
+function v1Approve() {
+  const W = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", TA = "2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", OTHER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM", TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+  const enc = (a) => [...k.getAddressEncoder().encode(k.address(a))];
+  const data = [4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+  const bytes = [129, 1, 0, 2, 0, 0, 0, 0, ...new Array(32).fill(7), 1, 4, ...enc(W), ...enc(TA), ...enc(OTHER), ...enc(TOKEN),
+    3, 3, data.length, 0, 1, 2, 0, ...data, ...new Array(64).fill(0)];
+  return { bytes: new Uint8Array(bytes), W, OTHER };
+}
+
+test("v1: decoded like any Solana transaction, so an unlimited Approve is still orange", () => {
+  const { bytes, W, OTHER } = v1Approve();
+  const req = parseSolanaRequest({ transaction: b64(bytes) });
+  assert.equal(req.version, 1);
+  assert.equal(req.wallet, W);
+  assert.deepEqual(req.typedSigners, []);
+  assert.deepEqual(codes(solanaFormatReasons(req)), ["SOLANA_TEST_CLUSTER_TX"]);
+  const r = instructionReasons(req).find((x) => x.code === "SOLANA_UNLIMITED_DELEGATE");
+  assert.equal(r.subject, OTHER);
+});
+
+test("simulation: a v1/v2 transaction is simulated on Edgenet, not on mainnet", async () => {
+  const req = parseSolanaRequest({ transaction: b64(FIXTURE) });
+  const urls = [];
+  await simulateSolana(req, { fetchImpl: async (url) => { urls.push(url); return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "stub" } }); } });
+  assert.ok(urls.length > 0);
+  assert.ok(urls.every((u) => u === "https://edgenet.solana.com"));
+});
+
+test("x402: a v2 transaction answers Edgenet requirements; mainnet requirements are a network mismatch", async () => {
+  const req = parseSolanaRequest({ transaction: b64(FIXTURE) });
+  const asked = (network) => parseSolanaRequirements({ scheme: "exact", network, amount: "50000", asset: "A1Z11FmQQyH3u8DTLzMBpj6q89j1TQ1d8rLuXZbz4zyF", payTo: "DQHqqUNZqrLoBD1PjiYFDac9wFhCjcDdHssSg9gWscnJ" });
+  assert.ok(!codes(await solanaX402Reasons(req, asked(EDGENET))).includes("X402_NETWORK_MISMATCH"));
+  const r = (await solanaX402Reasons(req, asked("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"))).find((x) => x.code === "X402_NETWORK_MISMATCH");
+  assert.equal(r.severity, "red");
+  assert.match(r.reason ?? r.details.reason, /Edgenet/);
+});
+
+test("the check end to end: green with the PQ signer and test-cluster notes, network solana:edgenet", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, error: { message: "offline" } });
+  let answer;
+  try { answer = await analyze(parseRequest({ type: "solana", transaction: b64(FIXTURE) })); } finally { globalThis.fetch = realFetch; }
+  assert.equal(answer.subject.network, "solana:edgenet");
+  assert.equal(answer.verdict, "green");
+  assert.ok(codes(answer.reasons).includes("SOLANA_PQ_SIGNER"));
+  assert.ok(codes(answer.reasons).includes("SOLANA_TEST_CLUSTER_TX"));
+});
+
+test("typed signer address: the System Program derived address of (typed-signer, scheme, sha256(key), bump)", () => {
+  const tx = decodeV1V2(FIXTURE);
+  const s = tx.signatures[0];
+  assert.equal(typedSignerAddress(1, s.publicKey, 254).address, PAYER);
+  assert.notEqual(typedSignerAddress(2, s.publicKey, 254).address, PAYER); // the scheme is part of the address
+});

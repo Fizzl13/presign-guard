@@ -12,8 +12,12 @@
 // is just a Core asset; DelegateExecution (Metaplex's agent tools program) gives an executive a standing right to run
 // Execute for the agent, as Metaplex's Mech does for instant x402 payments: that grant is called out.
 import { address, getAddressEncoder, getBase64Encoder, getCompiledTransactionMessageDecoder, getProgramDerivedAddress, getTransactionDecoder } from "@solana/kit";
+import { decodeV1V2, isV1OrV2, typedSigners, EDGENET, EDGENET_RPC_URL, MAX_V2_BYTES, SolanaV2Error } from "./solana-v2.js";
 
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
+// v1/v2 transactions (SIMD-0385/0759) run only on test clusters; they are simulated on Edgenet.
+const SOLANA_EDGENET_RPC_URL = process.env.SOLANA_EDGENET_RPC_URL || EDGENET_RPC_URL;
+export const SOLANA_MAINNET_NETWORK = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 const SYSTEM = "11111111111111111111111111111111";
 const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -28,7 +32,8 @@ const CORE_EXECUTE_V1 = 31; // ExecuteV1: [31, u32 length, inner instruction dat
 const TOKEN_ACCOUNTS = { 3: 3, 4: 3, 6: 2, 9: 3, 12: 4, 13: 4 };
 const U64_MAX = (1n << 64n) - 1n;
 const UNLIMITED = 1n << 63n; // a delegation this large is "unlimited" in practice
-const MAX_TX_CHARS = 2400; // a wire transaction is at most 1,232 bytes
+const MAX_TX_CHARS = 2400; // a legacy or v0 wire transaction is at most 1,232 bytes
+const MAX_V2_CHARS = Math.ceil(MAX_V2_BYTES / 3) * 4; // v1/v2 on Edgenet: up to 8,192 bytes
 const AUTHORITY_TYPES = ["MintTokens", "FreezeAccount", "AccountOwner", "CloseAccount"];
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -45,7 +50,10 @@ const u64 = (d, o) => (d.length >= o + 8 ? new DataView(d.buffer, d.byteOffset).
 // instructions with program and account addresses.
 export function parseSolanaRequest(body) {
   const raw = typeof body.transaction === "string" ? body.transaction.trim() : "";
-  if (!raw || raw.length > MAX_TX_CHARS || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw new SolanaValidationError("transaction must be the base64 wire transaction about to be signed (as returned by the dapp or getBase64EncodedWireTransaction)");
+  if (!raw || raw.length > MAX_V2_CHARS || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) throw new SolanaValidationError("transaction must be the base64 wire transaction about to be signed (as returned by the dapp or getBase64EncodedWireTransaction)");
+  const bytes = new Uint8Array(Buffer.from(raw, "base64"));
+  if (isV1OrV2(bytes)) return parseV1V2Request(body, raw, bytes);
+  if (raw.length > MAX_TX_CHARS) throw new SolanaValidationError("transaction is longer than a legacy or v0 Solana transaction can be (1,232 bytes)");
   let message;
   try {
     const tx = getTransactionDecoder().decode(getBase64Encoder().encode(raw));
@@ -64,7 +72,47 @@ export function parseSolanaRequest(body) {
   const from = body.from !== undefined && body.from !== null && body.from !== "" ? String(body.from) : keys[0];
   if (!BASE58.test(from)) throw new SolanaValidationError("from must be a Solana address (base58)");
   const agentExecutes = instructions.map((ix, index) => coreExecuteOf(ix, index)).filter(Boolean);
-  return { transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes, agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: message.version, usesLookupTables: (message.addressTableLookups ?? []).length > 0 };
+  return { transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes, agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: message.version, usesLookupTables: (message.addressTableLookups ?? []).length > 0, cluster: "mainnet", network: SOLANA_MAINNET_NETWORK };
+}
+
+// A v1 or v2 transaction (src/solana-v2.js): the same shape as above, plus the cluster it can run on (Edgenet) and,
+// for v2, its typed signers (ML-DSA-44 address and signature checked offline).
+function parseV1V2Request(body, raw, bytes) {
+  let tx;
+  try { tx = decodeV1V2(bytes); } catch (err) {
+    throw new SolanaValidationError(`transaction could not be decoded as a Solana v1/v2 transaction: ${err instanceof SolanaV2Error ? err.message : "malformed"}`);
+  }
+  const keys = tx.keys;
+  const { numSignerAccounts, numReadonlySignerAccounts, numReadonlyNonSignerAccounts } = tx.header;
+  const writable = keys.filter((_, i) => (i < numSignerAccounts ? i < numSignerAccounts - numReadonlySignerAccounts : i < keys.length - numReadonlyNonSignerAccounts));
+  const from = body.from !== undefined && body.from !== null && body.from !== "" ? String(body.from) : keys[0];
+  if (!BASE58.test(from)) throw new SolanaValidationError("from must be a Solana address (base58)");
+  const instructions = tx.instructions;
+  const agentExecutes = instructions.map((ix, index) => coreExecuteOf(ix, index)).filter(Boolean);
+  return {
+    transaction: raw, feePayer: keys[0], wallet: from, signers: keys.slice(0, numSignerAccounts), writable, instructions, agentExecutes,
+    agentWallets: [...new Set(agentExecutes.map((e) => e.assetSigner).filter(Boolean))], version: tx.version, usesLookupTables: false,
+    cluster: "edgenet", network: EDGENET, typedSigners: typedSigners(tx),
+  };
+}
+
+// What the v1/v2 format itself says: it runs only on test clusters, and who signs with which scheme. An ML-DSA-44
+// signer whose key and bump don't derive its address, or whose signature (when present) doesn't verify, is refused by
+// every validator: orange, the payment won't go through.
+export function solanaFormatReasons(req) {
+  if (req.cluster !== "edgenet") return [];
+  const out = [{ code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: `a v${req.version} transaction (SIMD-0385${req.version === 2 ? " and SIMD-0759" : ""}): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it` } }];
+  for (const s of req.typedSigners ?? []) {
+    const base = { signerIndex: s.index, scheme: "ML-DSA-44 (NIST FIPS 204)", feePayer: s.feePayer };
+    if (!s.addressMatches) {
+      out.push({ code: "SOLANA_TYPED_SIGNER_INVALID", severity: "orange", subject: s.signer, details: { ...base, derivedAddress: s.derivedAddress, offCurve: s.offCurve, note: s.derivedAddress !== s.signer ? "the public key and bump in the transaction derive another address than this signer's: validators refuse it" : "the derived address is on the curve: validators refuse it" } });
+    } else if (s.signed && s.valid === false) {
+      out.push({ code: "SOLANA_TYPED_SIGNER_INVALID", severity: "orange", subject: s.signer, details: { ...base, note: "the ML-DSA-44 signature does not verify over this message with the signer's address as context: validators refuse it" } });
+    } else {
+      out.push({ code: "SOLANA_PQ_SIGNER", severity: "info", subject: s.signer, details: { ...base, bump: s.bump, signature: s.signed ? "verified" : "not signed yet", note: "a post-quantum signer: its address is derived from its ML-DSA-44 public key (SIMD-0759 typed signer), and the key was checked against it" } });
+    }
+  }
+  return out;
 }
 
 // A Metaplex Core Execute, unwrapped: the asset (the agent), its signer PDA (the agent's wallet), who authorises it,
@@ -175,8 +223,8 @@ function bs58(bytes) {
   return s;
 }
 
-async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
-  const res = await fetchImpl(SOLANA_RPC_URL, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
+async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = 5000, rpcUrl = SOLANA_RPC_URL } = {}) {
+  const res = await fetchImpl(rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
   const body = await res.json();
   if (body.error) throw new Error(`Solana RPC ${body.error.message ?? "error"}`);
@@ -186,6 +234,7 @@ async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = 5
 // The wallet's SOL and token accounts before and after the transaction, or null when the RPC can't tell. A Metaplex
 // agent's wallet (the asset signer an Execute pays from) counts as the wallet's own: its changes are marked agent.
 export async function simulateSolana(req, opts = {}) {
+  if (req.cluster === "edgenet" && !opts.rpcUrl) opts = { ...opts, rpcUrl: SOLANA_EDGENET_RPC_URL };
   const agents = new Set(req.agentWallets ?? []);
   const mine = (a) => a === req.wallet || agents.has(a);
   const all = [...new Set([req.wallet, ...agents, ...req.writable])];
