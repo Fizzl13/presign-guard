@@ -17,6 +17,7 @@ const SOL_MINT = "So11111111111111111111111111111111111111112";
 const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const REFRESH_MS = 60_000;
 const MAX_AGE_MS = 5 * 60_000;
+const BACKOFF_MAX_MS = 10 * 60_000;
 /** Marks the AFUEL options, so attach() can leave them out while there is no price. */
 const AFUEL_OPTION = Symbol.for("fizzl.afuel-option");
 
@@ -60,6 +61,12 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   const fixedUsd = Number(env.AFUEL_USD_PRICE) > 0 ? Number(env.AFUEL_USD_PRICE) : 0;
   let cache = null; // { at, usd, source }
   let inflight = null;
+  // After a failed refresh (e.g. the public RPC or Jupiter answering 429), wait before trying again: 1 minute, then
+  // doubling up to 10 minutes. Without this every paid request started a new refresh while the cache was stale, a
+  // retry storm of three RPC calls each that kept the shared public RPC rate-limited (20 Dec 2026: 100+ 429s an hour
+  // on x402 Doctor, which has the same code).
+  let failures = 0;
+  let failedAt = 0;
 
   async function rpc(method, params) {
     const res = await fetchImpl(rpcUrl, {
@@ -106,19 +113,35 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
       const prices = await jupiterPrices([mint, SOL_MINT]);
       if (prices[mint]) {
         cache = { at: now(), usd: prices[mint], source: "jupiter" };
+        failures = 0;
         return;
       }
       const inSol = prices[SOL_MINT] ? await curvePrice() : null;
-      if (inSol) cache = { at: now(), usd: inSol * prices[SOL_MINT], source: "bonding-curve" };
+      if (inSol) {
+        cache = { at: now(), usd: inSol * prices[SOL_MINT], source: "bonding-curve" };
+        failures = 0;
+        return;
+      }
+      failed("no price from Jupiter or the bonding curve");
     } catch (err) {
-      console.error("AFUEL price refresh failed:", err.message);
+      failed(err.message);
     }
   }
+
+  // Logged on the first failure and then every 10th, not on each retry.
+  function failed(reason) {
+    failures++;
+    failedAt = now();
+    if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, reason);
+  }
+
+  const backoffMs = () => (failures ? Math.min(BACKOFF_MAX_MS, REFRESH_MS * 2 ** (failures - 1)) : 0);
 
   /** Refreshes the cached price when it is older than a minute. Never throws. */
   async function ensurePrice() {
     if (!enabled || fixedUsd) return;
     if (cache && now() - cache.at < REFRESH_MS) return;
+    if (failures && now() - failedAt < backoffMs()) return;
     inflight ??= refresh().finally(() => { inflight = null; });
     await inflight;
   }
