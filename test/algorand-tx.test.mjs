@@ -205,6 +205,15 @@ test("apps: a payment to the app's own account before the call is named as the c
   assert.match(appShort.find((r) => r.code === "SIMULATION_FAILS").details.hint, new RegExp(appAddr));
   const holding = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "logic eval error: unavailable Holding 31566704+ABC" } }));
   assert.match(holding.find((r) => r.code === "SIMULATION_FAILS").details.hint, /resource population/);
+  const own = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: `transaction X: overspend (account ${W}, data {...})` } }));
+  assert.match(own.find((r) => r.code === "SIMULATION_FAILS").details.hint, /^the sender doesn't have enough ALGO/);
+  const rejected = await check({ transaction: b64(appl(algosdk.OnApplicationComplete.NoOpOC, APP)) }, fakeNode({ sim: { ok: false, error: "transaction rejected by ApprovalProgram" } }));
+  assert.match(rejected.find((r) => r.code === "SIMULATION_FAILS").details.hint, /refused this call/);
+  const local = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "logic eval error: unavailable Local State ABC x 123" } }));
+  assert.match(local.find((r) => r.code === "SIMULATION_FAILS").details.hint, /resource population/);
+  // An assert inside an inner transaction of the paid call is not blamed on the payment.
+  const inner = await check({ transactions: grp.map(b64) }, fakeNode({ sim: { ok: false, error: "inner tx 0 failed: logic eval error: assert failed pc=7", failedAt: [1, 0] } }));
+  assert.match(inner.find((r) => r.code === "SIMULATION_FAILS").details.hint, /refused this call/);
   const unknown = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "something else" } }));
   assert.equal(unknown.find((r) => r.code === "SIMULATION_FAILS").details.hint, undefined);
 });

@@ -293,16 +293,17 @@ export function simulationHint(sim, reasons = [], wallet = "") {
     return "the app reads storage, an account, an app, an asset or a holding that the transaction doesn't name, so it fails as built; rebuild it with your client's resource population (AlgoKit fills these in by simulating) and check it again";
   }
   if (/assert failed|err opcode executed|rejected by ApprovalProgram/i.test(e)) {
-    const at = Array.isArray(sim.failedAt) ? Number(sim.failedAt[0]) : undefined;
+    // Only a failure of the top-level call itself (failed-at [i]); [i, j] is an inner transaction of that call.
+    const at = Array.isArray(sim.failedAt) && sim.failedAt.length === 1 ? Number(sim.failedAt[0]) : undefined;
     const paid = reasons.find((r) => r.code === "ALGORAND_APP_CALL_PAYMENT" && r.details?.appTxn === at);
     if (paid?.details?.amountAlgo !== undefined) return "the app's program refused the call that goes with this payment; it may not take a payment there (a non-payable function, if the contract was compiled with Algorand Solidity), so the whole group fails and nothing is sent";
     if (paid) return "the app's program refused the call that goes with this asset transfer, so the whole group fails and nothing is sent";
-    return "the app's own program refused this call (an assert in its code), so it fails and nothing is sent";
+    return "the app's own program refused this call, so it fails and nothing is sent";
   }
   if (/txn dead|outside of \d+--\d+/i.test(e)) return "the transaction's validity window (first to last valid round) has passed or not started, so the network would refuse it; build it again and check the new one";
   if (/overspend|below min/i.test(e)) {
     const who = e.match(/account ([A-Z2-7]{58})/)?.[1];
-    if (who && who !== wallet) return `account ${who} in this group (for example the app's own account) would not have enough ALGO: an amount, a fee or the minimum balance it must keep, which grows with each box an app creates`;
+    if (who && who !== wallet) return `account ${who} would not have enough ALGO: it would fall below the minimum balance an account must keep (which grows with each box an app creates), or can't pay an amount or fee; this is an account the group pays or one that pays in it, such as the app's own account`;
     return "the sender doesn't have enough ALGO for this: the amount, the fee or the minimum balance an account must keep";
   }
   return undefined;
