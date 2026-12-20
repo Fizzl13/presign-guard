@@ -191,6 +191,22 @@ export async function algorandReasons(req, { fetchImpl = globalThis.fetch } = {}
       }
     }
 
+    // A payment to an app's own account right before a call to that app, in the same group: the app reads it as
+    // the value sent with the call (Algorand Solidity's msg.value). Said, so the payment isn't mistaken for a transfer
+    // to a stranger, and so a refusal by the app can be explained.
+    const next = req.txns[i + 1];
+    if ((t.type === "pay" || t.type === "axfer") && next?.type === "appl" && addr(next.sender) === sender && Number(next.applicationCall.appIndex) > 0) {
+      const appId = Number(next.applicationCall.appIndex);
+      const to = t.type === "pay" ? t.payment.receiver : t.assetTransfer.receiver;
+      if (to && addr(to) === algosdk.getApplicationAddress(appId).toString()) {
+        add("ALGORAND_APP_CALL_PAYMENT", "info", String(appId), { txn: i, appTxn: i + 1, appId,
+          ...(t.type === "pay" ? { amountAlgo: algo(t.payment.amount) } : { assetId: Number(t.assetTransfer.assetIndex), amount: String(t.assetTransfer.amount) }),
+          effect: t.type === "pay"
+            ? "pays the app's own account together with the call: the app reads it as the value sent (msg.value in Algorand Solidity); a function that takes no payment refuses the whole group"
+            : "sends this asset to the app's own account together with the call: the app reads it as part of the call" });
+      }
+    }
+
     if (t.type === "appl") {
       const c = t.applicationCall;
       const oc = ON_COMPLETE[c.onComplete] ?? String(c.onComplete);
@@ -261,6 +277,29 @@ export function algorandSimulationReasons(sim, req, reasons) {
     if (r && r.code === "ALGORAND_CLOSE_ACCOUNT" && c.algo) r.details.closingAlgo = algo(c.algo);
     if (r && r.code === "ALGORAND_ASSET_CLOSE" && c.asset) r.details.closingAmount = String(c.asset);
   }
-  if (!sim.ok) return [{ code: "SIMULATION_FAILS", severity: "orange", subject: req.wallet, details: { error: sim.error, ...(sim.failedAt && { failedAt: sim.failedAt }) } }];
+  if (!sim.ok) {
+    const hint = simulationHint(sim, reasons);
+    return [{ code: "SIMULATION_FAILS", severity: "orange", subject: req.wallet, details: { error: sim.error, ...(sim.failedAt && { failedAt: sim.failedAt }), ...(hint && { hint }) } }];
+  }
   return [{ code: "SIMULATED", severity: "info", subject: req.wallet }];
+}
+
+// The node's failure in plain words, for the usual causes: references the transaction leaves out (boxes, accounts,
+// apps, assets: AVM programs only touch what a transaction names), an app that refuses the call (an assert in its
+// program, for a payment sent with it as well), a validity window that has passed, or too little ALGO.
+export function simulationHint(sim, reasons = []) {
+  const e = String(sim?.error ?? "");
+  if (/invalid (box|app|account|asset)[a-z ]*reference|unavailable (app|account|asset|box)|is not available|not in (the )?(foreign|reference)/i.test(e)) {
+    return "the app reads storage, an account, an app or an asset that the transaction doesn't name, so it fails as built; rebuild it with your client's resource population (AlgoKit fills these in by simulating) and check it again";
+  }
+  if (/assert failed|err opcode executed|rejected by ApprovalProgram/i.test(e)) {
+    const at = Array.isArray(sim.failedAt) ? Number(sim.failedAt[0]) : undefined;
+    const paid = reasons.find((r) => r.code === "ALGORAND_APP_CALL_PAYMENT" && r.details?.appTxn === at);
+    return paid
+      ? "the app's program refused the call that goes with this payment; it may not take a payment there (a non-payable function in Algorand Solidity), so the whole group fails and nothing is sent"
+      : "the app's own program refused this call (an assert in its code), so it fails and nothing is sent";
+  }
+  if (/txn dead|outside of \d+--\d+/i.test(e)) return "the transaction's validity window (first to last valid round) has passed or not started, so the network would refuse it; build it again and check the new one";
+  if (/overspend|below min|balance .* below/i.test(e)) return "the sender doesn't have enough ALGO for this: the amount, the fee or the minimum balance an account must keep";
+  return undefined;
 }

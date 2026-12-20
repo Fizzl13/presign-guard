@@ -39,7 +39,7 @@ function fakeNode({ holdings = {}, rekeyed = {}, sim = { ok: true }, down = fals
     if ((m = u.pathname.match(/^\/v2\/accounts\/([A-Z2-7]+)$/))) return Response.json({ address: m[1], amount: 5_000_000, ...(rekeyed[m[1]] && { "auth-addr": rekeyed[m[1]] }) });
     if (u.pathname === "/v2/transactions/simulate") {
       assert.equal(opts.headers["content-type"], "application/msgpack");
-      return Response.json({ "txn-groups": [{ ...(sim.ok ? {} : { "failure-message": sim.error, "failed-at": [0] }), "txn-results": sim.results ?? [{ "txn-result": {} }] }] });
+      return Response.json({ "txn-groups": [{ ...(sim.ok ? {} : { "failure-message": sim.error, "failed-at": sim.failedAt ?? [0] }), "txn-results": sim.results ?? [{ "txn-result": {} }] }] });
     }
     return new Response("not found", { status: 404 });
   };
@@ -171,4 +171,36 @@ test("POST /v1/check with type algorand: the verdict, the network and what each 
   } finally {
     globalThis.fetch = real;
   }
+});
+
+test("apps: a payment to the app's own account before the call is named as the call's value; simulation failures get a plain hint", async () => {
+  const APP = 781748086;
+  const appAddr = algosdk.getApplicationAddress(APP).toString();
+  const grp = algosdk.assignGroupID([pay({ receiver: appAddr }), appl(algosdk.OnApplicationComplete.NoOpOC, APP)]);
+  const ok = await check({ transactions: grp.map(b64) });
+  const p = ok.find((r) => r.code === "ALGORAND_APP_CALL_PAYMENT");
+  assert.equal(p?.severity, "info");
+  assert.equal(p.details.appId, APP);
+  assert.equal(p.details.appTxn, 1);
+  assert.match(p.details.effect, /msg\.value/);
+  assert.deepEqual(ok.filter((r) => r.severity !== "info"), []);
+  // A payment to someone else before an app call is not the call's value.
+  const other = await check({ transactions: algosdk.assignGroupID([pay(), appl(algosdk.OnApplicationComplete.NoOpOC, APP)]).map(b64) });
+  assert.ok(!codes(other).includes("ALGORAND_APP_CALL_PAYMENT"));
+  // The app refuses the payment (a non-payable function): orange, with the hint naming the payment.
+  const refused = await check({ transactions: grp.map(b64) }, fakeNode({ sim: { ok: false, error: "transaction X: logic eval error: assert failed pc=425. Details: app=781748086, pc=425", failedAt: [1] } }));
+  const f = refused.find((r) => r.code === "SIMULATION_FAILS");
+  assert.equal(f.severity, "orange");
+  assert.match(f.details.hint, /non-payable/);
+  // A call that leaves out the box it needs (as found on testnet with a puya-sol contract).
+  const box = await check({ transaction: b64(appl(algosdk.OnApplicationComplete.NoOpOC, APP)) }, fakeNode({ sim: { ok: false, error: "transaction X: logic eval error: invalid Box reference 0x00000000000000000000000000000000" } }));
+  assert.match(box.find((r) => r.code === "SIMULATION_FAILS").details.hint, /resource population/);
+  const assertOnly = await check({ transaction: b64(appl(algosdk.OnApplicationComplete.NoOpOC, APP)) }, fakeNode({ sim: { ok: false, error: "logic eval error: assert failed pc=99" } }));
+  assert.match(assertOnly.find((r) => r.code === "SIMULATION_FAILS").details.hint, /refused this call/);
+  const broke = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "transaction X: overspend (account W, data {...})" } }));
+  assert.match(broke.find((r) => r.code === "SIMULATION_FAILS").details.hint, /enough ALGO/);
+  const dead = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "txn dead: round 70396277 outside of 70396182--70396192" } }));
+  assert.match(dead.find((r) => r.code === "SIMULATION_FAILS").details.hint, /validity window/);
+  const unknown = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "something else" } }));
+  assert.equal(unknown.find((r) => r.code === "SIMULATION_FAILS").details.hint, undefined);
 });
