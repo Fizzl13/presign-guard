@@ -122,14 +122,17 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
         failures = 0;
         return;
       }
-      failures++;
-      failedAt = now();
+      failed("no price from Jupiter or the bonding curve");
     } catch (err) {
-      failures++;
-      failedAt = now();
-      // Logged on the first failure and then every 10th, not on each retry.
-      if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, err.message);
+      failed(err.message);
     }
+  }
+
+  // Logged on the first failure and then every 10th, not on each retry.
+  function failed(reason) {
+    failures++;
+    failedAt = now();
+    if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, reason);
   }
 
   const backoffMs = () => (failures ? Math.min(BACKOFF_MAX_MS, REFRESH_MS * 2 ** (failures - 1)) : 0);

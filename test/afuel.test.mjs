@@ -205,7 +205,7 @@ test('a failed price refresh backs off (1 min, doubling up to 10 min) instead of
     assert.equal(calls, 3);
     t += 60 * 60_000;
     for (let i = 0; i < 10; i++) { await afuel.priceFor(0.01); t += 10 * 60_000; }
-    assert.ok(calls <= 14, `never more often than every 10 minutes (${calls})`);
+    assert.equal(calls, 13, 'never more often than every 10 minutes');
     assert.equal(logged.filter((l) => /AFUEL price refresh failed/.test(l)).length, 2, 'logged on the 1st and 10th failure only');
     ok = true;
     t += 10 * 60_000;
@@ -213,5 +213,35 @@ test('a failed price refresh backs off (1 min, doubling up to 10 min) instead of
     const before = calls;
     await afuel.priceFor(0.01);
     assert.equal(calls, before, 'a fresh price is cached for a minute');
+    // A success resets the backoff: the next failure waits 1 minute again, not 10.
+    ok = false;
+    t += 60_000;
+    await afuel.priceFor(0.01);
+    assert.equal(calls, before + 1, 'a refresh after the cached minute, which fails');
+    t += 60_000;
+    await afuel.priceFor(0.01);
+    assert.equal(calls, before + 2, 'retried after exactly one minute: the success reset the count');
+    assert.equal(logged.filter((l) => /AFUEL price refresh failed \(1 in a row\)/.test(l)).length, 2, 'the count starts again at 1');
+  } finally { console.error = errors; }
+});
+
+test('a refresh that finds no price at all (no Jupiter price, no curve) backs off too', async () => {
+  let t = 5_000_000;
+  let jupiter = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).includes('jup.ag')) { jupiter++; return { ok: true, status: 200, json: async () => ({}) }; }
+    return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result: { value: [] } }) };
+  };
+  const errors = console.error;
+  const logged = [];
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    const afuel = createAfuel({ env: { AFUEL_PAYMENTS: 'on' }, fetchImpl, now: () => t });
+    for (let i = 0; i < 10; i++) assert.equal(await afuel.priceFor(0.01), null);
+    assert.equal(jupiter, 1, 'one try, then a wait');
+    t += 60_000;
+    await afuel.priceFor(0.01);
+    assert.equal(jupiter, 2);
+    assert.ok(logged.some((l) => /no price from Jupiter or the bonding curve/.test(l)), 'logged');
   } finally { console.error = errors; }
 });
