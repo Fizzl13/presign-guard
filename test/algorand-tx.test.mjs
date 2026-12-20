@@ -201,6 +201,38 @@ test("apps: a payment to the app's own account before the call is named as the c
   assert.match(broke.find((r) => r.code === "SIMULATION_FAILS").details.hint, /enough ALGO/);
   const dead = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "txn dead: round 70396277 outside of 70396182--70396192" } }));
   assert.match(dead.find((r) => r.code === "SIMULATION_FAILS").details.hint, /validity window/);
+  const appShort = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: `transaction X: account ${appAddr} balance 100000 below min 128500 (1 assets)` } }));
+  assert.match(appShort.find((r) => r.code === "SIMULATION_FAILS").details.hint, new RegExp(appAddr));
+  const holding = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "logic eval error: unavailable Holding 31566704+ABC" } }));
+  assert.match(holding.find((r) => r.code === "SIMULATION_FAILS").details.hint, /resource population/);
   const unknown = await check({ transaction: b64(pay()) }, fakeNode({ sim: { ok: false, error: "something else" } }));
   assert.equal(unknown.find((r) => r.code === "SIMULATION_FAILS").details.hint, undefined);
+});
+
+test("apps: the payment-with-call rule only fires for the wallet's own transfer directly before its call to that app", async () => {
+  const APP = 781748086;
+  const appAddr = algosdk.getApplicationAddress(APP).toString();
+  const NoOp = algosdk.OnApplicationComplete.NoOpOC;
+  // An asset transfer to the app counts too, without the msg.value wording; an assert then names the transfer.
+  const ax = algosdk.assignGroupID([axfer({ receiver: appAddr }), appl(NoOp, APP)]);
+  const axr = await check({ transactions: ax.map(b64) }, fakeNode({ sim: { ok: false, error: "logic eval error: assert failed pc=10", failedAt: [1] } }));
+  const axp = axr.find((r) => r.code === "ALGORAND_APP_CALL_PAYMENT");
+  assert.equal(axp.details.assetId, 31566704);
+  assert.doesNotMatch(axp.details.effect, /msg\.value/);
+  assert.match(axr.find((r) => r.code === "SIMULATION_FAILS").details.hint, /asset transfer/);
+  // The call is someone else's: not named.
+  const otherCall = algosdk.makeApplicationCallTxnFromObject({ sender: OTHER, appIndex: APP, onComplete: NoOp, suggestedParams: sp() });
+  const os = await check({ transactions: algosdk.assignGroupID([pay({ receiver: appAddr }), otherCall]).map(b64) });
+  assert.ok(!codes(os).includes("ALGORAND_APP_CALL_PAYMENT"));
+  // Not directly before the call to that app.
+  const gap = await check({ transactions: algosdk.assignGroupID([pay({ receiver: appAddr }), appl(NoOp, 999), appl(NoOp, APP)]).map(b64) });
+  assert.ok(!codes(gap).includes("ALGORAND_APP_CALL_PAYMENT"));
+  // An assert in another transaction than the paid call gets the plain hint.
+  const grp = algosdk.assignGroupID([pay({ receiver: appAddr }), appl(NoOp, APP)]);
+  const first = await check({ transactions: grp.map(b64) }, fakeNode({ sim: { ok: false, error: "logic eval error: assert failed pc=3", failedAt: [0] } }));
+  assert.match(first.find((r) => r.code === "SIMULATION_FAILS").details.hint, /refused this call/);
+  // A close on that payment stays red next to the information.
+  const closing = await check({ transactions: algosdk.assignGroupID([pay({ receiver: appAddr, closeRemainderTo: THIRD }), appl(NoOp, APP)]).map(b64) });
+  assert.equal(sev(closing, "ALGORAND_CLOSE_ACCOUNT"), "red");
+  assert.equal(sev(closing, "ALGORAND_APP_CALL_PAYMENT"), "info");
 });
