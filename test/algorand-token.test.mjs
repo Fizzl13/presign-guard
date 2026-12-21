@@ -114,3 +114,19 @@ test("the algorand chain is in the token schema the routes and MCP tools use", a
   const { TOKEN_INPUT_SCHEMA } = await import("../src/discovery.js");
   assert.ok(TOKEN_INPUT_SCHEMA.properties.chain.enum.includes("algorand"));
 });
+
+test("node: asked under our own user agent; a 403 (free daily quota used up) is named, not a bare status", async () => {
+  const agents = [];
+  const fetchImpl = async (url, opts = {}) => {
+    agents.push(opts.headers?.["user-agent"]);
+    if (new URL(url).host.includes("dexscreener")) return Response.json([]);
+    return new Response("Daily free API quota exceeded", { status: 403 });
+  };
+  globalThis.fetch = fetchImpl;
+  try {
+    await assert.rejects(tokenVerdict(parseTokenRequest({ chain: "algorand", address: "990001" }), now, { fetchImpl }), /Algorand node HTTP 403 \(the public node refused: its free daily quota is likely used up/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.ok(agents.some((a) => /^presign-guard \(\+https:\/\/presign-guard\.fizzl\.eu\)$/.test(a ?? "")), "the node call names presign-guard");
+});

@@ -27,7 +27,7 @@ import { tokenControllers, controllerReasons } from "./controllers.js";
 import { launchEscrows } from "./launch-escrow.js";
 import { secondOpinion, isOfficialToken } from "./jev.js";
 import { isXrplAddress, ledger, isRlusdCode, currencyName, RLUSD, LSF, BLACKHOLES, XRPL_NETWORKS } from "./xrpl.js";
-import { ALGORAND_NETWORKS, ALGORAND_ZERO } from "./algorand-tx.js";
+import { ALGORAND_NETWORKS, ALGORAND_ZERO, nodeHeaders, nodeHttpError } from "./algorand-tx.js";
 import { tollCheck, TOLL_CHAINS } from "./toll.js";
 
 const DEXSCREENER_BASE = "https://api.dexscreener.com";
@@ -517,9 +517,9 @@ async function algorandTokenVerdict({ address }, now, { fetchImpl = globalThis.f
   const id = Number(address);
   const get = async (url, source, timeoutMs = FETCH_TIMEOUT_MS) => {
     let res;
-    try { res = await fetchImpl(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) }); } catch (err) { throw new UpstreamError(`${source} unreachable (${err.name})`); }
+    try { res = await fetchImpl(url, { headers: nodeHeaders({ accept: "application/json" }), signal: AbortSignal.timeout(timeoutMs) }); } catch (err) { throw new UpstreamError(`${source} unreachable (${err.name})`); }
     if (res.status === 404) return null;
-    if (!res.ok) throw new UpstreamError(`${source} HTTP ${res.status}`);
+    if (!res.ok) throw new UpstreamError(nodeHttpError(source, res.status));
     return res.json();
   };
   const [asset, pairs] = await Promise.all([

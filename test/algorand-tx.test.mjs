@@ -39,6 +39,7 @@ function fakeNode({ holdings = {}, rekeyed = {}, sim = { ok: true }, down = fals
     if ((m = u.pathname.match(/^\/v2\/accounts\/([A-Z2-7]+)$/))) return Response.json({ address: m[1], amount: 5_000_000, ...(rekeyed[m[1]] && { "auth-addr": rekeyed[m[1]] }) });
     if (u.pathname === "/v2/transactions/simulate") {
       assert.equal(opts.headers["content-type"], "application/msgpack");
+      assert.match(opts.headers["user-agent"], /^presign-guard /, "asks the public node under our own name");
       return Response.json({ "txn-groups": [{ ...(sim.ok ? {} : { "failure-message": sim.error, "failed-at": sim.failedAt ?? [0] }), "txn-results": sim.results ?? [{ "txn-result": {} }] }] });
     }
     return new Response("not found", { status: 404 });
