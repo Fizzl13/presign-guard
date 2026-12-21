@@ -24,6 +24,14 @@ export const ALGORAND_NETWORKS = {
     stablecoins: { 10458941: "USDC" },
   },
 };
+// AlgoNode's free tier counts its daily quota per IP or user agent. Node's own "node" agent is shared by every Node
+// client behind a host's outgoing addresses (Render's included), so the node is asked under our own name. A 403 from
+// the public node means that quota is used up until 00:00 UTC; the error says so instead of a bare status.
+export const NODE_USER_AGENT = "presign-guard (+https://presign-guard.fizzl.eu)";
+export const nodeHeaders = (headers = {}) => ({ "user-agent": NODE_USER_AGENT, ...headers });
+export const nodeHttpError = (source, status) =>
+  `${source} HTTP ${status}${status === 403 ? " (the public node refused: its free daily quota is likely used up, it resets at 00:00 UTC)" : ""}`;
+
 // Names a fake stablecoin uses (unit name or asset name, letters only, any case).
 const STABLE_NAMES = new Set(["USDC", "USDT", "USD"]);
 const MAX_TXNS = 16; // an atomic group holds at most 16 transactions
@@ -107,9 +115,9 @@ export function describeAlgorandTxn(t) {
 // The public node: asset params, an account's holding of an asset, the account itself (is it rekeyed?).
 function node(net, fetchImpl) {
   const get = async (path) => {
-    const res = await fetchImpl(`${net.api}${path}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
+    const res = await fetchImpl(`${net.api}${path}`, { headers: nodeHeaders({ accept: "application/json" }), signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`algod HTTP ${res.status}`);
+    if (!res.ok) throw new Error(nodeHttpError("algod", res.status));
     return res.json();
   };
   return {
@@ -251,13 +259,13 @@ export async function simulateAlgorand(req, { fetchImpl = globalThis.fetch } = {
   try {
     const signers = new Map();
     await Promise.all([...new Set(req.txns.map((t) => addr(t.sender)))].map(async (s) => {
-      const res = await fetchImpl(`${net.api}/v2/accounts/${s}?exclude=all`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
+      const res = await fetchImpl(`${net.api}/v2/accounts/${s}?exclude=all`, { headers: nodeHeaders({ accept: "application/json" }), signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
       if (res.ok) { const a = await res.json(); if (a["auth-addr"]) signers.set(s, a["auth-addr"]); }
     }));
     const txns = req.txns.map((t) => new algosdk.SignedTransaction({ txn: t, ...(signers.has(addr(t.sender)) && { sgnr: algosdk.Address.fromString(signers.get(addr(t.sender))) }) }));
     const body = new algosdk.modelsv2.SimulateRequest({ txnGroups: [new algosdk.modelsv2.SimulateRequestTransactionGroup({ txns })], allowEmptySignatures: true });
-    const res = await fetchImpl(`${net.api}/v2/transactions/simulate?format=json`, { method: "POST", headers: { "content-type": "application/msgpack", accept: "application/json" }, body: algosdk.encodeMsgpack(body), signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`algod HTTP ${res.status}`);
+    const res = await fetchImpl(`${net.api}/v2/transactions/simulate?format=json`, { method: "POST", headers: nodeHeaders({ "content-type": "application/msgpack", accept: "application/json" }), body: algosdk.encodeMsgpack(body), signal: AbortSignal.timeout(NODE_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(nodeHttpError("algod", res.status));
     const g = (await res.json())?.["txn-groups"]?.[0];
     if (!g) return null;
     const closing = (g["txn-results"] ?? []).map((r, i) => ({ txn: i, algo: r["txn-result"]?.["closing-amount"], asset: r["txn-result"]?.["asset-closing-amount"] }))
