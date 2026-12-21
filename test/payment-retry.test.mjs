@@ -9,11 +9,12 @@ import { x402Client } from "@x402/core/client";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, paymentIdentifierExtension } from "../src/payment-retry.js";
+import { createVault, memoryVault } from "../src/fizzl-vault.js";
 
 const BASE = "eip155:8453";
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 
-async function boot({ settleOk = () => true } = {}) {
+async function boot({ settleOk = () => true, before = null } = {}) {
   let settled = 0, served = 0;
   const facilitator = {
     getSupported: async () => ({ kinds: [{ x402Version: 2, scheme: "exact", network: BASE }], extensions: [], signers: {} }),
@@ -23,6 +24,7 @@ async function boot({ settleOk = () => true } = {}) {
   const server = new x402ResourceServer(facilitator).register(BASE, new ExactEvmScheme());
   const retry = createPaymentRetry();
   const app = express();
+  if (before) app.use(before);
   app.use(retry.middleware);
   app.use(paymentMiddleware({ "GET /signal/:pair": { accepts: [{ scheme: "exact", price: "$0.01", network: BASE, payTo: PAY_TO }], description: "test", mimeType: "application/json", extensions: { ...paymentIdentifierExtension } } }, server));
   app.get("/signal/:pair", (req, res) => { served++; res.json({ pair: req.params.pair, n: served }); });
@@ -99,6 +101,31 @@ test("an answer whose settlement failed is not kept: the retry is a new attempt"
     ok = true;
     const retried = await get(url, await pay(url, buyer, "pay_0123456789abcdef"));
     assert.equal(retried.status, 200);
+    assert.equal(s.counts().settled, 1);
+  } finally { s.close(); }
+});
+
+test("a stored answer earns no Fizzl Pass credit, whatever its header says", async () => {
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  const wallet = buyer.address.toLowerCase();
+  const store = memoryVault();
+  const vault = createVault({ store, fetchImpl: async () => ({ ok: true, json: async () => ({ pass: { tier: "gold", until: Date.now() + 86_400_000 } }) }) });
+  const s = await boot({ before: vault.creditBack() });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const header = await pay(url, buyer, "pay_0123456789abcdef");
+    const settle = () => new Promise((r) => setTimeout(r, 30));
+    assert.equal((await get(url, header)).status, 200);
+    await settle();
+    const once = await store.balance([wallet]);
+    assert.ok(once > 0, "the payment itself earns credit");
+    const other = JSON.parse(Buffer.from(header, "base64").toString());
+    other.accepted.amount = "1000000000";
+    for (const h of [header, Buffer.from(JSON.stringify(other)).toString("base64")]) {
+      assert.equal((await get(url, h)).status, 200);
+      await settle();
+      assert.equal(await store.balance([wallet]), once);
+    }
     assert.equal(s.counts().settled, 1);
   } finally { s.close(); }
 });

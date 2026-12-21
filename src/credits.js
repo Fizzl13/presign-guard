@@ -163,7 +163,7 @@ export function creditsRouter(express, { store, costs, publicUrl }) {
   });
   // Runs after the paywall: the payment for the pack is verified by now.
   router.get("/v1/credits/:size", async (req, res, next) => {
-    const pack = PACKS[req.params.size];
+    const pack = Object.hasOwn(PACKS, req.params.size) ? PACKS[req.params.size] : null;
     if (!pack) return next();
     const key = newKey();
     await store.issue(hashKey(key), pack.credits, CREDIT_TTL_DAYS);

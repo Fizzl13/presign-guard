@@ -257,7 +257,9 @@ export function signPaidResponses(signer, paidRoutes) {
       // ?pq=1 asks for the post-quantum cosignature; it is not part of the request input.
       const { pq: _pq, ...query } = req.query || {};
       const input = req.method === "GET" ? query : req.body;
-      signer.sign(body, { route, input, payment: paymentFromHeaders(req.headers), requestId: res.locals.receiptRequestId, pq: wantsPq(req) }).then(json, (err) => {
+      // A call paid from credits, the vault or a partner key skips the paywall, so a payment header sent along was never verified.
+      const payment = req.fizzlCredits || req.fizzlInternal ? null : paymentFromHeaders(req.headers);
+      signer.sign(body, { route, input, payment, requestId: res.locals.receiptRequestId, pq: wantsPq(req) }).then(json, (err) => {
         console.warn(`receipt signing failed on ${route}: ${err.message}`);
         json(body); // an unsigned verdict beats no verdict
       });

@@ -37,6 +37,9 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
     prune();
     const stored = answers.get(key);
     if (stored && stored.until > now() && (!stored.payer || stored.payer === payer)) {
+      // The stored answer carries its PAYMENT-RESPONSE, but nothing is paid now, and this request's own header is never
+      // verified: no Fizzl Pass credit for it (fizzl-vault.js).
+      res.locals.noVaultCredit = true;
       res.status(stored.status);
       for (const [name, value] of Object.entries(stored.headers)) res.setHeader(name, value);
       return res.end(stored.body);

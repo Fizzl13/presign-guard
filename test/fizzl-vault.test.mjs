@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import express from "express";
 import { createClient } from "redis";
 import { createPassVerifier } from "../src/fizzl-pass.js";
-import { createVault, memoryVault, redisVault, paidOf, VAULT_SHARE } from "../src/fizzl-vault.js";
+import { createVault, memoryVault, redisVault, paidOf, usdOf, VAULT_SHARE } from "../src/fizzl-vault.js";
 
 const OWNER = "0x1111111111111111111111111111111111111111";
 const AGENT = "0x2222222222222222222222222222222222222222";
@@ -119,4 +119,15 @@ test("a purchase marked noVaultCredit (a credit pack) earns nothing back", async
   const res = (locals) => ({ statusCode: 200, locals, getHeader: (h) => (h === "PAYMENT-RESPONSE" ? b64({ success: true, payer: OWNER }) : undefined) });
   assert.equal(await vault.creditPaid(req, res({ noVaultCredit: true })), 0);
   assert.equal(await vault.creditPaid(req, res({})), 80000);
+});
+
+test("credit only over a payment the paywall compared with its own price, in dollars", () => {
+  const solana = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+  assert.equal(usdOf({ network: solana, asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", amount: "10000" }), 0.01);
+  assert.equal(usdOf({ network: solana, asset: "8Qj1i5Q8DJ1HJW2rEpdzED47jNi2f5XvaqwykqQQpump", amount: "2500000000" }), null, "$AFUEL is not a dollar");
+  assert.equal(usdOf({ network: "ccd:x", asset: "CCD", amount: "20000000" }), null);
+  const res = { statusCode: 200, locals: {}, getHeader: (h) => (h === "PAYMENT-RESPONSE" ? b64({ success: true, payer: AGENT }) : undefined) };
+  const accepted = { network: "eip155:8453", amount: "10000" };
+  assert.equal(paidOf({ headers: { "payment-signature": b64({ x402Version: 2, accepted }) } }, res).usd, 0.01);
+  assert.equal(paidOf({ headers: { "payment-signature": b64({ x402Version: 1, accepted }) } }, res), null);
 });

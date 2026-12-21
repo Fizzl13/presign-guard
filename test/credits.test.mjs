@@ -88,6 +88,15 @@ async function flow(store) {
 
 test("credits flow with the memory store", () => flow(memoryStore()));
 
+test("only the packs that are sold give a key", async () => {
+  await withServer(memoryStore(), async (base) => {
+    for (const size of ["constructor", "toString", "__proto__", "hasOwnProperty", "5"]) {
+      const res = await fetch(`${base}/v1/credits/${size}`);
+      assert.equal(res.status, 404, size);
+    }
+  });
+});
+
 test("too few credits: 402 and the balance stays", async () => {
   const store = memoryStore();
   const key = newKey();
