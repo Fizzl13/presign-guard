@@ -16,6 +16,7 @@
 // is red. Fail-closed as in presign-guard.js: errors are non-2xx,
 // never "green"; when Horizon or the RPC can't be reached the check says so (info) and the field rules still apply.
 import { TransactionBuilder, FeeBumpTransaction, Networks, StrKey, Address, Account, Operation, xdr, scValToNative, extractBaseAddress } from "@stellar/stellar-sdk";
+import { pushReason } from "./reasons.js";
 
 // Circle issues USDC and EURC on Stellar; a token with that code from any other issuer is a copy.
 export const STELLAR_NETWORKS = {
@@ -193,8 +194,7 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
   const net = STELLAR_NETWORKS[req.network];
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, ...(subject && { subject }), ...(details && { details }) });
+    pushReason(reasons, { code, severity, ...(subject && { subject }), ...(details && { details }) });
   };
   const ask = horizon(net, fetchImpl);
   let nodeDown = false;

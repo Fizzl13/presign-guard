@@ -27,6 +27,7 @@
 // presign-guard.js: errors are non-2xx, never "green".
 import { decodeTransaction, decodeSignedTransaction } from "@near-js/transactions";
 import { baseEncode } from "@near-js/utils";
+import { pushReason } from "./reasons.js";
 
 export const NEAR_NETWORKS = {
   mainnet: {
@@ -432,8 +433,7 @@ export function describeNearAction({ signer, receiver, action: a, delegated }) {
 export async function nearReasons(req, { fetchImpl = globalThis.fetch } = {}) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = NEAR_NETWORKS[req.network];
   const intents = INTENTS[req.network];

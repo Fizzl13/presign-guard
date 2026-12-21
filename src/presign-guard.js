@@ -75,6 +75,7 @@ import { evmCoverage, withCoverage } from "./coverage.js";
 import { knownDelegate } from "./known-delegates.js";
 import { xlayerAccept } from "./xlayer.js";
 import { monadAccept } from "./monad.js";
+import { pushReason } from "./reasons.js";
 
 const GOPLUS_BASE = "https://api.gopluslabs.io/api";
 const GOPLUS_TIMEOUT_MS = 4000;
@@ -896,7 +897,8 @@ function parseSubject(body) {
   if (body.type === "transaction") {
     const to = toAddress(body.to, "to");
     // Wallets and JSON-RPC take the calldata as `data` or as `input`: both are read, and they may not differ.
-    const given = [body.data, body.input].filter((d) => d !== undefined && d !== null);
+    const sent = [body.data, body.input].filter((d) => d !== undefined && d !== null);
+    const given = sent.length === 2 ? sent.filter((d) => d !== "") : sent; // an empty one beside the other says nothing
     if (given.some((d) => typeof d !== "string" || !isHex(d))) throw new ValidationError("data must be 0x-prefixed hex");
     if (given.length === 2 && given[0].toLowerCase() !== given[1].toLowerCase()) throw new ValidationError("data and input differ: send the calldata once");
     const data = given[0] ?? "0x";
@@ -967,8 +969,7 @@ function addOriginReasons(origin, domain, rep, add) {
 async function analyzeSolana(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
   const reputation = req.origin && originReputationOn()
@@ -1043,8 +1044,7 @@ async function analyzeSolana(req) {
 async function analyzeAlgorand(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = ALGORAND_NETWORKS[req.network];
   const txns = req.txns.map(describeAlgorandTxn);
@@ -1100,8 +1100,7 @@ async function analyzeAlgorand(req) {
 async function analyzeStellar(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = STELLAR_NETWORKS[req.network];
   const operations = req.tx.operations.map((op) => describeStellarOp(op, req.tx.source));
@@ -1165,8 +1164,7 @@ async function analyzeStellar(req) {
 async function analyzeNear(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = NEAR_NETWORKS[req.network];
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
@@ -1246,8 +1244,7 @@ async function analyzeUserOp(req) {
 async function analyzeMessage(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
   const reputation = req.origin && originReputationOn()
@@ -1310,8 +1307,7 @@ async function analyzeMessage(req) {
 async function analyzeAuthorization(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const d = req.delegate;
   const everyChain = req.authorizationChainId === 0;
@@ -1688,7 +1684,7 @@ async function analyzeAny(req) {
   // The simulation: an approval or NFT leaving the wallet that the decoded call doesn't show, or a transaction
   // that would fail, is orange; what leaves and arrives is an info line and the answer's `simulation` field.
   const sim = await simulation;
-  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind, spenders: [...req.grants.map((g) => g.spender), req.revokedSpender].filter(Boolean), target: req.target })) add(r.code, r.severity, r.subject, r.details);
+  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind, spenders: req.grants.map((g) => g.spender), revoked: req.revokedSpender, target: req.target })) add(r.code, r.severity, r.subject, r.details);
   // A recipient that starts and ends like an address this wallet has paid before, but isn't it, is red.
   const pastRecipients = await history;
   const recipients = transferRecipients(req, sim);

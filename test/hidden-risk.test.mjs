@@ -285,3 +285,68 @@ test("Stellar: the sponsor of a fee bump is an account that signs, so what the u
   assert.equal(sev(await run({ type: "stellar", transaction, from: sponsor.publicKey() }), "OTHER_ACCOUNT_AT_RISK"), undefined);
   assert.equal((await run({ type: "stellar", transaction, from: user.publicKey() })).verdict, "red");
 });
+
+const u32le = (op, size) => { const d = new Uint8Array(size); new DataView(d.buffer).setUint32(0, op, true); return d; };
+const CLOCK = "SysvarC1ock11111111111111111111111111111111";
+const handOver = (role, to, stake = TA) => {
+  const d = u32le(1, 40);
+  d.set(bytes(to), 4);
+  new DataView(d.buffer).setUint32(36, role, true);
+  return { programAddress: k.address(STAKE), accounts: [A(stake, R.WRITABLE), A(CLOCK, R.READONLY), A(W, R.READONLY_SIGNER)], data: d };
+};
+
+test("Solana: a stake account handed over is red in either order of staker and withdrawer", async () => {
+  state = { before: { [W]: sol() }, after: { [W]: sol() } };
+  for (const roles of [[0, 1], [1, 0]]) {
+    const r = await solana(roles.map((role) => handOver(role, EVIL)));
+    assert.deepEqual([r.verdict, find(r, "SOLANA_STAKE_AUTHORITY").details.authority], ["red", "withdrawer"], roles.join());
+  }
+});
+
+test("Solana: a deposit into a stake pool is orange, and only where the pool program itself takes that stake account", async () => {
+  state = { before: { [W]: sol() }, after: { [W]: sol() } };
+  const POOL = "Jito4APyf642JPZPx3hGc6WWJ8zPKtRbRs4P815Awbb", SPL = "SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy", JITO = "5TAiuAh3YGDbwjEruC1ZpXTJWdNDS7Ur7VeqNNiHMmGV";
+  const call = (program, data, accounts) => ({ programAddress: k.address(program), accounts: accounts.map((a) => A(a, R.READONLY)), data: Uint8Array.from(data) });
+  const hand = [handOver(0, OTHER), handOver(1, OTHER)];
+  // As on mainnet: 2cv8gy99GxFMFt7yRPYL8kz87GaJrMoDMuXyJQmWzV76k1EGk2fUaCf2oGoHKHUD9363pnurZc7cpnQ3YLeymURA (Jito, 6),
+  // 5gBA632tPcKb8VCsKP9uGs1ABasu4zs5B2uCJjtPjeeRY9nuHgX3NDyuhmGziw31BQJ8dUB3uLvGPUXpUYZJi3EP (Jito, 2, which calls SPL's 9).
+  for (const [name, ix] of Object.entries({
+    "SPL 9": call(SPL, [9], [POOL, PROG, OTHER, PROG, TA]),
+    "Jito 6": call(JITO, [6, 0], [PROG, PROG, POOL, PROG, OTHER, PROG, TA]),
+    "Jito 2": call(JITO, [2], [PROG, SPL, PROG, POOL, PROG, OTHER, PROG, PROG, TA]),
+  })) {
+    const r = await solana([...hand, ix]);
+    assert.deepEqual([r.verdict, find(r, "SOLANA_STAKE_POOL_DEPOSIT")?.subject, sev(r, "SOLANA_STAKE_AUTHORITY")], ["orange", POOL, undefined], name);
+    assert.equal((await solana([ix, ...hand])).verdict, "red", `${name}: handed over after the deposit`);
+  }
+  for (const [name, ix] of Object.entries({
+    "accounts added after its own": call(SPL, [9], [POOL, PROG, PROG, PROG, TA2, PROG, TA, OTHER]),
+    "another instruction of the pool": call(SPL, [7], [POOL, PROG, OTHER, PROG, TA]),
+    "another program": call(PROG, [9], [POOL, PROG, OTHER, PROG, TA]),
+    "another stake account": call(SPL, [9], [POOL, PROG, OTHER, PROG, TA2]),
+  })) assert.equal(sev(await solana([...hand, ix]), "SOLANA_STAKE_AUTHORITY"), "red", name);
+});
+
+test("Solana: CreateAccountAllowPrefund on the wallet itself hands it to a program", async () => {
+  state = { before: { [W]: sol() }, after: { [W]: sol() } };
+  const d = u32le(13, 52);
+  d.set(bytes(PROG), 20);
+  assert.equal(sev(await solana([{ programAddress: k.address(SYSTEM), accounts: [A(W, R.WRITABLE_SIGNER)], data: d }]), "SOLANA_ACCOUNT_ASSIGN"), "red");
+});
+
+test("Solana x402: SOL that leaves by any System instruction counts beside the payment", async () => {
+  const mine = await usdcAccount(W), theirs = await usdcAccount(TA2);
+  const pay = { programAddress: k.address(TOKEN), data: Object.assign(amounts(12, 10000n, 1), { 9: 6 }), accounts: [A(mine, R.WRITABLE), A(USDC, R.READONLY), A(theirs, R.WRITABLE), A(W, R.READONLY_SIGNER)] };
+  const x402 = { accepted: { scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "10000", asset: USDC, payTo: TA2, maxTimeoutSeconds: 60, extra: { feePayer: OTHER } } };
+  const holds = (raw) => token({ tokenAmount: { uiAmountString: String(raw / 1e6), amount: String(raw), decimals: 6 } });
+  state = { before: { [W]: sol(), [mine]: holds(50000000) }, after: { [W]: sol(), [mine]: holds(49990000) } };
+  const system = (op, size, ...accounts) => { const data = u32le(op, size); new DataView(data.buffer).setBigUint64(4, 4000000000n, true); return { programAddress: k.address(SYSTEM), accounts, data }; };
+  const nonce = (op, size, to) => system(op, size, A(TA, R.WRITABLE), A(to, R.WRITABLE), A("SysvarRecentB1ockHashes11111111111111111111", R.READONLY), A("SysvarRent111111111111111111111111111111111", R.READONLY), A(W, R.READONLY_SIGNER));
+  const create = await solana([pay, system(13, 52, A(EVIL, R.WRITABLE_SIGNER), A(W, R.WRITABLE_SIGNER))], { x402 });
+  assert.deepEqual([create.verdict, find(create, "X402_EXTRA_CALLS")?.details.calls[0].to, find(create, "X402_EXTRA_CALLS")?.details.calls[0].lamports], ["red", EVIL, "4000000000"]);
+  const withdraw = await solana([pay, nonce(5, 12, EVIL)], { x402 });
+  assert.deepEqual([withdraw.verdict, find(withdraw, "X402_EXTRA_CALLS")?.subject, sev(withdraw, "X402_REQUIREMENTS_MATCH")], ["red", EVIL, undefined]);
+  assert.equal(sev(await solana([pay, nonce(5, 12, W)], { x402 }), "X402_EXTRA_CALLS"), "orange", "back to the wallet itself");
+  assert.equal(sev(await solana([pay, system(7, 36, A(TA, R.WRITABLE), A(W, R.READONLY_SIGNER))], { x402 }), "X402_EXTRA_CALLS"), "orange", "the nonce account's authority");
+  assert.equal((await solana([pay], { x402 })).verdict, "green");
+});

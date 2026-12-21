@@ -1480,6 +1480,15 @@ test("simulation: an approval the call doesn't show, an NFT leaving, or a failin
   assert.match(broke.body.reasons.find((x) => x.code === "SIMULATION_FAILS").details.error, /^insufficient funds/);
 });
 
+test("simulation: approve(spender, 0) on an NFT contract hands over token id 0; on a token it revokes", async () => {
+  const call = { type: "transaction", chainId: 8453, from: SENDER, to: TOKEN, data: approveData(EOA, 0) };
+  const id0 = { address: TOKEN, topics: [T.approval, topic(SENDER), topic(EOA), simWord(0)], data: "0x" };
+  const nft = await withSim({ status: "0x1", logs: [id0] }, () => check(call));
+  assert.deepEqual([nft.body.verdict, nft.body.reasons.find((x) => x.code === "HIDDEN_APPROVAL")?.subject], ["orange", EOA]);
+  const revoke = await withSim({ status: "0x1", logs: [logs.approve(TOKEN, SENDER, EOA, 0)] }, () => check(call));
+  assert.deepEqual([revoke.body.verdict, revoke.body.reasons.some((x) => x.code === "HIDDEN_APPROVAL")], ["green", false]);
+});
+
 test("simulation: a plain approve call is not a hidden approval; no from, SIMULATION=off or every RPC down: no simulation", async () => {
   const approve = await withSim({ status: "0x1", logs: [logs.approve(TOKEN, SENDER, ROUTER, 1000000)] },
     () => check({ type: "transaction", chainId: 8453, from: SENDER, to: TOKEN, data: approveData(ROUTER, 1000000) }));
@@ -1766,6 +1775,7 @@ test("calldata sent as `input` is judged like `data`, and the two may not differ
   const tx = { type: "transaction", chainId: 8453, to: TOKEN };
   assert.equal((await check({ ...tx, input: evil })).body.verdict, "red");
   assert.equal((await check({ ...tx, input: evil, data: evil.toUpperCase().replace("0X", "0x") })).body.verdict, "red");
+  assert.equal((await check({ ...tx, input: "", data: evil })).body.verdict, "red", "an empty one beside it says nothing");
   const differ = await check({ ...tx, input: evil, data: "0x" });
   assert.equal(differ.status, 400);
   assert.match(differ.body.message ?? differ.body.error, /differ/);

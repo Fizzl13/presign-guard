@@ -101,6 +101,11 @@ export function tokenInstructions(ix) {
 // Token instructions that move nothing by themselves, or that the general rules judge (authorities, closing).
 const TOKEN_QUIET = new Set([0, 1, 2, 5, 6, 7, 9, 10, 11, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
 
+// System instructions that send SOL: [who pays, who gets it, where the lamports are], as positions. CreateAccount (0),
+// Transfer (2), CreateAccountWithSeed (3, the amount comes after a text), WithdrawNonceAccount (5), TransferWithSeed (11),
+// CreateAccountAllowPrefund (13).
+const SOL_OUT = { 0: [0, 1, 4], 2: [0, 1, 4], 3: [0, 1, null], 5: [4, 1, 4], 11: [1, 2, 4], 13: [1, 0, 4] };
+
 // What else moves money out of the wallet in the same transaction: SOL (System transfers and new accounts it funds),
 // burned tokens, and approvals that let someone else take them; and other programs the wallet's account goes into, whose effect isn't read here.
 function otherOutflows(req) {
@@ -110,7 +115,9 @@ function otherOutflows(req) {
   for (const ix of ixs) {
     if (ix.program === SYSTEM) {
       const op = u32(ix.data, 0);
-      if ([0, 2, 3, 11].includes(op) && (mine.has(ix.accounts[0]) || (op === 11 && mine.has(ix.accounts[1])))) out.push({ kind: "sol", program: ix.program, to: ix.accounts[op === 11 ? 2 : 1] ?? null, lamports: op === 3 ? null : String(u64(ix.data, 4)) });
+      const [payer, to, amount] = SOL_OUT[op] ?? [];
+      if (payer !== undefined && !(op === 5 && mine.has(ix.accounts[to])) && (mine.has(ix.accounts[payer]) || (op === 11 && mine.has(ix.accounts[0])))) out.push({ kind: "sol", program: ix.program, to: ix.accounts[to] ?? null, lamports: amount === null ? null : String(u64(ix.data, amount)) });
+      else if (ix.accounts.some((a) => mine.has(a))) out.push({ kind: "program", program: ix.program, to: null, instruction: op });
     } else if (TOKEN_PROGRAMS.includes(ix.program)) {
       const op = ix.data?.[0];
       if ((op === 8 || op === 15) && mine.has(ix.accounts[2])) out.push({ kind: "burn", program: ix.program, to: null, amount: String(u64(ix.data, 1)) });

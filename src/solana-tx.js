@@ -195,11 +195,33 @@ function coreExecuteOf(ix, index) {
   return { index, asset, collection: collection === MPL_CORE ? null : collection, assetSigner, payer, authority, inner: { program, accounts, data } };
 }
 
+// A deposit into a stake pool hands the stake account to the pool's deposit authority first, then the pool program takes
+// it in the same transaction. Only where that program itself reads the authority and the stake account: it ignores
+// accounts added after its own, so naming them somewhere proves nothing. [pool, authority, stake account] by instruction.
+const SPL_DEPOSIT = { 9: [0, 2, 4], 23: [0, 2, 4] }; // DepositStake, DepositStakeWithSlippage
+const STAKE_POOLS = {
+  SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy: SPL_DEPOSIT, // SPL stake pool, and Sanctum's two deployments of it
+  SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY: SPL_DEPOSIT,
+  SPMBzsVUuoHA4Jm6KunbsotaahvVikZs1JyTW6iJvbn: SPL_DEPOSIT,
+  "5TAiuAh3YGDbwjEruC1ZpXTJWdNDS7Ur7VeqNNiHMmGV": { 2: [3, 5, 8], 6: [2, 4, 6] }, // Jito's stake deposit interceptor
+};
+function poolOfDeposit(req, { subject, details }) {
+  for (const ix of req.instructions.slice(details.instruction + 1)) {
+    const [pool, authority, stake] = STAKE_POOLS[ix.program]?.[ix.data[0]] ?? [];
+    if (stake !== undefined && subject && ix.accounts[authority] === subject && ix.accounts[stake] === details.stakeAccount) return ix.accounts[pool];
+  }
+  return null;
+}
+
 // What each instruction does to the wallet, from its bytes alone; and what each Metaplex agent Execute makes the
 // agent's wallet do.
 export function instructionReasons(req) {
   const out = [];
   req.instructions.forEach((ix, n) => judge(ix, n, req.wallet, out));
+  for (const r of out) {
+    const pool = r.code === "SOLANA_STAKE_AUTHORITY" && poolOfDeposit(req, r);
+    if (pool) Object.assign(r, { code: "SOLANA_STAKE_POOL_DEPOSIT", severity: "orange", subject: pool, details: { instruction: r.details.instruction, stakeAccount: r.details.stakeAccount, depositAuthority: r.subject, note: "hands this stake account to a stake pool and deposits it there in the same transaction: check that this is the pool you want and that its tokens come to your wallet" } });
+  }
   for (const e of req.agentExecutes ?? []) {
     const via = { instruction: e.index, via: "metaplex-core-execute", agentAsset: e.asset, agentWallet: e.assetSigner };
     const before = out.length;
@@ -238,7 +260,7 @@ function judge(ix, n, me, out, via = null) {
   const d = ix.data;
   if (ix.program === SYSTEM) {
     const op = u32(d, 0);
-    if ((op === 1 || op === 10) && ix.accounts[0] === me) out.push({ code: "SOLANA_ACCOUNT_ASSIGN", severity: "red", subject: me, details: at({ note: "hands the wallet itself to a program: it can then move everything in it" }) });
+    if ((op === 1 || op === 10 || op === 13) && ix.accounts[0] === me) out.push({ code: "SOLANA_ACCOUNT_ASSIGN", severity: "red", subject: me, details: at({ note: "hands the wallet itself to a program: it can then move everything in it" }) });
     if (op === 4 && n === 0 && !via) out.push({ code: "SOLANA_DURABLE_NONCE", severity: "orange", subject: ix.accounts[0], details: { note: "uses a durable nonce: once signed it stays valid until someone sends it, it does not expire" } });
   }
   if (ix.program === STAKE) {

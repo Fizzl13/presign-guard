@@ -13,6 +13,7 @@
 // The node is read without a key; when it can't be reached the check says so (info) and the rules that need no
 // node still apply. Fail-closed as in presign-guard.js: errors are non-2xx, never "green".
 import algosdk from "algosdk";
+import { pushReason } from "./reasons.js";
 
 export const ALGORAND_NETWORKS = {
   "wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=": {
@@ -142,8 +143,7 @@ export async function algorandReasons(req, { fetchImpl = globalThis.fetch } = {}
   const net = ALGORAND_NETWORKS[req.network];
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, ...(subject && { subject }), ...(details && { details }) });
+    pushReason(reasons, { code, severity, ...(subject && { subject }), ...(details && { details }) });
   };
   const ask = node(net, fetchImpl);
   let nodeDown = false;

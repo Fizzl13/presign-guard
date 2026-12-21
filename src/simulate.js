@@ -203,7 +203,7 @@ export function createSimulator({ env = process.env, fetch: fetchImpl, timeoutMs
 // who the decoded call approves: an approval for anyone else is hidden, also inside a call that shows one. target is the
 // contract called: a Permit2 permit for that contract itself (a Uniswap router or position manager) was signed by the
 // wallet on its own before this call, and the call only hands it in.
-export function simulationReasons(sim, { from, kind, spenders = null, target = null }) {
+export function simulationReasons(sim, { from, kind, spenders = null, revoked = null, target = null }) {
   const out = [];
   if (!sim) return out;
   const me = lower(from);
@@ -212,7 +212,9 @@ export function simulationReasons(sim, { from, kind, spenders = null, target = n
     return out;
   }
   const decodedApproval = kind === "token_approve" || kind === "approval_for_all";
-  const visible = (c) => decodedApproval && (!spenders || spenders.includes(c.to));
+  // A revoke explains what is left of an ERC-20 allowance for that spender, never an NFT it is given: approve(spender, 0)
+  // on an ERC-721 hands over token id 0.
+  const visible = (c) => decodedApproval && (!spenders || spenders.includes(c.to) || (c.asset === "erc20" && c.to === lower(revoked)));
   // An allowance of 0 gives nobody anything: older ERC-20s report what is left after a transferFrom, NFTs that the
   // approval is cleared.
   const empty = (c) => (c.asset === "erc20" && c.rawAmount === "0") || (c.asset === "erc721" && /^0x0*$/.test(c.to ?? ""));
