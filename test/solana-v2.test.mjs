@@ -191,3 +191,58 @@ test("v1 config: the priority fee is shown (orange above 0.01 SOL); one fee bit 
 test("legacy/v0: over 1,232 bytes is refused even within the old 2,400-character limit", () => {
   assert.throws(() => parseSolanaRequest({ transaction: b64(new Uint8Array(1500).fill(1)) }), /1,232 bytes/);
 });
+
+// A v1 transaction whose builder still adds Compute Budget instructions (as legacy/v0 builders do).
+function v1WithBudget({ mask = 0, values = [], budget = [] } = {}) {
+  const W = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", CB = "ComputeBudget111111111111111111111111111111";
+  const enc = (a) => [...k.getAddressEncoder().encode(k.address(a))];
+  const u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  const heads = budget.flatMap((d) => [1, 0, d.length & 255, d.length >> 8]);
+  const bytes = [129, 1, 0, 1, ...u32(mask), ...new Array(32).fill(7), budget.length, 2, ...enc(W), ...enc(CB),
+    ...values.flatMap(u32), ...heads, ...budget.flat(), ...new Array(64).fill(0)];
+  return new Uint8Array(bytes);
+}
+const setLimit = (units) => [2, units & 255, (units >>> 8) & 255, (units >>> 16) & 255, (units >>> 24) & 255];
+const setPrice = (micro) => [3, ...Array.from({ length: 8 }, (_, i) => Number((BigInt(micro) >> BigInt(8 * i)) & 255n))];
+
+test("v1: Compute Budget instructions are ignored (SIMD-0385): info, and a price without a header fee pays nothing", () => {
+  const req = parseSolanaRequest({ transaction: b64(v1WithBudget({ budget: [setLimit(200_000), setPrice(50_000)] })) });
+  assert.equal(req.version, 1);
+  const r = solanaFormatReasons(req).find((x) => x.code === "SOLANA_COMPUTE_BUDGET_IGNORED");
+  assert.equal(r.severity, "info");
+  assert.equal(r.subject, req.feePayer);
+  assert.deepEqual(r.details.instructions, [
+    { index: 0, instruction: "SetComputeUnitLimit", value: 200_000 },
+    { index: 1, instruction: "SetComputeUnitPrice", microLamportsPerUnit: "50000" },
+  ]);
+  assert.equal(r.details.headerPriorityFeeLamports, "0");
+  assert.match(r.details.note, /pays no priority fee, and the header sets none/);
+  // With the fee in the header the instructions are still ignored, but the fee is paid: no "pays nothing" line.
+  const withFee = solanaFormatReasons(parseSolanaRequest({ transaction: b64(v1WithBudget({ mask: 3, values: [10_000, 0], budget: [setPrice(50_000)] })) }));
+  assert.deepEqual(codes(withFee), ["SOLANA_PRIORITY_FEE", "SOLANA_COMPUTE_BUDGET_IGNORED"]);
+  const ignored = withFee.find((x) => x.code === "SOLANA_COMPUTE_BUDGET_IGNORED");
+  assert.equal(ignored.details.headerPriorityFeeLamports, "10000");
+  assert.doesNotMatch(ignored.details.note, /pays no priority fee/);
+  // A zero price, or only a limit, is ignored too but meant no fee.
+  assert.doesNotMatch(solanaFormatReasons(parseSolanaRequest({ transaction: b64(v1WithBudget({ budget: [setPrice(0)] })) }))[0].details.note, /pays no priority fee/);
+  // An unknown or cut-short Compute Budget instruction is still listed (ignored even when invalid).
+  const odd = solanaFormatReasons(parseSolanaRequest({ transaction: b64(v1WithBudget({ budget: [[9], [3, 1]] })) }))[0];
+  assert.deepEqual(odd.details.instructions, [{ index: 0, instruction: "unknown" }, { index: 1, instruction: "SetComputeUnitPrice" }]);
+});
+
+test("Compute Budget instructions in a legacy or v0 transaction are how fees are set there: no finding", () => {
+  const ix = { program: "ComputeBudget111111111111111111111111111111", accounts: [], data: new Uint8Array(setPrice(50_000)) };
+  assert.deepEqual(solanaFormatReasons({ version: "legacy", cluster: "mainnet", instructions: [ix] }), []);
+  assert.deepEqual(solanaFormatReasons({ version: 0, cluster: "mainnet", instructions: [ix] }), []);
+});
+
+test("the check end to end: ignored Compute Budget instructions in a v1 transaction show up as info, verdict unchanged", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ jsonrpc: "2.0", id: 1, error: { message: "offline" } });
+  let answer;
+  try { answer = await analyze(parseRequest({ type: "solana", transaction: b64(v1WithBudget({ budget: [setLimit(200_000), setPrice(50_000)] })) })); } finally { globalThis.fetch = realFetch; }
+  const r = answer.reasons.find((x) => x.code === "SOLANA_COMPUTE_BUDGET_IGNORED");
+  assert.ok(r);
+  assert.equal(r.severity, "info");
+  assert.equal(answer.verdict, "green");
+});

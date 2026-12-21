@@ -24,6 +24,7 @@ const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 const TOKEN_PROGRAMS = new Set([TOKEN, TOKEN_2022]);
 const ASSOCIATED_TOKEN = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const MEMO = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+const COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111";
 const MPL_CORE = "CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d";
 const MPL_AGENT_TOOLS = "TLREGni9ZEyGC3vnPZtqUh95xQ8oPqJSvNjvB7FGK8S";
 const CORE_EXECUTE_V1 = 31; // ExecuteV1: [31, u32 length, inner instruction data]
@@ -109,6 +110,8 @@ export function solanaFormatReasons(req) {
     const high = req.priorityFee > HIGH_PRIORITY_FEE;
     fee.push({ code: "SOLANA_PRIORITY_FEE", severity: high ? "orange" : "info", subject: req.feePayer, details: { lamports: String(req.priorityFee), sol: Number(req.priorityFee) / 1e9, note: high ? "a priority fee far above what transactions normally pay; the fee payer pays it even if the transaction fails" : "the priority fee the fee payer pays, even if the transaction fails" } });
   }
+  const budget = computeBudgetIgnored(req);
+  if (budget) fee.push(budget);
   if (req.cluster !== "edgenet") return fee;
   const out = [...fee, { code: "SOLANA_TEST_CLUSTER_TX", severity: "info", subject: req.wallet, details: { version: req.version, network: req.network, note: "a v2 transaction (SIMD-0759): it runs only on Solana test clusters such as Edgenet; Solana mainnet refuses it, so no mainnet funds can move with it" } }];
   for (const s of req.typedSigners ?? []) {
@@ -122,6 +125,28 @@ export function solanaFormatReasons(req) {
     }
   }
   return out;
+}
+
+// SIMD-0385: in a v1 (and v2) transaction, Compute Budget instructions are ignored for configuration, even invalid ones;
+// they still run as a successful no-op and use compute units. The compute unit limit, priority fee, loaded data size
+// and heap size come only from the header. A wallet or SDK that still adds SetComputeUnitPrice gets no priority fee from
+// it. Info: nothing moves, but the fee or limit the builder meant to set is not the one that applies.
+const BUDGET_IX = { 0: "RequestUnits", 1: "RequestHeapFrame", 2: "SetComputeUnitLimit", 3: "SetComputeUnitPrice", 4: "SetLoadedAccountsDataSizeLimit" };
+function computeBudgetIgnored(req) {
+  if (req.version !== 1 && req.version !== 2) return null;
+  const ixs = (req.instructions ?? []).map((ix, index) => ({ ix, index })).filter(({ ix }) => ix.program === COMPUTE_BUDGET);
+  if (!ixs.length) return null;
+  const instructions = ixs.map(({ ix, index }) => {
+    const name = BUDGET_IX[ix.data[0]] ?? "unknown";
+    const out = { index, instruction: name };
+    if (name === "SetComputeUnitPrice") { const v = u64(ix.data, 1); if (v !== null) out.microLamportsPerUnit = String(v); }
+    if (name === "SetComputeUnitLimit" || name === "RequestHeapFrame" || name === "SetLoadedAccountsDataSizeLimit") { const v = u32(ix.data, 1); if (v !== null) out.value = v; }
+    return out;
+  });
+  const meantFee = instructions.some((i) => i.microLamportsPerUnit && i.microLamportsPerUnit !== "0");
+  const note = `a v${req.version} transaction (SIMD-0385) ignores Compute Budget instructions: the compute unit limit, priority fee, loaded data size and heap size come only from its header, and each of these instructions still runs as a no-op that uses compute units`
+    + (meantFee && !(req.priorityFee > 0n) ? "; the SetComputeUnitPrice here pays no priority fee, and the header sets none" : "");
+  return { code: "SOLANA_COMPUTE_BUDGET_IGNORED", severity: "info", subject: req.feePayer, details: { version: req.version, instructions, headerPriorityFeeLamports: String(req.priorityFee ?? 0n), note } };
 }
 
 // A Metaplex Core Execute, unwrapped: the asset (the agent), its signer PDA (the agent's wallet), who authorises it,
