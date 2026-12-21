@@ -90,6 +90,29 @@ test("a session credential that doesn't check out is refused before the route ru
   } finally { await srv.close(); }
 });
 
+// mppx answers a top-up, a close and a voucher without a request itself (withReceipt gives its 204, not the response
+// passed in): nothing is charged, so the route must not run. A charged call gets our own response back.
+test("a top-up or close is answered by mppx, not with a paid answer", async () => {
+  const id = `0x${"ab".repeat(32)}`;
+  const store = sessionStore(null);
+  const mppx = (managed) => () => ({ session: () => async () => ({ status: 200, withReceipt: (res) => { const r = managed ? new Response(null, { status: 204 }) : res; r.headers.set("payment-receipt", "rcpt"); return r; } }) });
+  const call = async (action, managed) => {
+    const seen = {};
+    const srv = await serve(session({ store, create: mppx(managed) }).middleware, (req, res, next) => { res.on("finish", () => Object.assign(seen, res.locals)); next(); });
+    try {
+      const credential = encode({ challenge: { intent: "session" }, payload: { action, channelId: id } });
+      const res = await fetch(`${srv.url}/v1/check`, { method: "POST", headers: { "content-type": "application/json", authorization: `Payment ${credential}` }, body: "{}" });
+      return { status: res.status, receipt: res.headers.get("payment-receipt"), body: await res.text(), ran: srv.ran(), paid: seen.mppPayment ?? null };
+    } finally { await srv.close(); }
+  };
+  for (const action of ["topUp", "close"]) assert.deepEqual(await call(action, true), { status: 204, receipt: "rcpt", body: "", ran: 0, paid: null }, action);
+  assert.deepEqual(await store.get("fizzl:channels"), [id], "the channel is still followed for settlement");
+  const paid = await call("voucher", false);
+  assert.equal(paid.status, 200);
+  assert.equal(paid.ran, 1);
+  assert.equal(paid.paid.usd, 0.005);
+});
+
 test("sweep: nothing to settle without channels, finalized channels are dropped", async () => {
   const store = sessionStore(null);
   const s = session({ store });

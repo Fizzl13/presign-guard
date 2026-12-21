@@ -149,6 +149,9 @@ export function packRoutes(network, payTo, solana = null, xrpl = null, algorand 
   return routes;
 }
 
+// A credit pack's route (GET /v1/credits/100), in any letter case, as Express and the paywall match it.
+export const isPackRoute = (req) => String(req.path).toLowerCase().startsWith("/v1/credits/");
+
 // Free: how many credits a key has left.
 export function creditsRouter(express, { store, costs, publicUrl }) {
   const router = express.Router();
