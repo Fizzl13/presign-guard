@@ -58,8 +58,8 @@ import { isXrplRequest, parseXrplRequest, analyzeXrpl } from "./xrpl.js";
 import { isOwsContext, owsToCheck, owsResult, mergeChecks } from "./ows.js";
 import { decodeMessage, parseSignIn, siteOf } from "./message.js";
 import { createHistory, poisoningReasons, transferRecipients, calledRecipients, knownLookalikeReasons } from "./poisoning.js";
-import { parseSolanaRequest, resolveLookupTables, instructionReasons, otherSignerReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients, solanaFormatReasons } from "./solana-tx.js";
-import { parseSolanaRequirements, solanaX402Reasons } from "./solana-x402.js";
+import { parseSolanaRequest, resolveLookupTables, instructionReasons, otherSignerReasons, cosignerApprovals, SOLANA_RPC_MS, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients, solanaFormatReasons } from "./solana-tx.js";
+import { parseSolanaRequirements, solanaX402Reasons, solanaX402Simulated } from "./solana-x402.js";
 import { verifyPayeeName, ensReader } from "./payee-name.js";
 import { parseAlgorandRequest, algorandReasons, simulateAlgorand, algorandSimulationReasons, describeAlgorandTxn, ALGORAND_NETWORKS } from "./algorand-tx.js";
 import { xrplAccept } from "./xrpl-facilitator.js";
@@ -111,7 +111,7 @@ const UINT160_UNLIMITED = UNLIMITED_THRESHOLD; // Permit2 allowance amounts are 
 
 // Canonical Permit2 deployment (same address on all supported chains)
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
-const MAX_INSIDE_SCREENED = 20; // recipients and spenders only the simulation shows, screened per check
+const MAX_INSIDE_SCREENED = 20; // recipients and spenders only the simulation shows that PG1 is asked about, per check
 const PERMIT2_ALLOWANCE_TYPES = new Set(["PermitSingle", "PermitBatch"]);
 
 // Official contracts GoPlus has called malicious: its address reputation counts what phishers do through a router
@@ -900,7 +900,9 @@ function parseSubject(body) {
     if (given.some((d) => typeof d !== "string" || !isHex(d))) throw new ValidationError("data must be 0x-prefixed hex");
     if (given.length === 2 && given[0].toLowerCase() !== given[1].toLowerCase()) throw new ValidationError("data and input differ: send the calldata once");
     const data = given[0] ?? "0x";
-    const value = toUint(body.value ?? "0", "value");
+    const value = toUint(body.value === "" ? "0" : body.value ?? "0", "value"); // wallets send an empty value for none
+    // An EIP-7702 list hands accounts to the contracts in it: never pass over it.
+    if (body.authorizationList !== undefined && body.authorizationList !== null && !(Array.isArray(body.authorizationList) && !body.authorizationList.length)) throw new ValidationError('authorizationList is not checked with the transaction: check each authorization with type "authorization", then the call without the list');
     // Optional: the wallet that would send it. With it the transaction is simulated (src/simulate.js).
     const from = body.from !== undefined && body.from !== null && body.from !== "" ? toAddress(body.from, "from") : undefined;
     return { chainId, offchain: false, value, calldata: data.toLowerCase(), ...(from && { from, data: data.toLowerCase() }), ...decodeTransaction(to, data.toLowerCase()) };
@@ -973,8 +975,9 @@ async function analyzeSolana(req) {
     ? Promise.all([hostnameReputation(req.origin), goplusPhishing(req.origin), metamaskSiteScan(req.origin)])
     : Promise.resolve(null);
   // The accounts an address lookup table brings in, read first: without them the instructions can't be judged.
-  if (req.usesLookupTables) await resolveLookupTables(req);
-  const simulation = simulateSolana(req);
+  const deadline = Date.now() + SOLANA_RPC_MS; // for the tables and the simulation together
+  if (req.usesLookupTables) await resolveLookupTables(req, { deadline });
+  const simulation = simulateSolana(req, { deadline });
   const intent = req.intent
     ? simulation.then((sim) => intentCheck({ intent: req.intent, effects: {
         chain: "solana",
@@ -990,7 +993,13 @@ async function analyzeSolana(req) {
   if (req.x402) for (const r of await solanaX402Reasons(req, req.x402)) add(r.code, r.severity, r.subject, r.details);
   if (req.x402) await payeeNameReasons(req, req.x402.network === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : req.x402.network, req.x402.payTo, add);
   const sim = await simulation;
-  for (const r of solanaSimulationReasons(sim, req, [...reasons])) add(r.code, r.severity, r.subject, r.details);
+  for (const r of solanaSimulationReasons(sim, req, [...instructionReasons(req), ...cosignerApprovals(req)])) add(r.code, r.severity, r.subject, r.details);
+  // What the simulation saw leave the wallet, against the amount asked: whatever way it left.
+  if (req.x402) {
+    const above = solanaX402Simulated(sim, req.x402);
+    if (above.length && reasons.some((r) => r.code === "X402_REQUIREMENTS_MATCH")) reasons.splice(reasons.findIndex((r) => r.code === "X402_REQUIREMENTS_MATCH"), 1);
+    for (const r of above) add(r.code, r.severity, r.subject, r.details);
+  }
   if (req.usesLookupTables) {
     if (req.lookupsUnread) add("SOLANA_LOOKUP_TABLES", "orange", req.wallet, { read: false, effect: "some accounts come from address lookup tables that couldn't be read, so what happens to them is unknown" });
     else add("SOLANA_LOOKUP_TABLES", "info", req.wallet, { read: true, note: "some accounts come from address lookup tables; they were read and checked like the others" });
@@ -1389,9 +1398,13 @@ async function analyzeAuthorization(req) {
 }
 
 // One address against the OFAC SDN list: our own copy of the Treasury list (src/ofac.js), PG1 while it isn't loaded.
-async function screenParty(address) {
+function screenLoaded(address) {
   const own = screenOfacLoaded(address);
-  if (own) return { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, source: "ofac-sdn" };
+  return own && { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, source: "ofac-sdn" };
+}
+async function screenParty(address) {
+  const own = screenLoaded(address);
+  if (own) return own;
   const pg1 = await screenSanctions(address);
   return pg1 && { ...pg1, source: "pg1" };
 }
@@ -1675,15 +1688,17 @@ async function analyzeAny(req) {
   // The simulation: an approval or NFT leaving the wallet that the decoded call doesn't show, or a transaction
   // that would fail, is orange; what leaves and arrives is an info line and the answer's `simulation` field.
   const sim = await simulation;
-  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind, spenders: [...req.grants.map((g) => g.spender), req.revokedSpender].filter(Boolean) })) add(r.code, r.severity, r.subject, r.details);
+  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind, spenders: [...req.grants.map((g) => g.spender), req.revokedSpender].filter(Boolean), target: req.target })) add(r.code, r.severity, r.subject, r.details);
   // A recipient that starts and ends like an address this wallet has paid before, but isn't it, is red.
   const pastRecipients = await history;
   const recipients = transferRecipients(req, sim);
   // Who the simulation shows being paid or approved inside the call, against the sanctions list too.
   if (sim?.ok) {
+    // The loaded list has them all; only without it is PG1 asked, and then about the first ones.
     const inside = [...new Set([...recipients, ...sim.changes.filter((c) => c.type === "approve" && c.from === req.from).map((c) => c.to)])]
-      .filter((a) => a && a !== zeroAddress && !screened.has(a)).slice(0, MAX_INSIDE_SCREENED);
-    const answers = await Promise.all(inside.map(async (address) => [address, await screenParty(address)]));
+      .filter((a) => a && a !== zeroAddress && !screened.has(a));
+    const own = inside.map((address) => [address, screenLoaded(address)]);
+    const answers = [...own.filter(([, sc]) => sc), ...await Promise.all(own.filter(([, sc]) => !sc).slice(0, MAX_INSIDE_SCREENED).map(async ([address]) => [address, await screenParty(address)]))];
     for (const [address, sc] of answers) {
       if (!sc?.listed) continue;
       if (sc.source === "pg1") pg1Used = true;
@@ -2018,9 +2033,9 @@ export function createCheckRouter() {
       const translated = ows ? owsToCheck(req.body) : null;
       const body = translated ? translated.body : req.body;
       const work = (async () => {
-        if (translated?.also?.length || translated?.reasons?.length) return mergeChecks(await Promise.all([body, ...(translated.also ?? [])].map((b) => analyze(parseRequest(b)))), translated.reasons);
         // XRP Ledger transactions have their own parser and rules (src/xrpl.js).
-        const result = isXrplRequest(body) ? withCoverage(withFixes(await analyzeXrpl(await parseXrplRequest(body)))) : await analyze(parseRequest(body));
+        const result = translated?.also?.length || translated?.reasons?.length ? mergeChecks(await Promise.all([body, ...(translated.also ?? [])].map((b) => analyze(parseRequest(b)))), translated.reasons)
+          : isXrplRequest(body) ? withCoverage(withFixes(await analyzeXrpl(await parseXrplRequest(body)))) : await analyze(parseRequest(body));
         if (withExplanation) {
           const lang = req.body.lang === "nl" ? "nl" : "en";
           result.explanation = { lang, text: await explain(result, lang) };

@@ -10,6 +10,7 @@ import { KeyPair } from "@near-js/crypto";
 import { parseXrplRequest, analyzeXrpl } from "../src/xrpl.js";
 import { parseNearRequest, nearReasons } from "../src/near-tx.js";
 import { analyze, parseRequest } from "../src/presign-guard.js";
+import { simulateSolana } from "../src/solana-tx.js";
 
 const W = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", OTHER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM", TA = "2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH";
 const EVIL = "HDp3B6rtQV5X9FmMgCLabGkkk4Lfzm1ncraeLFoQEV4a", TA2 = "ATWJ82T8nRdQwZnaysB68N5EpaSvLRsQP4h6eWmaJBH9", LUT = "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA";
@@ -199,4 +200,88 @@ test("NEAR: more signed intents than are judged is orange", async () => {
   });
   assert.deepEqual((await ask(17)).map((r) => [r.code, r.severity, r.details.signed]), [["NEAR_INTENT_NOT_ANALYZED", "orange", 17]]);
   assert.deepEqual(await ask(16), []);
+});
+
+const batchOf = (...ixs) => { // the Token program's Batch (255)
+  const data = [255];
+  for (const ix of ixs) data.push(ix.accounts.length, ix.data.length, ...ix.data);
+  return { programAddress: k.address(TOKEN), accounts: ixs.flatMap((ix) => ix.accounts), data: Uint8Array.from(data) };
+};
+const usdcAccount = async (owner) => String((await k.getProgramDerivedAddress({ programAddress: k.address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"), seeds: [bytes(owner), bytes(TOKEN), bytes(USDC)] }))[0]);
+
+test("Solana x402: an approval, a batch and what the simulation saw leave count beside the payment", async () => {
+  const mine = await usdcAccount(W), theirs = await usdcAccount(TA2);
+  const transfer = (to, amount) => ({ programAddress: k.address(TOKEN), data: Object.assign(amounts(12, amount, 1), { 9: 6 }), accounts: [A(mine, R.WRITABLE), A(USDC, R.READONLY), A(to, R.WRITABLE), A(W, R.READONLY_SIGNER)] });
+  const pay = transfer(theirs, 10000n);
+  const x402 = { accepted: { scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "10000", asset: USDC, payTo: TA2, maxTimeoutSeconds: 60, extra: { feePayer: OTHER } } };
+  const holds = (raw) => token({ tokenAmount: { uiAmountString: String(raw / 1e6), amount: String(raw), decimals: 6 } });
+  const left = (raw) => { state = { before: { [W]: sol(), [mine]: holds(50000000) }, after: { [W]: sol(), [mine]: holds(50000000 - raw) } }; };
+  left(10000);
+  const plain = await solana([pay], { x402 });
+  assert.deepEqual([plain.verdict, sev(plain, "X402_REQUIREMENTS_MATCH")], ["green", "info"]);
+  assert.equal((await solana([batchOf(pay)], { x402 })).verdict, "green", "the payment itself in a batch");
+  for (const more of [approve(mine, EVIL, 5000000n), batchOf(approve(mine, EVIL, 5000000n)), batchOf(transfer(TA, 5000000n))]) {
+    const r = await solana([pay, more], { x402 });
+    assert.deepEqual([r.verdict, sev(r, "X402_REQUIREMENTS_MATCH")], ["red", undefined]);
+  }
+  const unwrap = { programAddress: k.address(TOKEN), accounts: [A(mine, R.WRITABLE), A(EVIL, R.WRITABLE), A(W, R.READONLY_SIGNER)], data: new Uint8Array([45]) };
+  assert.equal(sev(await solana([pay, unwrap], { x402 }), "X402_EXTRA_CALLS"), "orange", "a token instruction that isn't known here");
+  const seeded = new Uint8Array(12); new DataView(seeded.buffer).setUint32(0, 11, true);
+  assert.equal(sev(await solana([pay, { programAddress: k.address(SYSTEM), accounts: [A(TA, R.WRITABLE), A(W, R.READONLY_SIGNER), A(EVIL, R.WRITABLE)], data: seeded }], { x402 }), "X402_EXTRA_CALLS"), "red", "SOL of an account derived from the wallet");
+  left(50000000);
+  const more = await solana([pay], { x402 });
+  assert.deepEqual([more.verdict, sev(more, "X402_AMOUNT_ABOVE_REQUIRED"), sev(more, "X402_REQUIREMENTS_MATCH")], ["red", "red", undefined]);
+});
+
+test("Solana: a takeover inside a batch is red without a simulation; stake withdrawn to someone else is orange", async () => {
+  const authority = new Uint8Array(35); authority.set([6, 2, 1]); authority.set(bytes(EVIL), 3);
+  const give = { programAddress: k.address(TOKEN), accounts: [A(TA, R.WRITABLE), A(W, R.READONLY_SIGNER)], data: authority };
+  state = { before: { [W]: sol() }, after: { [W]: sol() } };
+  assert.equal(sev(await solana([batchOf(approve(TA2, OTHER, 1n), give)]), "SOLANA_TOKEN_ACCOUNT_TAKEOVER"), "red");
+  const withdraw = (to) => { const d = new Uint8Array(12); new DataView(d.buffer).setUint32(0, 4, true); new DataView(d.buffer).setBigUint64(4, 5n, true); return { programAddress: k.address(STAKE), accounts: [A(TA, R.WRITABLE), A(to, R.WRITABLE), A("SysvarC1ock11111111111111111111111111111111", R.READONLY), A("SysvarStakeHistory1111111111111111111111111", R.READONLY), A(W, R.WRITABLE_SIGNER)], data: d }; };
+  assert.equal(sev(await solana([withdraw(EVIL)]), "SOLANA_STAKE_WITHDRAW_TO_OTHER"), "orange");
+  assert.equal((await solana([withdraw(W)])).verdict, "green");
+});
+
+test("Solana: visible limited approvals aren't called hidden: twice for one delegate, or by the user of a sponsored transaction", async () => {
+  state = { before: { [W]: sol(), [OTHER]: sol(), [TA]: token(), [TA2]: token() }, after: { [W]: sol(), [OTHER]: sol(), [TA]: delegated(EVIL, 1000), [TA2]: delegated(EVIL, 1000) } };
+  assert.equal((await solana([approve(TA, EVIL, 1000n), approve(TA2, EVIL, 1000n)])).verdict, "green");
+  state.after[TA2] = token();
+  assert.equal((await solana([approve(TA, EVIL, 1000n)], { from: undefined }, OTHER)).verdict, "green");
+  assert.equal(sev(await solana([prog(A(TA, R.WRITABLE))], { from: undefined }, OTHER), "HIDDEN_APPROVAL"), "orange");
+  // A from that signs nothing here: the accounts of who does sign are followed.
+  state.after[TA] = token({ owner: EVIL });
+  assert.equal(sev(await solana([prog(A(TA, R.WRITABLE))], { from: PROG }, OTHER), "SOLANA_TOKEN_ACCOUNT_TAKEOVER"), "red");
+});
+
+test("Solana: a node that reads ten accounts at a time, or refuses one call, still gets a full simulation", async () => {
+  const many = Array.from({ length: 21 }, (_, i) => k.getAddressDecoder().decode(new Uint8Array(32).fill(i + 1)));
+  const last = many.at(-1);
+  const req = parseRequest({ type: "solana", transaction: build([prog(...many.map((a) => A(a, R.WRITABLE)))]), from: W });
+  state = { before: { [W]: sol(), [last]: token() }, after: { [W]: sol(), [last]: token({ owner: EVIL }) } };
+  const refuse = (message) => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32600, message } });
+  const sim = (fetchImpl) => quiet(() => simulateSolana(req, { fetchImpl }));
+  const tens = await sim(async (u, init) => { const b = JSON.parse(init.body); return b.method === "getMultipleAccounts" && b.params[0].length > 10 ? refuse("A maximum of 10 accounts is allowed") : node(u, init); });
+  assert.deepEqual([tens?.partial, tens?.changes.some((c) => c.type === "owner" && c.account === last)], [undefined, true]);
+  let busy = 1;
+  const once = await sim(async (u, init) => (JSON.parse(init.body).method === "simulateTransaction" && busy-- > 0 ? new Response("", { status: 429 }) : node(u, init)));
+  assert.deepEqual([once?.partial, once?.changes.some((c) => c.type === "owner" && c.account === last)], [undefined, true]);
+});
+
+test("XRPL: the flag names of the other transaction types are read too; Amount and DeliverMax may order their fields differently", async () => {
+  const ME = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", D = "rrrrrrrrrrrrrrrrrrrrBZbvji", FAKE = "rMwjYedjc7qqtKYVLiAccJSmCwih4LnE2q";
+  const flags = async (Flags) => (await parseXrplRequest({ type: "xrpl", tx: { TransactionType: "AccountSet", Account: ME, Flags } })).tx.Flags;
+  for (const [name, bit] of [["tfTwoAsset", 0x100000], ["tfWithdrawAll", 0x20000], ["tfClose", 0x20000], ["tfRequireDestTag", 0x10000], ["tfMPTCanTransfer", 0x20], ["tfHybrid", 0x100000]]) assert.equal(await flags({ [name]: true }), bit, name);
+  const pay = (DeliverMax) => parseXrplRequest({ type: "xrpl", tx: { TransactionType: "Payment", Account: ME, Destination: D, Amount: { currency: "USD", issuer: FAKE, value: "1" }, DeliverMax } });
+  assert.ok(await pay({ value: "1", issuer: FAKE, currency: "USD" }));
+  await assert.rejects(pay({ value: "2", issuer: FAKE, currency: "USD" }), /differ/);
+});
+
+test("Stellar: the sponsor of a fee bump is an account that signs, so what the user does to their own isn't its risk", async () => {
+  const [user, sponsor, added] = Array.from({ length: 3 }, () => Keypair.random());
+  const inner = new TransactionBuilder(new Account(user.publicKey(), "100"), { fee: "100", networkPassphrase: Networks.PUBLIC }).addOperation(Operation.setOptions({ signer: { ed25519PublicKey: added.publicKey(), weight: 1 } })).setTimeout(300).build();
+  inner.sign(user);
+  const transaction = TransactionBuilder.buildFeeBumpTransaction(sponsor.publicKey(), "200", inner, Networks.PUBLIC).toXDR();
+  assert.equal(sev(await run({ type: "stellar", transaction, from: sponsor.publicKey() }), "OTHER_ACCOUNT_AT_RISK"), undefined);
+  assert.equal((await run({ type: "stellar", transaction, from: user.publicKey() })).verdict, "red");
 });

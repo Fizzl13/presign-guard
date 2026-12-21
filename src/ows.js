@@ -115,6 +115,9 @@ export function owsToCheck(ctx) {
     // An EIP-7702 transaction: every delegation in it is judged (each hands an account over), and the call it makes.
     const auths = tx.authorizationList ?? [];
     if (auths.length > MAX_AUTHORIZATIONS) throw new OwsDenied(`${auths.length} delegations in one transaction; at most ${MAX_AUTHORIZATIONS} are checked`);
+    // The answer below is about this chain; a delegation for another one can be taken out and used there.
+    const elsewhere = auths.find((a) => ![0, chainId].includes(Number(a.chainId)));
+    if (elsewhere) throw new OwsDenied(`the transaction carries a delegation for chain ${elsewhere.chainId}, not for ${chain}`);
     if (auths.length) {
       const delegate = (a) => a.address ?? a.contractAddress;
       const [body, ...also] = auths.map((a) => ({ type: "authorization", chainId, address: delegate(a), authorizationChainId: Number(a.chainId), nonce: a.nonce !== undefined ? String(a.nonce) : undefined, ...(address && { from: address }) }));

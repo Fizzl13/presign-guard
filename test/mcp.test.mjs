@@ -275,6 +275,11 @@ test("free quick check: the verdict only", async () => {
   assert.equal(green.reasons, undefined, "no reasons in the free tool");
   const red = JSON.parse((await client.callTool({ name: "presign_quick_check", arguments: { ...APPROVAL, spender: EOA, amount: (2n ** 256n - 1n).toString() } })).content[0].text);
   assert.equal(red.verdict, "red");
+  // The same call as a transaction, with the calldata under its JSON-RPC name.
+  const byInput = { type: "transaction", chainId: 8453, to: APPROVAL.token, input: "0x095ea7b3" + EOA.slice(2).padStart(64, "0") + "f".repeat(64) };
+  assert.equal(JSON.parse((await client.callTool({ name: "presign_quick_check", arguments: byInput })).content[0].text).verdict, "red");
+  const list = await client.callTool({ name: "presign_quick_check", arguments: { ...byInput, input: "0x", authorizationList: [{ address: EOA }] } });
+  assert.match(list.content[0].text, /authorizationList/);
   await client.close();
 });
 

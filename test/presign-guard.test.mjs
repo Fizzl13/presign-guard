@@ -1887,3 +1887,50 @@ test("a token transfer to a sanctioned address is red, also when only the simula
     assert.deepEqual([hit.subject, hit.details.inside, r.body.verdict], [SANCTIONED, true, "red"]);
   } finally { resetOfac(); }
 });
+
+const topics = { transfer: "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", approval: "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925", permit: "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec" };
+const calls = { type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" };
+
+test("simulation: a Permit2 permit for the router being called, and an approval of nothing, are not hidden approvals", async () => {
+  const permitFor = (spender) => ({ address: PERMIT2, topics: [topics.permit, word32(SIGNED_BY), word32(TOKEN), word32(spender)], data: "0x" + word32("ffff").slice(2) + word32("ffff").slice(2) });
+  const spent = { address: TOKEN, topics: [topics.approval, word32(SIGNED_BY), word32(EOA)], data: word32("0") };
+  const cleared = { address: GOOD, topics: [topics.approval, word32(SIGNED_BY), word32("0"), word32("7")], data: "0x" };
+  const hidden = async (...logs) => (await withSim({ ...SIM_OK, logs }, () => check(calls))).body.reasons.filter((r) => /^HIDDEN_APPROVAL/.test(r.code)).map((r) => r.subject);
+  assert.deepEqual(await hidden(permitFor(GOOD), spent, cleared), []);
+  assert.deepEqual(await hidden(permitFor(EOA)), [EOA]);
+});
+
+test("a call that pays thousands of addresses: a look-alike or a sanctioned one among them is found, and the answer stays short", async () => {
+  const at = (n) => "0x" + n.toString(16).padStart(6, "0") + "5".repeat(28) + n.toString(16).padStart(6, "0");
+  const real = "0xabc1" + "1".repeat(32) + "beef", fake = "0xabc1" + "2".repeat(32) + "beef";
+  const paid = (to) => ({ address: GOOD, topics: [topics.transfer, word32(SIGNED_BY), word32(to)], data: word32("1") });
+  historyAnswer = [real, ...Array.from({ length: 1000 }, (_, i) => at((i + 1) * 4096 + 7))];
+  await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
+  try {
+    const started = Date.now();
+    const r = await withSim({ ...SIM_OK, logs: [...Array.from({ length: 20000 }, (_, i) => paid(at(i * 16 + 1))), paid(fake), paid(SANCTIONED)] }, () => check(calls));
+    assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+    assert.ok(r.body.reasons.length < 80, String(r.body.reasons.length));
+    assert.equal(r.body.reasons.find((x) => x.code === "ADDRESS_POISONING")?.subject, fake);
+    assert.equal(r.body.reasons.find((x) => x.code === "SANCTIONED_ADDRESS")?.subject, SANCTIONED);
+  } finally { resetOfac(); historyAnswer = []; }
+});
+
+test("transaction: an empty value is none; an authorizationList is refused, not passed over", async () => {
+  assert.equal((await check({ ...calls, from: undefined, value: "" })).status, 200);
+  assert.equal((await check({ ...calls, from: undefined, authorizationList: [] })).status, 200);
+  const r = await check({ ...calls, from: undefined, authorizationList: [{ address: PHISH, chainId: 8453, nonce: 0 }] });
+  assert.equal(r.status, 400);
+  assert.match(r.body.message ?? r.body.error, /type "authorization"/);
+});
+
+test("OWS: a delegation for another chain is denied, also with allow_unchecked; explain explains a delegation with a call", async () => {
+  const sig = { r: "0x" + "11".repeat(32), s: "0x" + "22".repeat(32), yParity: 0 };
+  const raw = (chainId, data) => serializeTransaction({ chainId: 8453, type: "eip7702", to: TOKEN, data, nonce: 0, gas: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, authorizationList: [{ address: GOOD, chainId, nonce: 1, ...sig }] }).slice(2);
+  const denied = (await check(owsContext(raw(1, approveData(EOA, MAX256)), { allow_unchecked: true }))).body;
+  assert.equal(denied.allow, false);
+  assert.match(denied.reason, /for chain 1/);
+  const explained = await check(owsContext(raw(8453, "0xdeadbeef")), "/v1/check/explain");
+  assert.equal(explained.status, 200);
+  assert.ok(explained.body.explanation?.text);
+});

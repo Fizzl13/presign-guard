@@ -202,11 +202,19 @@ const TF_NAMES = {
   tfFullyCanonicalSig: 0x80000000, tfInnerBatchTxn: 0x40000000, ...Object.fromEntries(BATCH_MODES),
   tfNoRippleDirect: 0x00010000, tfPartialPayment: TF_PARTIAL_PAYMENT, tfLimitQuality: 0x00040000,
   tfSetfAuth: 0x00010000, tfSetNoRipple: 0x00020000, tfClearNoRipple: 0x00040000, tfSetFreeze: 0x00100000, tfClearFreeze: 0x00200000,
-  tfPassive: 0x00010000, tfImmediateOrCancel: 0x00020000, tfFillOrKill: 0x00040000, tfSell: 0x00080000,
+  tfSetDeepFreeze: 0x00400000, tfClearDeepFreeze: 0x00800000,
+  tfPassive: 0x00010000, tfImmediateOrCancel: 0x00020000, tfFillOrKill: 0x00040000, tfSell: 0x00080000, tfHybrid: 0x00100000,
+  tfRequireDestTag: 0x00010000, tfOptionalDestTag: 0x00020000, tfRequireAuth: 0x00040000, tfOptionalAuth: 0x00080000, tfDisallowXRP: 0x00100000, tfAllowXRP: 0x00200000,
+  tfLPToken: 0x00010000, tfWithdrawAll: 0x00020000, tfOneAssetWithdrawAll: 0x00040000, tfSingleAsset: 0x00080000, tfTwoAsset: 0x00100000, tfOneAssetLPToken: 0x00200000, tfLimitLPToken: 0x00400000, tfTwoAssetIfEmpty: 0x00800000,
+  tfClawTwoAssets: 0x00000001, tfRenew: 0x00010000, tfClose: 0x00020000, tfGotMajority: 0x00010000, tfLostMajority: 0x00020000,
+  tfVaultPrivate: 0x00010000, tfVaultShareNonTransferable: 0x00020000, tfClearAccountCreateAmount: 0x00010000,
   tfSellNFToken: TF_SELL_NFTOKEN, tfBurnable: 0x00000001, tfOnlyXRP: 0x00000002, tfTransferable: 0x00000008, tfMutable: 0x00000010,
-  tfMPTUnauthorize: TF_MPT_UNAUTHORIZE, tfLoanLatePayment: TF_LOAN_LATE_PAYMENT,
+  tfTrustLine: 0x00000004, tfMPTUnauthorize: TF_MPT_UNAUTHORIZE, tfMPTLock: 0x00000001, tfMPTUnlock: 0x00000002,
+  tfMPTCanLock: 0x00000002, tfMPTRequireAuth: 0x00000004, tfMPTCanEscrow: 0x00000008, tfMPTCanTrade: 0x00000010, tfMPTCanTransfer: 0x00000020, tfMPTCanClawback: 0x00000040,
+  tfLoanOverpayment: 0x00010000, tfLoanFullPayment: 0x00020000, tfLoanLatePayment: TF_LOAN_LATE_PAYMENT, tfLoanDefault: 0x00010000, tfLoanImpair: 0x00020000, tfLoanUnimpair: 0x00040000,
 };
-const ASF_NAMES = { asfRequireDest: 1, asfRequireAuth: 2, asfDisallowXRP: 3, asfDisableMaster: 4, asfAccountTxnID: 5, asfNoFreeze: 6, asfGlobalFreeze: 7, asfDefaultRipple: 8, asfDepositAuth: 9, asfAuthorizedNFTokenMinter: 10, asfDisallowIncomingNFTokenOffer: 12, asfDisallowIncomingCheck: 13, asfDisallowIncomingPayChan: 14, asfDisallowIncomingTrustline: 15, asfAllowTrustLineClawback: 16 };
+const ASF_NAMES = { asfRequireDest: 1, asfRequireAuth: 2, asfDisallowXRP: 3, asfDisableMaster: 4, asfAccountTxnID: 5, asfNoFreeze: 6, asfGlobalFreeze: 7, asfDefaultRipple: 8, asfDepositAuth: 9, asfAuthorizedNFTokenMinter: 10, asfDisallowIncomingNFTokenOffer: 12, asfDisallowIncomingCheck: 13, asfDisallowIncomingPayChan: 14, asfDisallowIncomingTrustline: 15, asfAllowTrustLineClawback: 16, asfAllowTrustLineLocking: 17 };
+const sameAmount = (a, b) => (a && b && typeof a === "object" && typeof b === "object" ? ["currency", "issuer", "value", "mpt_issuance_id"].every((k) => a[k] === b[k]) : a === b);
 function signedFields(given, at) {
   const tx = { ...given };
   const number = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0) || (typeof v === "string" && /^[0-9]+$/.test(v));
@@ -221,7 +229,7 @@ function signedFields(given, at) {
     if (tx[field] !== undefined && tx[field] !== null && !number(tx[field])) refuse(field);
   }
   if (tx.TransactionType !== "Payment" || tx.DeliverMax === undefined) return tx;
-  if (tx.Amount !== undefined && JSON.stringify(tx.Amount) !== JSON.stringify(tx.DeliverMax)) throw new XrplValidationError(`${at}: Amount and DeliverMax differ`);
+  if (tx.Amount !== undefined && !sameAmount(tx.Amount, tx.DeliverMax)) throw new XrplValidationError(`${at}: Amount and DeliverMax differ`);
   return { ...tx, Amount: tx.DeliverMax };
 }
 

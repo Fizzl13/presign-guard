@@ -71,7 +71,7 @@ export function changesFromLogs(logs, chainId) {
       out.push({ type: "transfer", asset: "erc1155", token, from: topicAddress(t[2]), to: topicAddress(t[3]), tokenId: batchIds(log.data) });
     } else if ((t[0] === T_PERMIT2_APPROVAL || t[0] === T_PERMIT2_PERMIT) && t.length === 4 && token === PERMIT2) {
       const raw = word(log.data, 0);
-      if (raw > 0n) out.push({ type: "approve", asset: "erc20", via: "permit2", token: topicAddress(t[2]), from: topicAddress(t[1]), to: topicAddress(t[3]), rawAmount: raw.toString() });
+      if (raw > 0n) out.push({ type: "approve", asset: "erc20", via: t[0] === T_PERMIT2_PERMIT ? "permit2_permit" : "permit2", token: topicAddress(t[2]), from: topicAddress(t[1]), to: topicAddress(t[3]), rawAmount: raw.toString() });
     } else if (t[0] === T_APPROVAL && t.length >= 3) {
       if (t.length === 4) out.push({ type: "approve", asset: "erc721", token, from: topicAddress(t[1]), to: topicAddress(t[2]), tokenId: BigInt(t[3]).toString() });
       else out.push({ type: "approve", asset: "erc20", token, from: topicAddress(t[1]), to: topicAddress(t[2]), rawAmount: word(log.data, 0).toString() });
@@ -200,8 +200,10 @@ export function createSimulator({ env = process.env, fetch: fetchImpl, timeoutMs
 }
 
 // Reason codes from a simulation, for the sender `from`. kind is the decoded call's kind (presign-guard.js), spenders
-// who the decoded call approves: an approval for anyone else is hidden, also inside a call that shows one.
-export function simulationReasons(sim, { from, kind, spenders = null }) {
+// who the decoded call approves: an approval for anyone else is hidden, also inside a call that shows one. target is the
+// contract called: a Permit2 permit for that contract itself (a Uniswap router or position manager) was signed by the
+// wallet on its own before this call, and the call only hands it in.
+export function simulationReasons(sim, { from, kind, spenders = null, target = null }) {
   const out = [];
   if (!sim) return out;
   const me = lower(from);
@@ -211,9 +213,13 @@ export function simulationReasons(sim, { from, kind, spenders = null }) {
   }
   const decodedApproval = kind === "token_approve" || kind === "approval_for_all";
   const visible = (c) => decodedApproval && (!spenders || spenders.includes(c.to));
+  // An allowance of 0 gives nobody anything: older ERC-20s report what is left after a transferFrom, NFTs that the
+  // approval is cleared.
+  const empty = (c) => (c.asset === "erc20" && c.rawAmount === "0") || (c.asset === "erc721" && /^0x0*$/.test(c.to ?? ""));
+  const signedBefore = (c) => c.via === "permit2_permit" && c.to === lower(target);
   for (const c of sim.changes) {
     if (out.length >= SHOWN_CHANGES) break;
-    if (c.type === "approve" && c.from === me && !visible(c)) {
+    if (c.type === "approve" && c.from === me && !visible(c) && !empty(c) && !signedBefore(c)) {
       // An approval the decoded call doesn't show: set inside a router, multicall or batched (EIP-7702) call.
       out.push({ code: "HIDDEN_APPROVAL", severity: "orange", subject: c.to, details: { token: c.token ?? null, symbol: c.symbol ?? null, asset: c.asset, amount: c.amount ?? c.rawAmount ?? (c.asset === "nft_all" ? "all NFTs of the collection" : null) } });
     }

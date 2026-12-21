@@ -95,6 +95,8 @@ const CHECK_INPUT = {
   amount: z.string().optional().describe("approval: amount in base units (0 = revoke)"),
   to: z.string().optional().describe("transaction: the target contract"),
   data: z.string().optional().describe("transaction: 0x-prefixed calldata"),
+  input: z.string().optional().describe("transaction: the calldata under its JSON-RPC name; send data or input, not two different ones"),
+  authorizationList: z.array(z.any()).optional().describe("transaction: not checked here (refused); check each EIP-7702 authorization with type authorization"),
   value: z.string().optional().describe("transaction: native value in wei"),
   from: z.string().optional().describe("transaction, message or authorization, optional: your wallet address (authorization: its current delegation is shown); the transaction is then simulated (what really leaves and arrives; orange HIDDEN_APPROVAL, SIMULATION_NFT_OUT, SIMULATION_FAILS) and its recipients are compared with who this wallet paid before (red ADDRESS_POISONING for a look-alike)"),
   typedData: z.union([z.record(z.string(), z.any()), z.string()]).optional().describe("signature: the exact eth_signTypedData_v4 payload (Permit, Permit2, EIP-3009 x402 payment, Seaport)"),

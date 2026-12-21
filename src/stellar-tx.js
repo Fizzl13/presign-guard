@@ -225,7 +225,7 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
   const recipients = new Set(); // whom the wallet sends money to, for the address-poisoning check
   // Whether the wallet checked is one that signs here: given as `from`, and the source of the transaction, of an
   // operation or of an authorization. If not, the account that has to sign may be another one in it.
-  const walletKnown = req.fromGiven && (txSource === req.wallet || tx.operations.some((op) => (base(op.source) || txSource) === req.wallet || (op.type === "invokeHostFunction" && authorizations(op, txSource).some((a) => a.signer === req.wallet))));
+  const walletKnown = req.fromGiven && (txSource === req.wallet || req.feeSource === req.wallet || tx.operations.some((op) => (base(op.source) || txSource) === req.wallet || (op.type === "invokeHostFunction" && authorizations(op, txSource).some((a) => a.signer === req.wallet))));
   const atRisk = (account, op, code) => add("OTHER_ACCOUNT_AT_RISK", "orange", account, { op, account, checked: req.wallet, found: [code], effect: "this transaction does something dangerous to another account, not to the wallet checked; if you sign for that account, send it as from" });
   for (const [i, op] of tx.operations.entries()) {
     const source = base(op.source) || txSource;

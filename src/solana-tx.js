@@ -12,6 +12,7 @@
 // is just a Core asset; DelegateExecution (Metaplex's agent tools program) gives an executive a standing right to run
 // Execute for the agent, as Metaplex's Mech does for instant x402 payments: that grant is called out.
 import { address, getAddressEncoder, getBase64Encoder, getCompiledTransactionMessageDecoder, getProgramDerivedAddress, getTransactionDecoder } from "@solana/kit";
+import { tokenInstructions } from "./solana-x402.js";
 import { decodeV1V2, isV1OrV2, typedSigners, EDGENET, EDGENET_RPC_URL, MAX_V2_BYTES, SolanaV2Error } from "./solana-v2.js";
 
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
@@ -42,6 +43,7 @@ const STAKE = "Stake11111111111111111111111111111111111111";
 // the first ones, and the answer says the rest wasn't read.
 const MAX_READ = 64;
 const FALLBACK_READ = 20;
+export const SOLANA_RPC_MS = 5000; // how long a check waits for the node, in all
 
 export class SolanaValidationError extends Error {
   constructor(message) { super(message); this.status = 400; }
@@ -90,7 +92,7 @@ const instructionsFrom = (compiled, keys) => compiled.map((ix) => ({
 export async function resolveLookupTables(req, opts = {}) {
   if (!req.lookups?.length) return req;
   try {
-    const answer = await rpc("getMultipleAccounts", [req.lookups.map((l) => l.table), { encoding: "jsonParsed" }], { timeoutMs: 3000, ...opts });
+    const answer = await twice(() => rpc("getMultipleAccounts", [req.lookups.map((l) => l.table), { encoding: "jsonParsed" }], { timeoutMs: 3000, ...opts }));
     const tables = req.lookups.map((_, i) => answer?.value?.[i]?.data?.parsed?.info?.addresses);
     const pick = (field) => req.lookups.flatMap((l, i) => l[field].map((n) => tables[i]?.[n]));
     const writable = pick("writable"), readonly = pick("readonly");
@@ -188,7 +190,7 @@ function coreExecuteOf(ix, index) {
   const data = ix.data.subarray(5, 5 + len);
   const [asset, collection, assetSigner, payer, authority, , program] = ix.accounts;
   let accounts = ix.accounts.slice(7);
-  const n = TOKEN_PROGRAMS.has(program) ? TOKEN_ACCOUNTS[data[0]] : null;
+  const n = !TOKEN_PROGRAMS.has(program) ? null : data[0] === 255 ? tokenInstructions({ program, accounts, data }).reduce((sum, ix) => sum + ix.wanted, 0) : TOKEN_ACCOUNTS[data[0]];
   if (n && accounts.length > n) accounts = accounts.slice(accounts.length - n);
   return { index, asset, collection: collection === MPL_CORE ? null : collection, assetSigner, payer, authority, inner: { program, accounts, data } };
 }
@@ -205,13 +207,15 @@ export function instructionReasons(req) {
     // The owner's signature carries into the wrapped instruction too, so it is judged for the owner's wallet as well.
     judge(e.inner, e.index, req.wallet, out, { instruction: e.index, via: "metaplex-core-execute", agentAsset: e.asset });
     const d = e.inner.data;
-    if (TOKEN_PROGRAMS.has(e.inner.program) && (d[0] === 3 || d[0] === 12)) {
+    const transfers = TOKEN_PROGRAMS.has(e.inner.program) ? tokenInstructions(e.inner).filter((ix) => ix.data[0] === 3 || ix.data[0] === 12) : [];
+    for (const { data: d, accounts } of transfers) {
       // A token transfer from the agent's wallet: what an x402 payment by a Metaplex agent looks like.
-      const [source, mintOrDest, destOrAuth] = e.inner.accounts;
+      const [source, mintOrDest, destOrAuth] = accounts;
       const checked = d[0] === 12;
       const amount = u64(d, 1);
       out.push({ code: "METAPLEX_AGENT_PAYMENT", severity: "info", subject: checked ? destOrAuth : mintOrDest, details: { ...via, tokenAccount: source, tokenProgram: e.inner.program, ...(checked && { mint: mintOrDest, decimals: d[9] ?? null }), amount: amount === null ? null : String(amount), note: "pays from the Metaplex agent's own wallet (its Core asset signer), authorised by the asset's owner or an execution delegate" } });
-    } else if (e.inner.program === SYSTEM && u32(d, 0) === 2) {
+    }
+    if (e.inner.program === SYSTEM && u32(d, 0) === 2) {
       const lamports = u64(d, 4);
       out.push({ code: "METAPLEX_AGENT_PAYMENT", severity: "info", subject: e.inner.accounts[1], details: { ...via, lamports: lamports === null ? null : String(lamports), note: "sends SOL from the Metaplex agent's own wallet" } });
     } else if (out.length === before && ![MEMO, ASSOCIATED_TOKEN, ...TOKEN_PROGRAMS].includes(e.inner.program)) {
@@ -229,6 +233,7 @@ export function instructionReasons(req) {
 }
 
 function judge(ix, n, me, out, via = null) {
+  if (TOKEN_PROGRAMS.has(ix.program) && ix.data[0] === 255) { for (const inner of tokenInstructions(ix)) judge(inner, n, me, out, via); return; }
   const at = (details) => ({ ...details, ...(via ?? {}), instruction: n });
   const d = ix.data;
   if (ix.program === SYSTEM) {
@@ -241,6 +246,10 @@ function judge(ix, n, me, out, via = null) {
     // (0) or withdraw (1) the stake. The withdrawer owns the money in the account.
     const op = u32(d, 0);
     const checked = op === 10 || op === 11;
+    if (op === 4 && ix.accounts[4] === me && ix.accounts[1] && ix.accounts[1] !== me) { // Withdraw
+      const lamports = u64(d, 4);
+      out.push({ code: "SOLANA_STAKE_WITHDRAW_TO_OTHER", severity: "orange", subject: ix.accounts[1], details: at({ stakeAccount: ix.accounts[0], lamports: lamports === null ? null : String(lamports), note: "withdraws SOL from this stake account to another address" }) });
+    }
     if (op === 1 || op === 8 || checked) {
       const signer = op === 1 || op === 10 ? ix.accounts[2] : ix.accounts[1];
       const to = checked ? ix.accounts[3] : d.length >= 36 ? bs58(d.subarray(4, 36)) : null;
@@ -305,6 +314,17 @@ export function otherSignerReasons(req) {
   return out;
 }
 
+// Token approvals the instructions show for the other signers, whose accounts the simulation follows too. Only those:
+// a takeover of a signer's account stays red.
+export const cosignerApprovals = (req) => cosignersOf(req).flatMap((signer) => {
+  const found = [];
+  req.instructions.forEach((ix, n) => judge(ix, n, signer, found));
+  return found.filter((r) => r.code === "SOLANA_TOKEN_DELEGATE" || r.code === "SOLANA_UNLIMITED_DELEGATE");
+});
+// The other signers, when the wallet checked says nothing about who is asked to sign: no `from` (then it is the fee
+// payer, which may be a relayer), or a `from` that signs nothing here.
+const cosignersOf = (req) => (req.fromGiven === false || !(req.signers ?? []).includes(req.wallet) ? (req.signers ?? []).filter((s) => s !== req.wallet) : []);
+
 const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 function bs58(bytes) {
   let n = 0n;
@@ -315,7 +335,8 @@ function bs58(bytes) {
   return s;
 }
 
-async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = 5000, rpcUrl = SOLANA_RPC_URL } = {}) {
+async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = SOLANA_RPC_MS, rpcUrl = SOLANA_RPC_URL, deadline = Infinity } = {}) {
+  timeoutMs = Math.max(1, Math.min(timeoutMs, deadline - Date.now()));
   const res = await fetchImpl(rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
   const body = await res.json();
@@ -323,24 +344,35 @@ async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = 5
   return body.result;
 }
 
+const late = (err) => err.name === "TimeoutError";
+// Once more after an error that isn't a timeout: a busy public node refuses a call now and then.
+const twice = (run) => run().catch((err) => { if (late(err)) throw err; return run(); });
+// Accounts as they are now. Some nodes read at most 10 in one call.
+const accountsNow = (addresses, options, opts) => rpc("getMultipleAccounts", [addresses, options], opts).catch(async (err) => {
+  if (late(err)) throw err;
+  const parts = [];
+  for (let i = 0; i < addresses.length; i += 10) parts.push(addresses.slice(i, i + 10));
+  const read = await Promise.all(parts.map((p) => rpc("getMultipleAccounts", [p, options], opts)));
+  return { value: read.flatMap((r, i) => r?.value ?? parts[i].map(() => null)) };
+});
+
 // The wallet's SOL and token accounts before and after the transaction, or null when the RPC can't tell. A Metaplex
 // agent's wallet (the asset signer an Execute pays from) counts as the wallet's own: its changes are marked agent.
 export async function simulateSolana(req, opts = {}) {
   if (req.cluster === "edgenet" && !opts.rpcUrl) opts = { ...opts, rpcUrl: SOLANA_EDGENET_RPC_URL };
   const agents = new Set(req.agentWallets ?? []);
-  // Without `from` the wallet is the fee payer, which may be a relayer: then the other signers' accounts are followed too.
-  const cosigners = new Set(req.fromGiven === false ? (req.signers ?? []).filter((s) => s !== req.wallet) : []);
+  const cosigners = new Set(cosignersOf(req));
   const mine = (a) => a === req.wallet || agents.has(a) || cosigners.has(a);
   const mark = (a) => (agents.has(a) ? { agent: true } : a !== req.wallet && { signer: a });
   const all = [...new Set([req.wallet, ...agents, ...req.writable])];
   let addresses = all.slice(0, MAX_READ);
   const run = () => Promise.all([
-    rpc("getMultipleAccounts", [addresses, { encoding: "jsonParsed" }], opts),
+    accountsNow(addresses, { encoding: "jsonParsed" }, opts),
     rpc("simulateTransaction", [req.transaction, { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true, accounts: { encoding: "jsonParsed", addresses } }], opts),
   ]);
   try {
-    const [before, sim] = await run().catch((err) => {
-      if (addresses.length <= FALLBACK_READ || err.name === "TimeoutError") throw err;
+    const [before, sim] = await twice(run).catch((err) => {
+      if (addresses.length <= FALLBACK_READ || late(err)) throw err;
       addresses = all.slice(0, FALLBACK_READ);
       return run();
     });
