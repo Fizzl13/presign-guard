@@ -33,6 +33,34 @@ export class OwsUnchecked extends Error {
   }
 }
 
+// Refused whatever the policy says: what OWS is about to sign isn't what the context names.
+export class OwsDenied extends OwsUnchecked {
+  constructor(message) {
+    super(message);
+    this.denied = true;
+  }
+}
+const MAX_AUTHORIZATIONS = 5;
+const SEVERITY = { green: 0, orange: 1, red: 2 };
+
+// Several checks of one transaction as one answer: the worst verdict and every reason.
+export function mergeChecks(results, extra = []) {
+  const [first, ...rest] = results;
+  const reasons = [...extra, ...results.flatMap((r) => r.reasons)];
+  const verdict = [...results.map((r) => r.verdict), ...extra.map((r) => (r.severity === "info" ? "green" : r.severity))].reduce((a, b) => (SEVERITY[b] > SEVERITY[a] ? b : a));
+  return {
+    ...first, verdict, reasons,
+    ...(rest.length && { also: rest.map((r) => r.subject) }),
+    ...(verdict !== "green" && { fixable: !extra.length && results.every((r) => r.fixable !== false) }),
+    ...(results.some((r) => r.not_checked) && {
+      not_checked: results.flatMap((r) => r.not_checked ?? []),
+      checked: results.flatMap((r) => r.checked ?? []),
+      checks_complete: results.every((r) => r.checks_complete !== false),
+    }),
+    sources: [...new Set(results.flatMap((r) => r.sources ?? []))],
+  };
+}
+
 // An OWS PolicyContext: chain_id and request_type, the two fields it always carries.
 export function isOwsContext(body) {
   return Boolean(body && typeof body === "object" && typeof body.chain_id === "string" && REQUEST_TYPES.has(body.request_type));
@@ -80,14 +108,26 @@ export function owsToCheck(ctx) {
     const envelope = `0x${raw()}`;
     let tx;
     try { tx = parseTransaction(envelope); } catch { throw new OwsUnchecked("transaction.raw_hex is not an EVM transaction envelope"); }
-    // An EIP-7702 transaction: the delegation is what hands the account over, so that is what is judged.
-    const auth = tx.authorizationList?.[0];
-    if (auth) {
-      const authAddress = auth.address ?? auth.contractAddress;
-      return { body: { type: "authorization", chainId, address: authAddress, authorizationChainId: Number(auth.chainId), nonce: auth.nonce !== undefined ? String(auth.nonce) : undefined, ...(address && { from: address }) }, options };
+    // The checks below run on the context's chain, so the transaction has to be for that chain and no other.
+    if (tx.chainId === undefined) throw new OwsDenied("the transaction names no chain id: once signed it is valid on every EVM chain");
+    if (tx.chainId !== chainId) throw new OwsDenied(`the transaction is for chain ${tx.chainId}, not for ${chain}`);
+    const call = tx.to ? { type: "transaction", chainId, to: tx.to, data: tx.data ?? "0x", value: String(tx.value ?? 0n), ...(address && { from: address }) } : null;
+    // An EIP-7702 transaction: every delegation in it is judged (each hands an account over), and the call it makes.
+    const auths = tx.authorizationList ?? [];
+    if (auths.length > MAX_AUTHORIZATIONS) throw new OwsDenied(`${auths.length} delegations in one transaction; at most ${MAX_AUTHORIZATIONS} are checked`);
+    if (auths.length) {
+      const delegate = (a) => a.address ?? a.contractAddress;
+      const [body, ...also] = auths.map((a) => ({ type: "authorization", chainId, address: delegate(a), authorizationChainId: Number(a.chainId), nonce: a.nonce !== undefined ? String(a.nonce) : undefined, ...(address && { from: address }) }));
+      const calls = call && (call.data !== "0x" || BigInt(call.value) > 0n);
+      if (calls) also.push(call);
+      // The call runs with the new delegate's code in place, which the simulation of the call on its own doesn't have.
+      const reasons = calls && call.data !== "0x" && auths.some((a) => !/^0x0*$/i.test(delegate(a)))
+        ? [{ code: "EIP7702_CALL_WITH_DELEGATION", severity: "orange", subject: call.to.toLowerCase(), details: { effect: "the transaction delegates the wallet and calls a contract in one go; the call was judged without the new code, so what it does with it is unknown" } }]
+        : [];
+      return { body, ...(also.length && { also }), ...(reasons.length && { reasons }), options };
     }
-    if (!tx.to) throw new OwsUnchecked("contract creation (a transaction without a recipient) isn't checked");
-    return { body: { type: "transaction", chainId, to: tx.to, data: tx.data ?? "0x", value: String(tx.value ?? 0n), ...(address && { from: address }) }, options };
+    if (!call) throw new OwsUnchecked("contract creation (a transaction without a recipient) isn't checked");
+    return { body: call, options };
   }
 
   if (chain === SOLANA_MAINNET || chain === "solana:mainnet") {

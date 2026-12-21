@@ -52,6 +52,7 @@ export const NEAR_NETWORKS = {
 const INTENTS = { mainnet: "intents.near", testnet: "intents.testnet" };
 const MAX_TX_CHARS = 12000;
 const MAX_TXS = 10;
+const MAX_SIGNED_INTENTS = 16; // signed intents judged in one execute_intents call; more is orange
 const RPC_TIMEOUT_MS = 5000;
 const YOCTO = 10n ** 24n;
 const LARGE_DEPOSIT = 10n * YOCTO; // 10 NEAR attached to a call
@@ -522,7 +523,8 @@ export async function nearReasons(req, { fetchImpl = globalThis.fetch } = {}) {
           add("NEAR_INTENTS_KEY_ADDED", "red", typeof args.public_key === "string" ? args.public_key : receiver);
         } else if (receiver === intents && a.methodName === "execute_intents" && Array.isArray(args.signed)) {
           // Signed intents sent on chain (a solver or relayer does this): each one judged like a message to sign.
-          for (const s of args.signed.slice(0, 16)) {
+          if (args.signed.length > MAX_SIGNED_INTENTS) add("NEAR_INTENT_NOT_ANALYZED", "orange", "execute_intents", { signed: args.signed.length, checked: MAX_SIGNED_INTENTS });
+          for (const s of args.signed.slice(0, MAX_SIGNED_INTENTS)) {
             let msg; try { msg = parseIntentsMessage(s, req.network); } catch { add("NEAR_INTENT_NOT_ANALYZED", "orange", "execute_intents"); continue; }
             await intentsReasons(msg, req, add, metaOf, now, pricesOf);
           }

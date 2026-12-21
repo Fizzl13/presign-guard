@@ -195,11 +195,45 @@ function validateTx(tx, at) {
   }
 }
 
+// Client libraries take shorthand that the ledger doesn't: flags by name ({ tfPartialPayment: true }, "asfDisableMaster")
+// and DeliverMax for a Payment's Amount. The rules below read numbers and Amount, so both are turned into what is
+// signed, as the library does. A name that isn't known here is refused: it would be read as no flag at all.
+const TF_NAMES = {
+  tfFullyCanonicalSig: 0x80000000, tfInnerBatchTxn: 0x40000000, ...Object.fromEntries(BATCH_MODES),
+  tfNoRippleDirect: 0x00010000, tfPartialPayment: TF_PARTIAL_PAYMENT, tfLimitQuality: 0x00040000,
+  tfSetfAuth: 0x00010000, tfSetNoRipple: 0x00020000, tfClearNoRipple: 0x00040000, tfSetFreeze: 0x00100000, tfClearFreeze: 0x00200000,
+  tfPassive: 0x00010000, tfImmediateOrCancel: 0x00020000, tfFillOrKill: 0x00040000, tfSell: 0x00080000,
+  tfSellNFToken: TF_SELL_NFTOKEN, tfBurnable: 0x00000001, tfOnlyXRP: 0x00000002, tfTransferable: 0x00000008, tfMutable: 0x00000010,
+  tfMPTUnauthorize: TF_MPT_UNAUTHORIZE, tfLoanLatePayment: TF_LOAN_LATE_PAYMENT,
+};
+const ASF_NAMES = { asfRequireDest: 1, asfRequireAuth: 2, asfDisallowXRP: 3, asfDisableMaster: 4, asfAccountTxnID: 5, asfNoFreeze: 6, asfGlobalFreeze: 7, asfDefaultRipple: 8, asfDepositAuth: 9, asfAuthorizedNFTokenMinter: 10, asfDisallowIncomingNFTokenOffer: 12, asfDisallowIncomingCheck: 13, asfDisallowIncomingPayChan: 14, asfDisallowIncomingTrustline: 15, asfAllowTrustLineClawback: 16 };
+function signedFields(given, at) {
+  const tx = { ...given };
+  const number = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0) || (typeof v === "string" && /^[0-9]+$/.test(v));
+  const refuse = (field) => { throw new XrplValidationError(`${at}.${field} must be the number that is signed, or flag names presign-guard knows (autofill the transaction first)`); };
+  if (tx.Flags && typeof tx.Flags === "object" && !Array.isArray(tx.Flags)) {
+    const on = Object.entries(tx.Flags).filter(([, v]) => v).map(([name]) => name);
+    if (on.some((name) => !Object.hasOwn(TF_NAMES, name))) refuse("Flags");
+    tx.Flags = [...new Set(on.map((name) => TF_NAMES[name]))].reduce((sum, bit) => sum + bit, 0);
+  } else if (tx.Flags !== undefined && tx.Flags !== null && !number(tx.Flags)) refuse("Flags");
+  for (const field of ["SetFlag", "ClearFlag"]) {
+    if (typeof tx[field] === "string" && Object.hasOwn(ASF_NAMES, tx[field])) tx[field] = ASF_NAMES[tx[field]];
+    if (tx[field] !== undefined && tx[field] !== null && !number(tx[field])) refuse(field);
+  }
+  if (tx.TransactionType !== "Payment" || tx.DeliverMax === undefined) return tx;
+  if (tx.Amount !== undefined && JSON.stringify(tx.Amount) !== JSON.stringify(tx.DeliverMax)) throw new XrplValidationError(`${at}: Amount and DeliverMax differ`);
+  return { ...tx, Amount: tx.DeliverMax };
+}
+
 export async function parseXrplRequest(body) {
   const network = body.network ?? "xrpl:0";
   if (!XRPL_NETWORKS[network]) throw new XrplValidationError(`network must be one of ${Object.keys(XRPL_NETWORKS).join(", ")}`);
-  const tx = body.tx ?? body.tx_json;
-  if (!tx || typeof tx !== "object" || Array.isArray(tx)) throw new XrplValidationError("tx is required: the unsigned transaction JSON (TransactionType, Account, …)");
+  const given = body.tx ?? body.tx_json;
+  if (!given || typeof given !== "object" || Array.isArray(given)) throw new XrplValidationError("tx is required: the unsigned transaction JSON (TransactionType, Account, …)");
+  let tx = signedFields(given, "tx");
+  if (Array.isArray(tx.RawTransactions)) {
+    tx = { ...tx, RawTransactions: tx.RawTransactions.map((r, i) => (r?.RawTransaction && typeof r.RawTransaction === "object" && !Array.isArray(r.RawTransaction) ? { ...r, RawTransaction: signedFields(r.RawTransaction, `tx.RawTransactions[${i}].RawTransaction`) } : r)) };
+  }
   validateTx(tx, "tx");
   if (tx.TransactionType === "Batch") {
     const raw = tx.RawTransactions;

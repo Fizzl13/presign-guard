@@ -94,7 +94,7 @@ export function parseAlgorandRequest(body) {
     const expected = Buffer.from(algosdk.computeGroupID(bare)).toString("base64");
     group = ids.every((id) => id === expected) ? "complete" : "mismatch";
   }
-  return { network: genesis, wallet, txns, group, encoded: list.map((r) => r.trim()) };
+  return { network: genesis, wallet, fromGiven: Boolean(body.from), txns, group, encoded: list.map((r) => r.trim()) };
 }
 
 // What a transaction does, as plain values: for the answer's subject, the intent check and the usage log.
@@ -160,6 +160,7 @@ export async function algorandReasons(req, { fetchImpl = globalThis.fetch } = {}
 
   if (req.group === "unseen") add("ALGORAND_GROUP_UNSEEN", "orange", req.wallet, { effect: "this transaction belongs to an atomic group; the other transactions run together with it and were not checked. Send them all as transactions" });
   if (req.group === "mismatch") add("ALGORAND_GROUP_MISMATCH", "orange", req.wallet, { effect: "these transactions don't carry the group id computed over them, so they are not the group that will be sent" });
+  const walletKnown = req.fromGiven && req.txns.some((t) => addr(t.sender) === req.wallet);
   const others = req.txns.filter((t) => addr(t.sender) !== req.wallet).length;
   if (others) add("ALGORAND_GROUP_OTHER_SENDERS", "info", req.wallet, { transactions: others, note: "transactions from other accounts in the group are theirs to sign" });
 
@@ -167,7 +168,16 @@ export async function algorandReasons(req, { fetchImpl = globalThis.fetch } = {}
   if (account && account["auth-addr"]) add("ALGORAND_ACCOUNT_REKEYED", "info", account["auth-addr"], { note: "this account is already signed for by another key" });
 
   for (const [i, t] of req.txns.entries()) {
-    if (addr(t.sender) !== req.wallet) continue;
+    if (addr(t.sender) !== req.wallet) {
+      // Not the wallet checked. Without `from`, or with one that sends nothing here, the signer may be this account.
+      if (!walletKnown) {
+        const other = addr(t.sender);
+        const gone = (to) => to && addr(to) !== other;
+        const found = [...(gone(t.rekeyTo) ? ["ALGORAND_REKEY"] : []), ...(gone(t.payment?.closeRemainderTo) ? ["ALGORAND_CLOSE_ACCOUNT"] : []), ...(gone(t.assetTransfer?.closeRemainderTo) ? ["ALGORAND_ASSET_CLOSE"] : [])];
+        if (found.length) add("OTHER_ACCOUNT_AT_RISK", "orange", other, { txn: i, account: other, checked: req.wallet, found, effect: "this transaction does something dangerous to another account, not to the wallet checked; if you sign for that account, send it as from" });
+      }
+      continue;
+    }
     const sender = req.wallet;
     if (t.rekeyTo) {
       if (addr(t.rekeyTo) !== sender) add("ALGORAND_REKEY", "red", addr(t.rekeyTo), { txn: i, effect: "hands the account's signing power to this key: from then on it can move everything in the account, and you can't" });

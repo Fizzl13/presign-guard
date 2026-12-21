@@ -33,13 +33,29 @@ const T_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df5
 const T_APPROVAL = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 const T_APPROVAL_ALL = "0x17307eab39ab6107e8899845ad3d59bd9653c200f220920489ca2b5937696c31";
 const T_TRANSFER_SINGLE = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+const T_TRANSFER_BATCH = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb";
+// Permit2's own allowance events: Approval(owner, token, spender, amount, expiration) and Permit(…, nonce).
+const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
+const T_PERMIT2_APPROVAL = "0xda9fa7c1b00402c17d0161b249b1ab8bbec047c5a52207b9c112deffd817036b";
+const T_PERMIT2_PERMIT = "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec";
+const SHOWN_CHANGES = 50; // how many changes an answer lists; every change is judged
 const NATIVE_ADDRESS = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 const lower = (s) => (typeof s === "string" ? s.toLowerCase() : s ?? null);
 const topicAddress = (t) => (typeof t === "string" && t.length === 66 ? "0x" + t.slice(26).toLowerCase() : null);
 const word = (data, i) => { const h = String(data || "0x").slice(2 + i * 64, 2 + (i + 1) * 64); return h ? BigInt("0x" + h) : 0n; };
 
-// Log entries to changes: transfers and approvals, in the order they happened.
+// The token ids of an ERC-1155 TransferBatch (the first of its two arrays), as text; at most ten.
+function batchIds(data) {
+  const at = Number(word(data, 0)) / 32;
+  if (!Number.isInteger(at) || at > 64) return null;
+  const n = Number(word(data, at));
+  if (!(n > 0 && n <= 1000)) return null;
+  return Array.from({ length: Math.min(n, 10) }, (_, i) => word(data, at + 1 + i).toString()).join(",") + (n > 10 ? ",…" : "");
+}
+
+// Log entries to changes: transfers and approvals, in the order they happened. Every one of them: a cut here would
+// let a call hide an approval behind empty transfers.
 export function changesFromLogs(logs, chainId) {
   const out = [];
   for (const log of logs || []) {
@@ -51,6 +67,11 @@ export function changesFromLogs(logs, chainId) {
       else out.push({ type: "transfer", asset: "erc20", token, from: topicAddress(t[1]), to: topicAddress(t[2]), rawAmount: word(log.data, 0).toString() });
     } else if (t[0] === T_TRANSFER_SINGLE && t.length === 4) {
       out.push({ type: "transfer", asset: "erc1155", token, from: topicAddress(t[2]), to: topicAddress(t[3]), tokenId: word(log.data, 0).toString(), rawAmount: word(log.data, 1).toString() });
+    } else if (t[0] === T_TRANSFER_BATCH && t.length === 4) {
+      out.push({ type: "transfer", asset: "erc1155", token, from: topicAddress(t[2]), to: topicAddress(t[3]), tokenId: batchIds(log.data) });
+    } else if ((t[0] === T_PERMIT2_APPROVAL || t[0] === T_PERMIT2_PERMIT) && t.length === 4 && token === PERMIT2) {
+      const raw = word(log.data, 0);
+      if (raw > 0n) out.push({ type: "approve", asset: "erc20", via: "permit2", token: topicAddress(t[2]), from: topicAddress(t[1]), to: topicAddress(t[3]), rawAmount: raw.toString() });
     } else if (t[0] === T_APPROVAL && t.length >= 3) {
       if (t.length === 4) out.push({ type: "approve", asset: "erc721", token, from: topicAddress(t[1]), to: topicAddress(t[2]), tokenId: BigInt(t[3]).toString() });
       else out.push({ type: "approve", asset: "erc20", token, from: topicAddress(t[1]), to: topicAddress(t[2]), rawAmount: word(log.data, 0).toString() });
@@ -58,7 +79,16 @@ export function changesFromLogs(logs, chainId) {
       out.push({ type: "approve", asset: "nft_all", token, from: topicAddress(t[1]), to: topicAddress(t[2]) });
     }
   }
-  return out.slice(0, 50);
+  return out;
+}
+
+// The simulation as an answer shows it: at most 50 changes, the wallet's approvals first in line for a place.
+export function shownSimulation(sim, from) {
+  if (!sim || sim.changes.length <= SHOWN_CHANGES) return sim;
+  const me = lower(from);
+  const own = (c) => (c.type === "approve" && c.from === me ? 0 : c.from === me ? 1 : 2);
+  const keep = new Set([...sim.changes].sort((a, b) => own(a) - own(b)).slice(0, SHOWN_CHANGES));
+  return { ...sim, changes: sim.changes.filter((c) => keep.has(c)), changesTotal: sim.changes.length };
 }
 
 // An ABI string or bytes32 return value as text.
@@ -169,8 +199,9 @@ export function createSimulator({ env = process.env, fetch: fetchImpl, timeoutMs
   return { enabled, simulate, send };
 }
 
-// Reason codes from a simulation, for the sender `from`. kind is the decoded call's kind (presign-guard.js).
-export function simulationReasons(sim, { from, kind }) {
+// Reason codes from a simulation, for the sender `from`. kind is the decoded call's kind (presign-guard.js), spenders
+// who the decoded call approves: an approval for anyone else is hidden, also inside a call that shows one.
+export function simulationReasons(sim, { from, kind, spenders = null }) {
   const out = [];
   if (!sim) return out;
   const me = lower(from);
@@ -179,8 +210,10 @@ export function simulationReasons(sim, { from, kind }) {
     return out;
   }
   const decodedApproval = kind === "token_approve" || kind === "approval_for_all";
+  const visible = (c) => decodedApproval && (!spenders || spenders.includes(c.to));
   for (const c of sim.changes) {
-    if (c.type === "approve" && c.from === me && !decodedApproval) {
+    if (out.length >= SHOWN_CHANGES) break;
+    if (c.type === "approve" && c.from === me && !visible(c)) {
       // An approval the decoded call doesn't show: set inside a router, multicall or batched (EIP-7702) call.
       out.push({ code: "HIDDEN_APPROVAL", severity: "orange", subject: c.to, details: { token: c.token ?? null, symbol: c.symbol ?? null, asset: c.asset, amount: c.amount ?? c.rawAmount ?? (c.asset === "nft_all" ? "all NFTs of the collection" : null) } });
     }
@@ -190,7 +223,7 @@ export function simulationReasons(sim, { from, kind }) {
   }
   const leaves = sim.changes.filter((c) => c.type === "transfer" && c.from === me).map((c) => ({ to: c.to, asset: c.asset, symbol: c.symbol ?? null, amount: c.amount ?? c.rawAmount ?? null }));
   const arrives = sim.changes.filter((c) => c.type === "transfer" && c.to === me).map((c) => ({ from: c.from, asset: c.asset, symbol: c.symbol ?? null, amount: c.amount ?? c.rawAmount ?? null }));
-  out.push({ code: "SIMULATED", severity: "info", subject: me, details: { leaves, arrives } });
+  out.push({ code: "SIMULATED", severity: "info", subject: me, details: { leaves: leaves.slice(0, SHOWN_CHANGES), arrives: arrives.slice(0, SHOWN_CHANGES) } });
   return out;
 }
 
@@ -199,6 +232,7 @@ export function simulationEffects(sim, from) {
   if (!sim) return null;
   if (!sim.ok) return { would_fail: sim.error };
   const me = lower(from);
+  sim = shownSimulation(sim, from);
   const line = (c) => `${c.amount ?? c.rawAmount ?? "?"} ${c.symbol ?? c.token ?? c.asset}${c.tokenId ? ` #${c.tokenId}` : ""}`;
   return {
     leaves_wallet: sim.changes.filter((c) => c.type === "transfer" && c.from === me).map((c) => `${line(c)} to ${c.to}`),

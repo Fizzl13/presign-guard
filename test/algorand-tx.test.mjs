@@ -136,10 +136,13 @@ test("asset config, key registration and fees", async () => {
 
 test("groups: a whole group is checked, only the wallet's own transactions count, and a partial or tampered group is orange", async () => {
   const [mine, theirs] = algosdk.assignGroupID([pay(), algosdk.makePaymentTxnWithSuggestedParamsFromObject({ sender: OTHER, receiver: W, amount: 5, rekeyTo: THIRD, suggestedParams: sp() })]);
-  const whole = await check({ transactions: [b64(mine), b64(theirs)] });
+  const whole = await check({ transactions: [b64(mine), b64(theirs)], from: W });
   assert.ok(!codes(whole).includes("ALGORAND_REKEY"), "the other sender's rekey is theirs to sign");
   assert.ok(codes(whole).includes("ALGORAND_GROUP_OTHER_SENDERS"));
   assert.deepEqual(whole.filter((r) => r.severity !== "info"), []);
+  // Without `from` the wallet is a guess (the first sender): the other account's rekey isn't passed over then.
+  const guess = (await check({ transactions: [b64(mine), b64(theirs)] })).find((r) => r.code === "OTHER_ACCOUNT_AT_RISK");
+  assert.deepEqual([guess.severity, guess.subject, guess.details.found], ["orange", OTHER, ["ALGORAND_REKEY"]]);
   assert.equal(sev(await check({ transaction: b64(mine) }), "ALGORAND_GROUP_UNSEEN"), "orange");
   const [a] = algosdk.assignGroupID([pay(), pay({ amount: 2 })]);
   const [, b] = algosdk.assignGroupID([pay(), pay({ amount: 3 })]);

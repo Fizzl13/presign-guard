@@ -31,6 +31,15 @@ export function transferRecipients(req, sim) {
   return [];
 }
 
+// Who a decoded token call pays, whatever wallet sends it: transfer, transferFrom and the NFT safe transfers.
+const TO_AT = { "0xa9059cbb": 0, "0x23b872dd": 1, "0x42842e0e": 1, "0xb88d4fde": 1, "0xf242432a": 1, "0x2eb2c2d6": 1 };
+export function calledRecipients(calldata) {
+  const data = lower(calldata) ?? "0x";
+  const i = TO_AT[data.slice(0, 10)];
+  if (i === undefined || data.length < 10 + 64 * (i + 1)) return [];
+  return ["0x" + data.slice(10 + 64 * i + 24, 10 + 64 * (i + 1))];
+}
+
 export function createHistory({ env = process.env, fetch: fetchImpl, timeoutMs = 4000, log = console } = {}) {
   const enabled = Boolean(env.ALCHEMY_API_KEY) && env.ADDRESS_HISTORY !== "off";
   // The addresses `from` has sent ETH or tokens to (the latest 1,000 transfers), or null when unknown.
