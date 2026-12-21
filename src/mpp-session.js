@@ -52,6 +52,8 @@ function decodeCredential(auth) {
   if (!m) return null;
   try { return JSON.parse(Buffer.from(m[1], "base64url").toString("utf8")); } catch { return null; }
 }
+// What a client does to its channel rather than pay a call with it.
+const MANAGED = new Set(["topUp", "close"]);
 // The credential's intent: "session", "charge" or null.
 export const credentialIntent = (auth) => decodeCredential(auth)?.challenge?.intent ?? null;
 
@@ -79,6 +81,7 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
     const path = `${req.baseUrl || ""}${req.path}`;
     return patterns.find((p) => p.method === req.method && p.re.test(path))?.route ?? null;
   };
+  const routeAt = (req) => patterns.find((p) => p.re.test(`${req.baseUrl || ""}${req.path}`))?.route ?? null;
   const toRequest = (req) => {
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
@@ -106,9 +109,10 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
 
   // Before the MPP charge middleware and the x402 paywall.
   function middleware(req, res, next) {
-    const route = routeOf(req);
-    if (!route) return next();
     const auth = req.headers.authorization;
+    // A client sends its top-up or close of the channel as a POST to the route it pays, also when that route is a GET.
+    const route = routeOf(req) ?? (req.method === "POST" && MANAGED.has(decodeCredential(auth)?.payload?.action) ? routeAt(req) : null);
+    if (!route) return next();
     if (credentialIntent(auth) !== "session") {
       // offer false: no session challenge in the 402 (the header stays small); a channel already open still pays.
       if (!offer) return next();

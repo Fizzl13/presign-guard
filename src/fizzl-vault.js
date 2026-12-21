@@ -166,6 +166,18 @@ export function redisVault(rawUrl, { log = console, connect = null, client: shar
   return store;
 }
 
+// Calls done(res) once, when the handler has ended the response: not on 'finish', which never comes when the caller
+// hung up first (the credit of a call that then failed would be gone).
+export function whenEnded(res, done) {
+  const end = res.end;
+  let called = false;
+  res.end = function (...args) {
+    const out = end.apply(this, args);
+    if (!called) { called = true; done(res); }
+    return out;
+  };
+}
+
 // The vault for a service. store: memoryVault() or redisVault(); pass: the createPassVerifier() of lib/fizzl-pass.js.
 export function createVault({ store, pass, statusUrl = STATUS_URL, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console } = {}) {
   const known = new Map(); // wallet -> { tier|null, at }
@@ -251,7 +263,7 @@ export function createVault({ store, pass, statusUrl = STATUS_URL, fetchImpl = g
       req.fizzlCredits = { vault: micro, cost: 0 };
       res.set('x-fizzl-vault', 'paid');
       res.set('Cache-Control', 'private, no-store');
-      res.on('finish', () => { if (res.statusCode >= 400) store.refund(wallets[0], micro, ttlFor(claims.tier)).catch(() => {}); });
+      whenEnded(res, () => { if (res.statusCode >= 400) store.refund(wallets[0], micro, ttlFor(claims.tier)).catch(() => {}); });
       next();
     };
   }

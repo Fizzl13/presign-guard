@@ -90,13 +90,16 @@ export function svmPayer(base64Tx) {
 
 export function paymentOf(p) {
   if (!p || typeof p !== "object") return null;
-  const acc = p.accepted || p; // v2 carries the chosen requirement in accepted; v1 at the top level
+  // v2 carries the chosen requirement in accepted. In v1 the paywall compares only the scheme and the network: what else
+  // the payload says ("accepted", an asset, an amount) is the buyer's word, so a receipt repeats only what was signed.
+  const v1 = p.x402Version === 1;
+  const acc = v1 ? { network: p.network, payTo: p.payload?.authorization?.to } : p.accepted || p;
   const out = { network: acc.network ?? null, asset: acc.asset ?? null, amount: acc.amount ?? acc.maxAmountRequired ?? null, pay_to: acc.payTo ?? null };
   const auth = p.payload && p.payload.authorization;
   const tx = p.payload && p.payload.transaction;
   if (auth && auth.from && auth.nonce) return { ...out, amount: auth.value ?? out.amount, payer: auth.from, nonce: auth.nonce, proof: "eip3009" };
   if (typeof tx === "string") return { ...out, payer: svmPayer(tx), transaction_sha256: sha256(tx), proof: "svm-transaction" };
-  return out.network ? out : null;
+  return out.network && !v1 ? out : null;
 }
 
 // The decoded payment payload from the request headers (base64 or base64url JSON).

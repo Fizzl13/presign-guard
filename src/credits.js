@@ -17,6 +17,7 @@ import { stellarAccept } from "./stellar.js";
 import { xlayerAccept } from "./xlayer.js";
 import { monadAccept } from "./monad.js";
 import { extraEvmAccept } from "./extra-evm.js";
+import { whenEnded } from "./fizzl-vault.js";
 
 export const CREDIT_HEADER = "x-credit-key";
 export const PACKS = {
@@ -204,7 +205,7 @@ export function payWithCredits({ store, costs }) {
     req.fizzlCredits = { cost };
     res.set("x-credit-status", "paid");
     res.set("x-credits-remaining", String(taken.credits));
-    res.on("finish", () => {
+    whenEnded(res, () => {
       if (res.statusCode >= 400) store.refund(hash, cost).catch((err) => console.warn(`[credits] refund failed: ${err.message}`));
     });
     next();

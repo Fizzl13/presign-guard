@@ -113,6 +113,21 @@ test("a top-up or close is answered by mppx, not with a paid answer", async () =
   assert.equal(paid.paid.usd, 0.005);
 });
 
+test("a top-up or close for a GET route comes as a POST and reaches mppx too; a voucher does not", async () => {
+  const asked = [];
+  const create = () => ({ session: (o) => async () => { asked.push(o.amount); return { status: 200, withReceipt: () => new Response(null, { status: 204 }) }; } });
+  const s = session({ routes: { ...ROUTES, "GET /v1/token/:address": "$0.02" }, create });
+  const srv = await serve(s.middleware);
+  try {
+    const call = async (action, path, method = "POST") => (await fetch(`${srv.url}${path}`, { method, headers: { authorization: `Payment ${encode({ challenge: { intent: "session" }, payload: { action, channelId: `0x${"ab".repeat(32)}` } })}` } })).status;
+    for (const action of ["topUp", "close"]) assert.equal(await call(action, "/v1/token/0x1?chain=base"), 204, action);
+    assert.deepEqual(asked, ["0.02", "0.02"]);
+    assert.equal(await call("voucher", "/v1/token/0x1"), 404, "a call is paid on the route's own method");
+    assert.equal(await call("close", "/v1/unknown"), 404);
+    assert.equal(asked.length, 2);
+  } finally { await srv.close(); }
+});
+
 test("sweep: nothing to settle without channels, finalized channels are dropped", async () => {
   const store = sessionStore(null);
   const s = session({ store });

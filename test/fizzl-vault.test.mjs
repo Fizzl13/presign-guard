@@ -131,3 +131,36 @@ test("credit only over a payment the paywall compared with its own price, in dol
   assert.equal(paidOf({ headers: { "payment-signature": b64({ x402Version: 2, accepted }) } }, res).usd, 0.01);
   assert.equal(paidOf({ headers: { "payment-signature": b64({ x402Version: 1, accepted }) } }, res), null);
 });
+
+test("a call paid from the vault that fails after the caller hung up gives the credit back", async () => {
+  const store = memoryVault();
+  const W = "0x" + "7".repeat(40);
+  const vault = createVault({ store, pass: createPassVerifier({ keys: jwks }), fetchImpl: async () => ({ ok: true, json: async () => ({ pass: null }) }) });
+  await store.credit(W, 30_000, 86400);
+  let ended = 0;
+  const app = express();
+  app.use(vault.payFromVault(() => 0.01));
+  app.get("/:how", async (req, res) => {
+    await new Promise((r) => setTimeout(r, 80));
+    ended++;
+    if (req.params.how === "fails") return res.status(502).json({ error: "upstream" });
+    if (req.params.how === "throws") throw new Error("boom");
+    res.json({ ok: true });
+  });
+  app.use((_err, _req, res, _next) => res.status(500).json({ error: "internal" }));
+  const server = await new Promise((r) => { const s = app.listen(0, "127.0.0.1", () => r(s)); });
+  const call = (how, ms) => fetch(`http://127.0.0.1:${server.address().port}/${how}`, { headers: { "x-fizzl-pass": proof({ tier: "gold", wallets: [W] }) }, signal: AbortSignal.timeout(ms) });
+  try {
+    for (const how of ["fails", "throws"]) {
+      await assert.rejects(call(how, 30));
+      assert.equal(await store.balance([W]), 20_000, "taken");
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await store.balance([W]), 30_000, `${how}: given back though the caller is gone`);
+      assert.ok((await call(how, 5000)).status >= 500);
+      assert.equal(await store.balance([W]), 30_000, "once when the caller stays");
+    }
+    assert.equal((await call("works", 5000)).status, 200);
+    assert.equal(await store.balance([W]), 20_000);
+    assert.equal(ended, 5);
+  } finally { server.close(); }
+});
