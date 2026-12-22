@@ -1,15 +1,14 @@
 // PG1 (pg1-ai-agent.vercel.app), a free MCP server built on public data:
 // - check_wallet_sanctions: the address against the OFAC SDN list (US Treasury, synced daily).
-// - check_hostname_reputation: MetaMask's eth-phishing-detect block/allowlist
-//   plus PG1's lookalike detection (synced daily).
+// - check_wallet_age: when a wallet was first seen on-chain.
 // Used as an extra source, credited as "pg1" in `sources`. When PG1 is slow or down,
 // the check goes on without it and says so (info), never a 503: GoPlus also carries
-// a sanctions flag. The domain age comes from the registries themselves (src/domain-age.js).
+// a sanctions flag. The domain age comes from the registries themselves (src/domain-age.js), the
+// phishing list from MetaMask (src/phishing-list.js).
 
 const PG1_URL = () => process.env.PG1_MCP_URL || "https://pg1-ai-agent.vercel.app/api/mcp";
 const PG1_TIMEOUT_MS = 3000;
 const SANCTIONS_TTL_MS = 60 * 60 * 1000;      // the list syncs daily
-const REPUTATION_TTL_MS = 60 * 60 * 1000;    // the lists sync daily; new phishing sites appear fast
 const RATE_LIMIT_PAUSE_MS = 5 * 60 * 1000;
 const WALLET_AGE_TTL_MS = 10 * 60 * 1000;    // a brand-new wallet can get history any moment
 const CHAIN_NAMES = { 1: "ethereum", 10: "optimism", 56: "bsc", 137: "polygon", 8453: "base", 42161: "arbitrum" };
@@ -132,17 +131,6 @@ export function screenSanctions(address) {
   });
 }
 
-// { verdict: "listed" | "lookalike" | "allowlisted" | "not_listed", matchType, lookalikeOf, listSynced } or null.
-// not_listed means "not on the lists", never "safe"; PG1 errors instead of a false not_listed.
-export function hostnameReputation(host) {
-  return cached(`reputation:${host}`, REPUTATION_TTL_MS, async () => {
-    const r = await callTool("check_hostname_reputation", { hostname: host });
-    if (!r || !["listed", "lookalike", "allowlisted", "not_listed"].includes(r.verdict)) return null;
-    const source = Array.isArray(r.sources) ? r.sources[0] : null;
-    return { verdict: r.verdict, matchType: source?.match_type ?? null, lookalikeOf: r.lookalike_of ?? null, listSynced: r.list_synced_at ?? null };
-  });
-}
-
 // First-seen age of a plain wallet (PG1 check_wallet_age, from its on-chain
 // transfer history): { found: true, ageDays, firstSeen, chain, minimum } for a
 // wallet with history (minimum: PG1 could not finish its internal-transfer
@@ -191,7 +179,7 @@ export function originHost(origin) {
   const raw = String(origin).trim();
   let host;
   try {
-    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase();
+    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase().replace(/\.+$/, ""); // "site.com." is site.com
   } catch {
     return undefined;
   }

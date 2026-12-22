@@ -10,6 +10,7 @@ import { jcs, mandateDigest, eip3009Binding } from "../src/mandate.js";
 import { resetDomainAge } from "../src/domain-age.js";
 import { resetPg1, pg1Paused, pg1KeyStatus, pg1KeyStatusNow } from "../src/pg1.js";
 import { loadSdn, resetOfac } from "../src/ofac.js";
+import { loadPhishingList, resetPhishingList } from "../src/phishing-list.js";
 import { SDN_XML } from "./fixtures/sdn.mjs";
 
 process.env.ANTHROPIC_API_KEY = "test-key";
@@ -97,16 +98,12 @@ const WALLET_AGES = {
 const WALLET_AGES_ETH = { [OLD_ON_ETH]: { found: true, age_days: 1400, first_seen: "2022-11-20T00:00:00.000Z", note: null } };
 const ageChains = [];
 const WALLET_AGE_TIMEOUT = new Set([AGE_TIMEOUT]);
-// check_hostname_reputation, shaped like the live answers.
-const REPUTATION = {
-  "002271coinbase.com": { verdict: "listed", sources: [{ name: "MetaMask eth-phishing-detect", match_type: "exact" }], lookalike_of: null },
-  "metamask-login.com": { verdict: "lookalike", sources: [{ name: "PG1 lookalike detection", match_type: "keyword" }], lookalike_of: "metamask.io" },
-  "metamask.io": { verdict: "allowlisted", sources: [{ name: "MetaMask eth-phishing-detect", match_type: "exact" }], lookalike_of: null },
-};
+// MetaMask's eth-phishing-detect list, shaped like the live file (cut down).
+const PHISHING_CONFIG = { version: 2, tolerance: 1, fuzzylist: ["metamask.io"], whitelist: ["metamask.io"], blacklist: ["002271coinbase.com", "sites.google.com/view/fake-wallet"] };
 const GOPLUS_PHISHING = new Set(["002271coinbase.com", "only-goplus-knows.com"]);
 const METAMASK_BLOCKS = new Set(["x402-shop.example"]);
+const loadTestPhishingList = () => loadPhishingList({ fetchImpl: async () => Response.json(PHISHING_CONFIG), minHosts: 1 });
 let metamaskDown = false;
-let reputationDown = false;
 function mockMetamask(url) {
   if (metamaskDown) return new Response("down", { status: 503 });
   const host = new URL(decodeURIComponent(new URL(url).searchParams.get("url"))).hostname;
@@ -135,10 +132,6 @@ async function mockPg1(opts) {
     if (WALLET_AGE_TIMEOUT.has(a)) return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: true, code: "upstream_unavailable", message: "Wallet age lookup timed out after 2500ms." }) }] } }));
     out = { address: a, chain: params.arguments.chain, found: true, first_seen: "2025-01-01T00:00:00.000Z", age_days: 600, is_contract: false, note: null, ...WALLET_AGES[a], ...(params.arguments.chain === "ethereum" ? WALLET_AGES_ETH[a] : {}) };
     ageChains.push(`${params.arguments.chain}:${a}`);
-  } else if (params.name === "check_hostname_reputation") {
-    if (reputationDown) return new Response("db unreachable", { status: 503 });
-    const h = params.arguments.hostname;
-    out = { hostname: h, sources: [], lookalike_of: null, verdict: "not_listed", ...REPUTATION[h], list_synced_at: "2026-09-27T02:21:33Z" };
   } else throw new Error(`PG1 tool ${params.name} isn't mocked`);
   return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(out) }] } }));
 }
@@ -238,6 +231,7 @@ const jevCalls = [];
 const claudeBodies = [];
 let server, base;
 before(async () => {
+  await loadTestPhishingList();
   globalThis.fetch = async (url, opts) => {
     const u = String(url);
     if (u.includes("gopluslabs")) return mockGoplus(u);
@@ -258,6 +252,7 @@ before(async () => {
       if (u.includes("g.alchemy.com") || (Array.isArray(body) && body.every((c) => ["0x95d89b41", "0x313ce567"].includes(c.params?.[0]?.data)))) return tokenMetaAnswer(body);
     }
     if (u.includes("pg1-ai-agent.vercel.app")) return mockPg1(opts);
+    if (u.includes("eth-phishing-detect")) return new Response("down", { status: 503 }); // only read when no list is loaded
     if (u.includes("data.iana.org") || u.startsWith("https://rdap.")) return mockRdap(u);
     if (u.includes("dapp-scanning.api.cx.metamask.io")) return mockMetamask(u);
     if (/publicnode\.com|mainnet\.base\.org|arbitrum\.io/.test(u)) return mockRpc(opts);
@@ -269,7 +264,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => { server.close(); globalThis.fetch = realFetch; });
-beforeEach(() => { rdapDown = false; rdapCalls = 0; metamaskDown = false; reputationDown = false; goplusDown = false; claudeDown = false; rpcDown = false; goplusCalls = 0; pg1Down = false; pg1Calls = 0; pg1RateLimited = false; pg1FailNext = 0; });
+beforeEach(() => { rdapDown = false; rdapCalls = 0; metamaskDown = false; goplusDown = false; claudeDown = false; rpcDown = false; goplusCalls = 0; pg1Down = false; pg1Calls = 0; pg1RateLimited = false; pg1FailNext = 0; });
 
 async function check(body, path = "/v1/check") {
   const res = await realFetch(base + path, {
@@ -1042,9 +1037,10 @@ test("origin reputation: a listed phishing site is red, credited to every list t
   const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "https://002271coinbase.com/claim" });
   assert.equal(r.body.verdict, "red");
   const hit = r.body.reasons.find((x) => x.code === "PHISHING_SITE");
-  assert.deepEqual(hit.details.flaggedBy, ["pg1", "goplus"]);
+  assert.deepEqual(hit.details.flaggedBy, ["eth-phishing-detect", "goplus"]);
   assert.equal(hit.details.matchType, "exact");
-  assert.ok(r.body.sources.includes("pg1"));
+  assert.equal(hit.details.lookalikeOf, "coinbase.com");
+  assert.ok(r.body.sources.includes("eth-phishing-detect"));
   // GoPlus alone is enough for red.
   const gp = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "only-goplus-knows.com" });
   assert.equal(gp.body.verdict, "red");
@@ -1084,10 +1080,13 @@ test("origin reputation: with METAMASK_SCAN=on a MetaMask block is orange (scann
 test("origin reputation: an unavailable source is info, never a clean result; ORIGIN_REPUTATION=off skips it", async () => {
   process.env.METAMASK_SCAN = "on";
   metamaskDown = true;
-  reputationDown = true;
+  resetPhishingList(); // and GitHub is down
   const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "sourcesdown.example" });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.reasons.find((x) => x.code === "SITE_REPUTATION_UNAVAILABLE").details.sources, ["pg1", "metamask"]);
+  assert.deepEqual(r.body.reasons.find((x) => x.code === "SITE_REPUTATION_UNAVAILABLE").details.sources, ["eth-phishing-detect", "metamask"]);
+  assert.ok(!r.body.sources.includes("eth-phishing-detect"));
+  // A look-alike name needs no list.
+  assert.ok(codes(await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "metamask-login.com" })).includes("LOOKALIKE_SITE"));
   process.env.ORIGIN_REPUTATION = "off";
   try {
     const off = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "002271coinbase.com" });
@@ -1095,6 +1094,7 @@ test("origin reputation: an unavailable source is info, never a clean result; OR
   } finally {
     delete process.env.ORIGIN_REPUTATION;
     delete process.env.METAMASK_SCAN;
+    await loadTestPhishingList();
   }
 });
 
