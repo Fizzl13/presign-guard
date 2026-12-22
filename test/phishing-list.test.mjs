@@ -2,6 +2,7 @@ import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { loadPhishingList, resetPhishingList, hostnameReputation, phishingListStatus, STALE_MS } from "../src/phishing-list.js";
 import { originHost } from "../src/pg1.js";
+import { siteOf } from "../src/message.js";
 import { siteLookalike } from "../src/lookalike.js";
 
 const CONFIG = { whitelist: ["opensea.io", "openseas.gr"], blacklist: ["drainer.xyz", "Bad.vercel.app", "uniswap-claim.io", "sites.google.com/view/fake-wallet", "evil.opensea.io", 7] };
@@ -25,6 +26,7 @@ test("a dot after the name changes nothing", async () => {
   assert.deepEqual(await rep("app.drainer.xyz."), ["listed", "subdomain"]);
   assert.equal(originHost("https://drainer.xyz./claim"), "drainer.xyz");
   assert.equal(originHost("drainer.xyz."), "drainer.xyz");
+  assert.equal(siteOf("https://opensea.io./login"), siteOf("opensea.io"), "the sign-in domain is compared the same way");
 });
 
 test("an entry for one page doesn't list the whole site", async () => {
@@ -87,7 +89,7 @@ test("names that copy a known crypto site", () => {
   const copies = {
     "metamask-login.com": "metamask.io", "app.uniswap-claim.co.uk": "uniswap.org", "uniswap.vercel.app": "uniswap.org", "uniswap.xyz": "uniswap.org", "open-sea.space": "opensea.io",
     "0pensea.so": "opensea.io", "xn--hyperlquid-p8a.xyz": "hyperliquid.xyz", "trustwailet.xyz": "trustwallet.com", "uniswapairdrop.net": "uniswap.org",
-    "opnsea.top": "opensea.io", "unisawp.org": "uniswap.org", "bybit-aws.com": "bybit.com", "my-trezor-suite.app": "trezor.io", "trezor-login.com": "trezor.io", "trezorsuite.net": "trezor.io", "metamask-login.eth.limo": "metamask.io", "app.uniswap.eth.link": "uniswap.org",
+    "opnsea.top": "opensea.io", "unisawp.org": "uniswap.org", "bybit-aws.com": "bybit.com", "my-trezor-suite.app": "trezor.io", "trezor-login.com": "trezor.io", "trezorsuite.net": "trezor.io", "kraken.com.login-app.com": "kraken.com", "app.pump.fun.claim-rewards.com": "pump.fun", "safe.global-login.com": "safe.global", "ether.fi-rewards.xyz": "ether.fi", "metamask-login.eth.limo": "metamask.io", "app.uniswap.eth.link": "uniswap.org",
     "metamask.login-app.com": "metamask.io", "www.coinbase.claim-rewards.com": "coinbase.com", "app.0pensea.claim.xyz": "opensea.io", "metamask-login.com.": "metamask.io", "coinbase.com.paypol.live": "coinbase.com", "metamask.io-login.app": "metamask.io", "pump-fun.io": "pump.fun", "revoke-cash.app": "revoke.cash",
   };
   for (const [host, site] of Object.entries(copies)) assert.equal(siteLookalike(host)?.lookalikeOf, site, host);
@@ -96,6 +98,6 @@ test("names that copy a known crypto site", () => {
 test("real sites are no look-alikes", () => {
   for (const h of ["app.uniswap.org", "metamask.io", "portfolio.metamask.io", "opensea.pro", "app.hyperliquid-testnet.xyz", "binance.us", "data.binance.vision", "bybit.eu", "polymarketexchange.com",
     "finance.ua", "builtbybit.com", "opensea.io.", "app.uniswap.org.", "api.bybit.ae", "www.kucoin.th", "pancakeswap.info", "metamask.github.io", "hyperliquid.gitbook.io", "www.trezor.gov.rs", "trezorstavby.cz",
-    "radium.com", "sushi.com.au", "debanking.org", "vitalik.eth.limo", "eth.limo", "bitbybit.studio", "yahoo.finance", "opensearch.org", "openseamap.org", "btcscan.org", "coinmarketcal.com", "phantom.com", "curve.com", "kraken.nl", "jupiter.org", "compound.nl", "fizzl.eu", "presign-guard.fizzl.eu",
+    "radium.com", "www.uniswapfoundation.org", "bybit-exchange.github.io", "metamask.app.link", "app.safe.global", "stake.lido.fi", "sushi.com.au", "debanking.org", "vitalik.eth.limo", "eth.limo", "bitbybit.studio", "yahoo.finance", "opensearch.org", "openseamap.org", "btcscan.org", "coinmarketcal.com", "phantom.com", "curve.com", "kraken.nl", "jupiter.org", "compound.nl", "fizzl.eu", "presign-guard.fizzl.eu",
     "vercel.app", "github.io", "example.com", "xn--caf-dma.fr", "a.constructor"]) assert.equal(siteLookalike(h), null, h);
 });

@@ -375,6 +375,7 @@ test("origin: a site on MetaMask's phishing list is red, a look-alike name orang
   assert.deepEqual(listed.codes, ["red:PHISHING_SITE"]);
   assert.ok(listed.sources.includes("eth-phishing-detect"));
   assert.deepEqual((await from("http://45.13.186.84")).codes, [], "an IP origin isn't looked up, as for the other chains");
+  for (const o of ["http://web:3000", "null", "chrome-extension://abcdef"]) assert.deepEqual((await from(o)).codes, [], o);
   await assert.rejects(from("https://"), /origin/);
   assert.deepEqual((await from("https://uniswap-claim.xyz")).codes, ["orange:LOOKALIKE_SITE"]);
 });

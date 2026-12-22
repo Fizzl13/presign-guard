@@ -265,8 +265,9 @@ export async function parseXrplRequest(body) {
   }
   let origin;
   if (body.origin !== undefined && body.origin !== null && body.origin !== "") {
-    origin = typeof body.origin === "string" && body.origin.length <= 2048 ? originHost(body.origin) : undefined; // null: a local or IP origin, not looked up
-    if (origin === undefined) throw new XrplValidationError("origin must be a URL or hostname");
+    const readable = typeof body.origin === "string" && body.origin.length <= 2048 && URL.canParse(/^[a-z][a-z0-9+.-]*:\/\//i.test(body.origin) ? body.origin : `https://${body.origin}`);
+    if (!readable) throw new XrplValidationError("origin must be a URL or hostname");
+    origin = originHost(body.origin); // none for a local, IP or single-label origin: nothing to look up
   }
   return { network, tx, ...(origin && { origin }) };
 }

@@ -1,7 +1,7 @@
 // Sites named like a well-known crypto site without being it: uniswap-claim.xyz, 0pensea.so, metamask.io.login-app.com.
 // Code rules only, no lookups. A hit is orange, never red: a fan site or a local branch can be named this way too.
 //
-// Measured on 22 Dec 2026: 12,100 of the 119,500 hosts on MetaMask's blocklist, and of the sites of 3,900 DefiLlama
+// Measured on 22 Dec 2026: 12,200 of the 119,500 hosts on MetaMask's blocklist, and of the sites of 3,900 DefiLlama
 // protocols only www.eigenlayer.magpiexyz.io.
 
 import { domainToUnicode } from "node:url";
@@ -11,8 +11,8 @@ import { parse } from "tldts";
 // or "curve" in a domain says nothing. typo: false where another real site is one letter away (btcscan.org). word: true
 // for a name that is also a word: then only with a hyphen or a wallet word (trezor-app.io, trezorsuite.net, not trezor.gov.rs).
 const BRANDS = {
-  uniswap: ["uniswap.org", "uniswap.github.io"],
-  metamask: ["metamask.io", "metamask.com", "metamask.tools", "metamask.github.io"],
+  uniswap: ["uniswap.org", "uniswap.github.io", "uniswapfoundation.org"],
+  metamask: ["metamask.io", "metamask.com", "metamask.tools", "metamask.github.io", "metamask.app.link"],
   opensea: ["opensea.io", "opensea.com", "opensea.pro", "opensea.foundation"],
   etherscan: ["etherscan.io", "etherscan.com"],
   basescan: { sites: ["basescan.org"], typo: false },
@@ -33,7 +33,7 @@ const BRANDS = {
   trezor: { sites: ["trezor.io"], word: true }, // "safe" or "treasury" in several Slavic languages
   coinbase: ["coinbase.com", "coinbase.github.io"],
   binance: ["binance.com", "binance.us", "binance.org", "binance.info", "binance.vision", "binance.tr", "binance.th", "binance.bh", "binance.me", "binance.kz", "binance.cloud", "binancefuture.com", "trbinance.com"],
-  bybit: ["bybit.com", "bybit.eu", "bybit.tr", "bybit.kz", "bybit.ae", "bybit.id", "bybit.nl", "bybit.global", "bybitgeorgia.ge", "bybitglobal.com"],
+  bybit: ["bybit.com", "bybit.eu", "bybit.tr", "bybit.kz", "bybit.ae", "bybit.id", "bybit.nl", "bybit.global", "bybitgeorgia.ge", "bybitglobal.com", "bybit-exchange.github.io"],
   kucoin: ["kucoin.com", "kucoin.eu", "kucoin.th"],
   magiceden: ["magiceden.io", "magiceden.us", "magiceden.dev"],
   dexscreener: ["dexscreener.com"],
@@ -90,6 +90,8 @@ export function siteLookalike(host) {
   host = host.toLowerCase().replace(/\.+$/, "");
   if (RULES.some((r) => r.sites.some((s) => under(host, s)))) return null;
   for (const r of RULES) if (r.siteInside.test(host)) return { lookalikeOf: r.sites[0], match: "site_inside" };
+  const inside = !DAPP_DOMAINS.some((s) => under(host, s)) && GLUED.find((g) => g.inside.test(host));
+  if (inside) return { lookalikeOf: inside.site, match: "site_inside" };
   // The part somebody chose: "uniswap-claim" of uniswap-claim.xyz, of app.uniswap-claim.co.uk and of uniswap-claim.vercel.app.
   // Under eth.limo each name is a suffix of its own on the list, so the first part of the suffix is looked at as well.
   const site = parse(host, { allowPrivateDomains: true, validateHostname: false });
@@ -120,7 +122,7 @@ const DAPP_DOMAINS = [
 const GLUED = DAPP_DOMAINS.map((site) => {
   const [label, ...rest] = site.split(".");
   const tld = rest.join(".");
-  return { site, long: label.length + tld.length >= 5, re: new RegExp(`(^|[.-])${escapeRe(label)}-?${escapeRe(tld).replace(/\\\./g, "-?")}([.-]|$)`) };
+  return { site, inside: new RegExp(`(^|[.-])${escapeRe(site)}[.-]`), long: label.length + tld.length >= 5, re: new RegExp(`(^|[.-])${escapeRe(label)}-?${escapeRe(tld).replace(/\\\./g, "-?")}([.-]|$)`) };
 });
 export function lookalikeOf(origin) {
   const host = String(origin || "").toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/:?#]/)[0];

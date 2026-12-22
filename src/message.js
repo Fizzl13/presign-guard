@@ -42,7 +42,7 @@ export function parseSignIn(text) {
 export function siteOf(value) {
   if (typeof value !== "string" || !value) return null;
   try {
-    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`).hostname.toLowerCase();
+    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`).hostname.toLowerCase().replace(/\.+$/, "");
     return host.replace(/^www\./, "") || null;
   } catch {
     return null;
