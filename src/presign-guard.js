@@ -38,14 +38,15 @@ import { nearAccept } from "./near-pay.js";
 import { refusalExtension } from "./refusal.js";
 import { paymentIdentifierExtension } from "./payment-retry.js";
 import { decodeFunctionData, encodeFunctionData, isAddress, isHex, parseAbi, recoverTransactionAddress, zeroAddress } from "viem";
-import { screenSanctions, originHost, walletAge } from "./pg1.js";
+import { screenSanctions, originHost } from "./pg1.js";
+import { walletAge } from "./wallet-age.js";
 import { hostnameReputation } from "./phishing-list.js";
 import { domainAge, NEW_DOMAIN_DAYS } from "./domain-age.js";
 import { screenOfacLoaded, partySanctionsReasons } from "./ofac.js";
 
 // A plain wallet that receives an allowance or transfer right and has no
 // history, or only a day of it, is how drainers work: fresh wallets, used once.
-// Under a week old is a caution. (PG1 check_wallet_age; payments are not
+// Under a week old is a caution. (src/wallet-age.js; payments are not
 // screened this way: a new seller's payout wallet is normal.)
 export const NEW_WALLET_DAYS = 7;
 export const BRAND_NEW_WALLET_DAYS = 1;
@@ -114,6 +115,7 @@ const UINT160_UNLIMITED = UNLIMITED_THRESHOLD; // Permit2 allowance amounts are 
 
 // Canonical Permit2 deployment (same address on all supported chains)
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
+const MAX_AGE_LOOKUPS = 10; // plain wallets whose age is looked up, per check; the rest get WALLET_AGE_UNAVAILABLE
 const MAX_INSIDE_SCREENED = 20; // recipients and spenders only the simulation shows that PG1 is asked about, per check
 const PERMIT2_ALLOWANCE_TYPES = new Set(["PermitSingle", "PermitBatch"]);
 
@@ -1453,12 +1455,6 @@ async function analyzeAny(req) {
   // calls an EIP-7702 wallet a contract (it has code), so check the code ourselves.
   const spenders = new Set(req.grants.map((g) => g.spender));
 
-  // How old the wallets that would get an allowance or transfer right are (PG1),
-  // asked alongside GoPlus; only plain wallets are judged on it below.
-  const ageSubjects = [...new Set(req.grants.filter((g) => g.mode !== "payment").map((g) => g.spender))];
-  const ages = Promise.all(ageSubjects.map(async (address) => [address, await walletAge(address, req.chainId)]))
-    .then((list) => new Map(list));
-
   // OFAC SDN (our own copy of the Treasury list, PG1 while it isn't loaded) and the domain registries (RDAP) run alongside GoPlus;
   // null = no list available, never an error.
   const pg1 = Promise.all([
@@ -1536,6 +1532,9 @@ async function analyzeAny(req) {
       .then((pairs) => intentAmountReasons(req.intent, req.grants, new Map(pairs))).catch(() => [])
     : Promise.resolve([]);
   const isContract = (address) => flag(results.get(address)?.contract?.is_contract) && !results.get(address).delegated;
+  // How old the plain wallets that would get an allowance or transfer right are.
+  const ageSubjects = [...new Set(req.grants.filter((g) => g.mode !== "payment" && !isContract(g.spender)).map((g) => g.spender))].slice(0, MAX_AGE_LOOKUPS);
+  const ages = Promise.all(ageSubjects.map(async (address) => [address, await walletAge(address, req.chainId).catch(() => null)])).then((list) => new Map(list));
   const now = Math.floor(Date.now() / 1000);
 
   for (const [address, { addrSec, contract, partial, delegated, delegate, proxy, verified }] of results) {
@@ -1641,7 +1640,7 @@ async function analyzeAny(req) {
       else add(g.unlimited ? "UNLIMITED_APPROVAL_TO_EOA" : "APPROVAL_TO_EOA", g.unlimited ? "red" : "orange", g.spender);
       const age = walletAges.get(g.spender);
       if (!age) add("WALLET_AGE_UNAVAILABLE", "info", g.spender);
-      else if (!age.found) add("NEW_WALLET_SPENDER", "red", g.spender, { ageDays: null, firstSeen: null, history: "none" });
+      else if (!age.found) add("NEW_WALLET_SPENDER", age.holdsCoins ? "orange" : "red", g.spender, { ageDays: null, firstSeen: null, history: age.holdsCoins ? "coins only" : "none" });
       else {
         const seen = { ageDays: age.ageDays, firstSeen: age.firstSeen, chain: age.chain, ...(age.minimum ? { minimum: true } : {}) };
         // A minimum age under the threshold can't tell new from old: orange, never red.
@@ -1778,7 +1777,7 @@ async function analyzeAny(req) {
       history: Boolean(pastRecipients),
       intentSources: intent.sources,
     }),
-    sources: [...new Set(["goplus", "chain-rpc", ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used ? ["pg1"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(metamaskUsed ? ["metamask"] : []), ...(sim?.source === "alchemy" || pastRecipients ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
+    sources: [...new Set(["goplus", "chain-rpc", ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used ? ["pg1"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(metamaskUsed ? ["metamask"] : []), ...(sim?.source === "alchemy" || pastRecipients || [...walletAges.values()].some(Boolean) ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
     checkedAt: new Date().toISOString(),
   };
 }

@@ -66,6 +66,7 @@ import { creditCosts, creditsRouter, isPackRoute, packRoutes, payWithCredits, re
 import { trustProxyHops } from "./src/proxy.js";
 import { jevStatus, jevSelfTest } from "./src/jev.js";
 import { simulationStatus, simulationSelfTest } from "./src/simulate.js";
+import { walletAgeStatus, walletAgeSelfTest } from "./src/wallet-age.js";
 import { historyStatus, historySelfTest } from "./src/poisoning.js";
 import { memoryStatus } from "./src/memory.js";
 
@@ -250,7 +251,7 @@ if (NEAR) {
   refreshNear();
   setInterval(refreshNear, 10 * 60 * 1000).unref();
 }
-app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), ofac: ofacStatus(), phishingList: phishingListStatus(), afuel: afuel.status(), afuel_holders: holders.status(), ...memoryStatus() }));
+app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), walletAge: walletAgeStatus(), ofac: ofacStatus(), phishingList: phishingListStatus(), afuel: afuel.status(), afuel_holders: holders.status(), ...memoryStatus() }));
 // Which $AFUEL holder tier a wallet has and how many free calls it has left today (free).
 app.get("/v1/afuel/holder", holders.statusHandler());
 jevSelfTest().catch(() => {});
@@ -258,6 +259,7 @@ simulationSelfTest().catch(() => {});
 // Again every 6 hours, so /health shows how simulation works now, not only how it did at startup.
 setInterval(() => simulationSelfTest().catch(() => {}), 6 * 3_600_000).unref();
 historySelfTest().catch(() => {});
+walletAgeSelfTest().catch(() => {});
 const HOME = fileURLToPath(new URL("./public/index.html", import.meta.url));
 app.get("/", (req, res, next) => (res.vary("Accept"), req.accepts(["json", "html"]) === "html" ? res.sendFile(HOME) : next()));
 // For search engines: the homepage is the one page to index.
