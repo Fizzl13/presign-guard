@@ -179,7 +179,7 @@ export function originHost(origin) {
   const raw = String(origin).trim();
   let host;
   try {
-    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase();
+    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase().replace(/\.+$/, ""); // "site.com." is site.com
   } catch {
     return undefined;
   }

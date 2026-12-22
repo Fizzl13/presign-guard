@@ -70,6 +70,7 @@ function entryFor(set, host) {
 // { list: whether MetaMask's list could be read, verdict: "listed" | "allowlisted" | "lookalike" | "not_listed", matchType,
 // lookalikeOf, match, listSynced }. not_listed means "not on the list", never "safe". Like MetaMask: the allowlist goes first.
 export async function hostnameReputation(host) {
+  host = host.toLowerCase().replace(/\.+$/, "");
   if (!state && process.env.PHISHING_LIST !== "off") {
     if (!loading && Date.now() - lastAttempt > RETRY_MS) loadPhishingList();
     if (loading) {

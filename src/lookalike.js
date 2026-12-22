@@ -1,17 +1,18 @@
 // Sites named like a well-known crypto site without being it: uniswap-claim.xyz, 0pensea.so, metamask.io.login-app.com.
 // Code rules only, no lookups. A hit is orange, never red: a fan site or a local branch can be named this way too.
 //
-// Measured on 22 Dec 2026: 12,200 of the 119,500 hosts on MetaMask's blocklist, and of the sites of 3,900 DefiLlama
-// protocols only polymarketexchange.com, which is in the list below now.
+// Measured on 22 Dec 2026: 12,100 of the 119,500 hosts on MetaMask's blocklist, and of the sites of 3,900 DefiLlama
+// protocols only www.eigenlayer.magpiexyz.io.
 
 import { domainToUnicode } from "node:url";
 import { parse } from "tldts";
 
 // name → its own sites, the first one named in the answer. Only names that aren't ordinary words: a "phantom", "kraken"
-// or "curve" in a domain says nothing. typo: false where another real site is one letter away (btcscan.org).
+// or "curve" in a domain says nothing. typo: false where another real site is one letter away (btcscan.org). word: true
+// for a name that is also a word: then only with a hyphen or a wallet word (trezor-app.io, trezorsuite.net, not trezor.gov.rs).
 const BRANDS = {
-  uniswap: ["uniswap.org"],
-  metamask: ["metamask.io", "metamask.com", "metamask.tools"],
+  uniswap: ["uniswap.org", "uniswap.github.io"],
+  metamask: ["metamask.io", "metamask.com", "metamask.tools", "metamask.github.io"],
   opensea: ["opensea.io", "opensea.com", "opensea.pro", "opensea.foundation"],
   etherscan: ["etherscan.io", "etherscan.com"],
   basescan: { sites: ["basescan.org"], typo: false },
@@ -19,21 +20,21 @@ const BRANDS = {
   polygonscan: ["polygonscan.com"],
   arbiscan: { sites: ["arbiscan.io"], typo: false },
   solscan: { sites: ["solscan.io"], typo: false },
-  pancakeswap: ["pancakeswap.finance", "pancakeswap.com"],
+  pancakeswap: ["pancakeswap.finance", "pancakeswap.com", "pancakeswap.info"],
   sushiswap: ["sushi.com", "sushiswap.org", "sushiswap.fi"],
   raydium: ["raydium.io"],
-  hyperliquid: ["hyperliquid.xyz", "hyperliquid-testnet.xyz"],
+  hyperliquid: ["hyperliquid.xyz", "hyperliquid-testnet.xyz", "hyperliquid.gitbook.io"],
   polymarket: ["polymarket.com", "polymarket.us", "polymarketexchange.com"],
   eigenlayer: ["eigenlayer.xyz"],
-  walletconnect: ["walletconnect.com", "walletconnect.org", "walletconnect.network", "walletconnect.foundation"],
+  walletconnect: ["walletconnect.com", "walletconnect.org", "walletconnect.network", "walletconnect.foundation", "walletconnect.github.io"],
   trustwallet: ["trustwallet.com"],
   myetherwallet: ["myetherwallet.com"],
   solflare: ["solflare.com"],
-  trezor: ["trezor.io"],
-  coinbase: ["coinbase.com"],
-  binance: ["binance.com", "binance.us", "binance.org", "binance.info", "binance.vision", "binance.tr", "binance.th", "binance.bh", "binance.me", "binancefuture.com"],
-  bybit: ["bybit.com", "bybit.eu", "bybit.tr", "bybit.kz", "bybit.global"],
-  kucoin: ["kucoin.com"],
+  trezor: { sites: ["trezor.io"], word: true }, // "safe" or "treasury" in several Slavic languages
+  coinbase: ["coinbase.com", "coinbase.github.io"],
+  binance: ["binance.com", "binance.us", "binance.org", "binance.info", "binance.vision", "binance.tr", "binance.th", "binance.bh", "binance.me", "binance.kz", "binance.cloud", "binancefuture.com", "trbinance.com"],
+  bybit: ["bybit.com", "bybit.eu", "bybit.tr", "bybit.kz", "bybit.ae", "bybit.id", "bybit.nl", "bybit.global", "bybitgeorgia.ge", "bybitglobal.com"],
+  kucoin: ["kucoin.com", "kucoin.eu", "kucoin.th"],
   magiceden: ["magiceden.io", "magiceden.us", "magiceden.dev"],
   dexscreener: ["dexscreener.com"],
   defillama: ["defillama.com", "llama.fi"],
@@ -42,7 +43,7 @@ const BRANDS = {
   coinmarketcap: ["coinmarketcap.com"],
 };
 // Real names that contain one of the above or are one letter away from it.
-const ORDINARY = /^(finance|coinmarketcal|solscanner)$|opensearch|openseamap/;
+const ORDINARY = /^(finance|radium|coinmarketcal|solscanner)$|opensearch|openseamap|^debanking/;
 // Shorter names: one letter off is too often another word, and only the start of a part counts (bybit-login, not builtbybit).
 const LONG_NAME = 7;
 
@@ -56,9 +57,18 @@ const LOOKS_LIKE = {
 const reads = (s) => [...s.normalize("NFKD").replace(/\p{M}/gu, "")].map((c) => LOOKS_LIKE[c] ?? c).join("")
   .replace(/rn/g, "m").replace(/vv/g, "w").replace(/i/g, "l");
 
+const WALLET_WORDS = ["suite", "wallet", "bridge", "login", "start", "connect", "hardware", "live"].map(reads).join("|");
 const RULES = Object.entries(BRANDS).map(([name, v]) => {
-  const { sites, typo = true } = Array.isArray(v) ? { sites: v } : v;
-  return { name, sites, reads: new RegExp(`${name.length < LONG_NAME ? "(^|-)" : ""}${reads(name).split("").join("-?")}`), typo: typo && name.length >= LONG_NAME, siteInside: new RegExp(`(^|[.-])(${sites.map(escapeRe).join("|")})[.-]`) };
+  const { sites, typo = true, word = false } = Array.isArray(v) ? { sites: v } : v;
+  const read = reads(name).split("").join("-?");
+  const own = sites.filter((s) => s.startsWith(name)).map(escapeRe).join("|"); // not sushi.com: sushi.com.au is a restaurant
+  return {
+    name, sites, word,
+    reads: new RegExp(word ? `(^|-)${read}(-|${WALLET_WORDS})|-${read}$` : name.length < LONG_NAME ? `(^|-)${read}` : read),
+    exact: new RegExp(`^${read}$`),
+    typo: typo && name.length >= LONG_NAME,
+    siteInside: new RegExp(`(^|[.-])(${own})[.-]`),
+  };
 });
 
 // One letter added, left out, changed or swapped with its neighbour.
@@ -73,21 +83,28 @@ function oneOff(a, b) {
 
 const under = (host, site) => host === site || host.endsWith(`.${site}`);
 
-// host: from originHost(). { lookalikeOf: the real site, match: "name" | "site_inside" | "typo" } or null.
+const shown = (label) => domainToUnicode(label) || label;
+
+// host: from originHost(). { lookalikeOf: the real site, match: "name" | "subdomain" | "site_inside" | "typo" } or null.
 export function siteLookalike(host) {
+  host = host.toLowerCase().replace(/\.+$/, "");
   if (RULES.some((r) => r.sites.some((s) => under(host, s)))) return null;
   for (const r of RULES) if (r.siteInside.test(host)) return { lookalikeOf: r.sites[0], match: "site_inside" };
   // The part somebody chose: "uniswap-claim" of uniswap-claim.xyz, of app.uniswap-claim.co.uk and of uniswap-claim.vercel.app.
-  const label = parse(host, { allowPrivateDomains: true, validateHostname: false }).domainWithoutSuffix;
-  if (label) {
-    const shown = domainToUnicode(label) || label;
-    const plain = shown.replace(/-/g, "");
-    if (!ORDINARY.test(plain)) {
-      const read = reads(shown);
-      for (const r of RULES) if (r.reads.test(read)) return { lookalikeOf: r.sites[0], match: "name" };
-      for (const r of RULES) if (r.typo && oneOff(plain, r.name)) return { lookalikeOf: r.sites[0], match: "typo" };
-    }
+  // Under eth.limo each name is a suffix of its own on the list, so the first part of the suffix is looked at as well.
+  const site = parse(host, { allowPrivateDomains: true, validateHostname: false });
+  const chosen = [site.domainWithoutSuffix, site.isPrivate ? site.publicSuffix.split(".")[0] : null].filter(Boolean).map(shown);
+  for (const label of chosen) {
+    const plain = label.replace(/-/g, "");
+    if (ORDINARY.test(plain)) continue;
+    const read = reads(label);
+    for (const r of RULES) if (r.reads.test(read)) return { lookalikeOf: r.sites[0], match: "name" };
+    for (const r of RULES) if (r.typo && oneOff(plain, r.name)) return { lookalikeOf: r.sites[0], match: "typo" };
   }
+  // The bare name in front of somebody else's domain: metamask.login-app.com, www.coinbase.claim-rewards.com.
+  const front = reads(shown(host.replace(/^(www|app)\./, "").split(".")[0]));
+  const inFront = site.subdomain && RULES.find((r) => !r.word && r.exact.test(front));
+  if (inFront) return { lookalikeOf: inFront.sites[0], match: "subdomain" };
   const glued = lookalikeOf(host);
   return glued && { lookalikeOf: glued, match: "name" };
 }

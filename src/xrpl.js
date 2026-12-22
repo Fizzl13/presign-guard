@@ -24,6 +24,7 @@
 
 import { createHash } from "node:crypto";
 import { hostnameReputation } from "./phishing-list.js";
+import { originHost } from "./pg1.js";
 import { domainAge, NEW_DOMAIN_DAYS } from "./domain-age.js";
 import { secondOpinion } from "./jev.js";
 import { partySanctionsReasons } from "./ofac.js";
@@ -264,8 +265,8 @@ export async function parseXrplRequest(body) {
   }
   let origin;
   if (body.origin !== undefined && body.origin !== null && body.origin !== "") {
-    if (typeof body.origin !== "string" || body.origin.length > 2048) throw new XrplValidationError("origin must be a URL or hostname");
-    try { origin = new URL(/^[a-z]+:\/\//i.test(body.origin) ? body.origin : `https://${body.origin}`).hostname.toLowerCase(); } catch { throw new XrplValidationError("origin must be a URL or hostname"); }
+    origin = typeof body.origin === "string" && body.origin.length <= 2048 ? originHost(body.origin) : undefined; // null: a local or IP origin, not looked up
+    if (origin === undefined) throw new XrplValidationError("origin must be a URL or hostname");
   }
   return { network, tx, ...(origin && { origin }) };
 }
