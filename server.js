@@ -54,6 +54,7 @@ import { createInjectionRouter } from "./src/injection.js";
 import { createInjectionQuickRouter } from "./src/injection-quick.js";
 import { createCheckQuickRouter } from "./src/check-quick.js";
 import { ofacStatus, startOfacSync, sanctionsList } from "./src/ofac.js";
+import { phishingListStatus, startPhishingListSync } from "./src/phishing-list.js";
 import { pg1KeyStatusNow } from "./src/pg1.js";
 import { x402TrustTxtRoute } from "./src/x402-trust-txt.js";
 import { postOnlyTerms } from "./src/post-only.js";
@@ -249,7 +250,7 @@ if (NEAR) {
   refreshNear();
   setInterval(refreshNear, 10 * 60 * 1000).unref();
 }
-app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), ofac: ofacStatus(), afuel: afuel.status(), afuel_holders: holders.status(), ...memoryStatus() }));
+app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), ofac: ofacStatus(), phishingList: phishingListStatus(), afuel: afuel.status(), afuel_holders: holders.status(), ...memoryStatus() }));
 // Which $AFUEL holder tier a wallet has and how many free calls it has left today (free).
 app.get("/v1/afuel/holder", holders.statusHandler());
 jevSelfTest().catch(() => {});
@@ -453,6 +454,7 @@ if (creditStore) app.use(creditsRouter(express, { store: creditStore, costs: CRE
 
 // The OFAC SDN list for GET /v1/screen: loaded now, re-checked every few hours (OFAC_SDN=off skips it, e.g. locally).
 if (process.env.OFAC_SDN !== "off") startOfacSync();
+if (process.env.PHISHING_LIST !== "off") startPhishingListSync();
 
 // Last: a 5xx is answered as JSON and reported to Sentry when SENTRY_DSN is set (src/error-report.js).
 const errorReporter = createErrorReporter({ dsn: process.env.SENTRY_DSN, service: "presign-guard", release: JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version });

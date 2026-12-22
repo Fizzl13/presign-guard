@@ -10,6 +10,8 @@
 // Env: TYPESAFE_API_KEY, optional JEV_CHECK=off, JEV_SURE (default 0.85), JEV_UNSURE (default 0.5),
 //      JEV_TIMEOUT_MS (default 2500), JEV_MODEL (default jev-latest); escalation uses ANTHROPIC_API_KEY.
 
+import { lookalikeOf } from "./lookalike.js";
+
 const API = "https://api.typesafe.ai/v1/systemone";
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== "" ? Number(v) : d);
 
@@ -56,32 +58,12 @@ const OFFICIAL_PROTOCOLS = {
   "1inch Aggregation Router v5": "0x1111111254eeb25477b68fb85ed929f73a960582",
 };
 // Code rules for what Jev was weakest at in the calibration of 6 Oct 2026 (60 real dapp domains, 200 real Base
-// tokens, made-up phishing): a dapp's domain with its dot turned into a hyphen or with another top-level domain
-// (pump-fun.io, revoke-cash.app, jup-ag.net scored 22-51%), and a signature that calls itself by the exact name
+// tokens, made-up phishing): a dapp's domain with its dot turned into a hyphen (lookalikeOf, src/lookalike.js:
+// pump-fun.io, revoke-cash.app, jup-ag.net scored 22-51%), and a signature that calls itself by the exact name
 // of a famous protocol, wallet or token while its contract is not that one ("Permit2", "Seaport", "Coinbase"
 // scored 45-84%). These are decided here, without asking Jev, and are orange like Jev's sure answers.
-const DAPP_DOMAINS = [
-  "uniswap.org", "opensea.io", "aave.com", "curve.fi", "jup.ag", "raydium.io", "pump.fun", "revoke.cash", "lido.fi", "blur.io",
-  "magiceden.io", "1inch.io", "cow.fi", "ens.domains", "metamask.io", "phantom.app", "coinbase.com", "morpho.org",
-  "aerodrome.finance", "pancakeswap.finance", "safe.global", "hyperliquid.xyz", "eigenlayer.xyz", "pendle.finance", "ether.fi",
-  "across.to", "stargate.finance", "zora.co", "rabby.io", "kraken.com", "binance.com", "etherscan.io", "basescan.org", "dexscreener.com",
-];
+export { lookalikeOf };
 const PROTOCOL_NAMES = /^(permit2|seaport( \d(\.\d)?)?|opensea|uniswap( v[234])?|uniswapx|uniswap permit2|1inch( .*)?|usd coin|tether usd|metamask|coinbase( wallet)?|cow protocol|gpv2settlement|blur|magic eden|phantom)$/i;
-const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-export function lookalikeOf(origin) {
-  const host = String(origin || "").toLowerCase().replace(/^[a-z]+:\/\//, "").split(/[/:?#]/)[0];
-  if (!host) return null;
-  for (const brand of DAPP_DOMAINS) {
-    if (host === brand || host.endsWith(`.${brand}`)) return null;
-    const [label, ...rest] = brand.split(".");
-    const tld = rest.join(".");
-    // The brand's label and TLD glued or hyphenated as their own label run (pump-fun.io, app-uniswap-org.xyz),
-    // or the brand's label on another TLD as the whole registrable name (jup.ag -> jup.net is not caught: too short).
-    const glued = new RegExp(`(^|[.-])${escapeRe(label)}-?${escapeRe(tld.replace(/\./g, "-?"))}([.-]|$)`);
-    if (glued.test(host) && label.length + tld.length >= 5) return brand;
-  }
-  return null;
-}
 export function protocolNameOf(name) {
   const n = String(name || "").trim();
   return n && PROTOCOL_NAMES.test(n) ? n : null;

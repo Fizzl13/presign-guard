@@ -2,6 +2,7 @@
 // fake RLUSD, destinations that refuse, issuers that claw back, escrows, NFT giveaways, unknown types.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { loadPhishingList, resetPhishingList } from "../src/phishing-list.js";
 import { isXrplAddress, parseXrplRequest, analyzeXrpl } from "../src/xrpl.js";
 
 const ME = "rMnHeutYALco8RYFVcmuU4BCgSzBpPEh32";
@@ -360,4 +361,18 @@ test("checks and payment channels to someone else are orange; everyday types wit
   for (const t of ["PaymentChannelClaim", "DepositPreauth", "Clawback", "AMMClawback", "AMMDelete", "DIDSet", "DIDDelete", "OracleSet", "OracleDelete", "NFTokenModify"]) {
     assert.equal((await run({ TransactionType: t })).verdict, "green", t);
   }
+});
+
+test("origin: a site on MetaMask's phishing list is red, a look-alike name orange, and a list that can't be read is said", async (t) => {
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; resetPhishingList(); });
+  globalThis.fetch = async () => new Response("down", { status: 503 }); // the domain registries and GitHub
+  const from = async (origin) => { const r = await run({ TransactionType: "Payment", Destination: OTHER, Amount: "5000000" }, {}, { origin }); return { codes: codes(r).filter((c) => /SITE/.test(c)), sources: r.sources }; };
+  resetPhishingList();
+  assert.deepEqual((await from("https://drainer.xyz")).codes, ["info:SITE_REPUTATION_UNAVAILABLE"]);
+  await loadPhishingList({ fetchImpl: async () => Response.json({ blacklist: ["drainer.xyz"] }), minHosts: 1 });
+  const listed = await from("https://app.drainer.xyz");
+  assert.deepEqual(listed.codes, ["red:PHISHING_SITE"]);
+  assert.ok(listed.sources.includes("eth-phishing-detect"));
+  assert.deepEqual((await from("https://uniswap-claim.xyz")).codes, ["orange:LOOKALIKE_SITE"]);
 });

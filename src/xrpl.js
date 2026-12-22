@@ -23,7 +23,7 @@
 // rules that need no ledger still apply. Fail-closed as in presign-guard.js: errors are non-2xx, never "green".
 
 import { createHash } from "node:crypto";
-import { hostnameReputation } from "./pg1.js";
+import { hostnameReputation } from "./phishing-list.js";
 import { domainAge, NEW_DOMAIN_DAYS } from "./domain-age.js";
 import { secondOpinion } from "./jev.js";
 import { partySanctionsReasons } from "./ofac.js";
@@ -778,15 +778,16 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
     for (const s of tx.BatchSigners ?? []) parties.push(s.BatchSigner.Account);
   } else await judge(tx);
 
-  // The site asking for the signature: phishing lists (PG1) and domain age (RDAP), as for EVM checks.
+  // The site asking for the signature: MetaMask's phishing list, look-alike names and domain age (RDAP), as for EVM checks.
   let siteSources = [];
   if (req.origin) {
-    const [rep, domain] = await Promise.all([hostnameReputation(req.origin).catch(() => null), domainAge(req.origin).catch(() => null)]);
-    if (rep?.verdict === "listed") add("PHISHING_SITE", "red", req.origin, { flaggedBy: ["pg1"], list: "MetaMask eth-phishing-detect", matchType: rep.matchType });
-    else if (rep?.lookalikeOf) add("LOOKALIKE_SITE", "orange", req.origin, { lookalikeOf: rep.lookalikeOf });
+    const [rep, domain] = await Promise.all([hostnameReputation(req.origin), domainAge(req.origin).catch(() => null)]);
+    if (rep.verdict === "listed") add("PHISHING_SITE", "red", req.origin, { flaggedBy: ["eth-phishing-detect"], list: "MetaMask eth-phishing-detect", matchType: rep.matchType });
+    else if (rep.verdict === "lookalike") add("LOOKALIKE_SITE", "orange", req.origin, { lookalikeOf: rep.lookalikeOf, match: rep.match });
+    if (!rep.list) add("SITE_REPUTATION_UNAVAILABLE", "info", req.origin, { sources: ["eth-phishing-detect"] });
     if (domain?.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
     else if (domain && !domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
-    siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep ? ["pg1"] : [])];
+    siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep.list ? ["eth-phishing-detect"] : [])];
   }
 
   const sanctions = partySanctionsReasons(parties, { exclude: [tx.Account] });
