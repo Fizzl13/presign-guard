@@ -129,3 +129,23 @@ test("a stored answer earns no Fizzl Pass credit, whatever its header says", asy
     assert.equal(s.counts().settled, 1);
   } finally { s.close(); }
 });
+
+test("an expired answer leaves memory by itself, also when nobody comes by with an id", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let clock = 0;
+  const retry = createPaymentRetry({ ttlMs: 1000, now: () => clock });
+  const app = express();
+  app.use(retry.middleware);
+  app.get("/x", (_req, res) => { res.set("payment-response", "x"); res.json({ ok: 1 }); });
+  const http = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
+  try {
+    const payment = { x402Version: 2, payload: {}, extensions: { "payment-identifier": { info: { required: false, id: "pay_0123456789abcdef" } } } };
+    await (await fetch(`http://127.0.0.1:${http.address().port}/x`, { headers: { "payment-signature": Buffer.from(JSON.stringify(payment)).toString("base64") } })).json();
+    clock = 999;
+    t.mock.timers.tick(10 * 60_000);
+    assert.equal(retry.size(), 1, "still within its time");
+    clock = 1000;
+    t.mock.timers.tick(10 * 60_000);
+    assert.equal(retry.size(), 0);
+  } finally { http.close(); }
+});

@@ -8,6 +8,7 @@ import { PAYMENT_IDENTIFIER, declarePaymentIdentifierExtension, extractPaymentId
 
 export const paymentIdentifierExtension = { [PAYMENT_IDENTIFIER]: declarePaymentIdentifierExtension() };
 const KEPT_HEADERS = ["content-type", "payment-response", "cache-control"];
+const SWEEP_MS = 10 * 60_000;
 
 function decodePayment(header) {
   try { return JSON.parse(Buffer.from(String(header), "base64").toString("utf8")); } catch { return null; }
@@ -25,6 +26,8 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
       else break;
     }
   }
+  // Also when nobody comes by with a payment id: an expired answer leaves memory within ten minutes.
+  setInterval(prune, SWEEP_MS).unref();
 
   function middleware(req, res, next) {
     const header = req.get("payment-signature");
