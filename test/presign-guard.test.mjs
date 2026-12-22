@@ -53,11 +53,10 @@ const SANCTIONED = "0x098b716b8aaf21512996dc57eb0615e2383e2f96"; // Lazarus (Ron
 const FRESH = "0xbad0000000000000000000000000000000000011";      // first seen 3 days ago
 const BRAND_NEW = "0xbad0000000000000000000000000000000000012";  // first seen hours ago
 const NO_HISTORY = "0xbad0000000000000000000000000000000000013"; // never seen on-chain
-const APPROX = "0xbad0000000000000000000000000000000000014";     // 2 days, but only a minimum (WALLET_AGE_PARTIAL)
+const APPROX = "0xbad0000000000000000000000000000000000014";     // half a day, but only a minimum
 const AGE_TIMEOUT = "0xbad0000000000000000000000000000000000015"; // the lookup times out
 const OLD_ON_ETH = "0xbad0000000000000000000000000000000000016"; // new to Base, years on Ethereum
-const AGE_UNKNOWN = "0xbad0000000000000000000000000000000000017"; // PG1 ran out of time: found false, status "unknown"
-const AGE_WALLETS = [FRESH, BRAND_NEW, NO_HISTORY, APPROX, AGE_TIMEOUT, OLD_ON_ETH, AGE_UNKNOWN];
+const AGE_WALLETS = [FRESH, BRAND_NEW, NO_HISTORY, APPROX, AGE_TIMEOUT, OLD_ON_ETH];
 const FAR = "9999999999";
 const MAX256 = (2n ** 256n - 1n).toString();
 const MAX160 = (2n ** 160n - 1n).toString();
@@ -85,19 +84,19 @@ function mockRdap(u) {
   return REGISTERED[domain] ? Response.json({ ldhName: domain.toUpperCase(), events: [{ eventAction: "registration", eventDate: REGISTERED[domain] }] }) : new Response("{}", { status: 404 });
 }
 // PG1 MCP: check_wallet_sanctions, shaped like the live responses.
-// check_wallet_age, shaped like the live answers (the default: a wallet with 600 days of history).
-const WALLET_AGES = {
-  [FRESH]: { age_days: 3, first_seen: "2026-09-27T10:00:00.000Z" },
-  [BRAND_NEW]: { age_days: 0.2, first_seen: "2026-09-30T08:00:00.000Z" },
-  [NO_HISTORY]: { found: false, first_seen: null, age_days: null, note: "No transactions found for this address.", reasons: [{ code: "WALLET_NO_HISTORY" }] },
-  [APPROX]: { age_days: 2, status: "unknown", note: "The internal-transfer check did not finish.", reasons: [{ code: "WALLET_AGE_PARTIAL" }] },
-  [AGE_UNKNOWN]: { found: false, first_seen: null, age_days: null, status: "unknown", note: "The transfer lookup did not finish within 2.5 s." },
-  [OLD_ON_ETH]: { found: false, first_seen: null, age_days: null, note: "No transfer history on base." },
-};
-// Ethereum answers where they differ from the chain asked about.
-const WALLET_AGES_ETH = { [OLD_ON_ETH]: { found: true, age_days: 1400, first_seen: "2022-11-20T00:00:00.000Z", note: null } };
+// The wallets of the wallet age tests: days since the first transfer per chain (the default: 600), "none", "down" or
+// "half" (what it sent can't be read: a minimum age).
+const WALLET_AGES = { [FRESH]: { base: 3 }, [BRAND_NEW]: { base: 0.2 }, [NO_HISTORY]: { base: "none" }, [APPROX]: { base: 0.5, half: true }, [AGE_TIMEOUT]: { base: "down", eth: "down" }, [OLD_ON_ETH]: { base: "none", eth: 1400 } };
 const ageChains = [];
-const WALLET_AGE_TIMEOUT = new Set([AGE_TIMEOUT]);
+function mockAge(u, params) {
+  const a = (params.toAddress ?? params.fromAddress).toLowerCase();
+  const chain = u.includes("eth-mainnet") ? "eth" : "base";
+  if (params.toAddress) ageChains.push(`${chain}:${a}`);
+  const w = WALLET_AGES[a];
+  const days = w ? w[chain] ?? "none" : 600;
+  if (days === "down" || (w?.half && params.fromAddress)) return new Response("{}", { status: 503 });
+  return Response.json({ jsonrpc: "2.0", id: 1, result: { transfers: days === "none" ? [] : [{ blockNum: "0x1", metadata: { blockTimestamp: new Date(Date.now() - days * 86_400_000 - 60_000).toISOString() } }] } });
+}
 // MetaMask's eth-phishing-detect list, shaped like the live file (cut down).
 const PHISHING_CONFIG = { version: 2, tolerance: 1, fuzzylist: ["metamask.io"], whitelist: ["metamask.io"], blacklist: ["002271coinbase.com", "sites.google.com/view/fake-wallet"] };
 const GOPLUS_PHISHING = new Set(["002271coinbase.com", "only-goplus-knows.com"]);
@@ -127,11 +126,6 @@ async function mockPg1(opts) {
     const listed = params.arguments.address.toLowerCase() === SANCTIONED;
     out = { address: params.arguments.address, listed, list_last_synced: "2026-09-25T20:10:41Z",
       matches: listed ? [{ sdn_name: "LAZARUS GROUP", currency: "ETH", programs: ["DPRK3"], sdn_uid: "27307" }] : [] };
-  } else if (params.name === "check_wallet_age") {
-    const a = params.arguments.address.toLowerCase();
-    if (WALLET_AGE_TIMEOUT.has(a)) return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ error: true, code: "upstream_unavailable", message: "Wallet age lookup timed out after 2500ms." }) }] } }));
-    out = { address: a, chain: params.arguments.chain, found: true, first_seen: "2025-01-01T00:00:00.000Z", age_days: 600, is_contract: false, note: null, ...WALLET_AGES[a], ...(params.arguments.chain === "ethereum" ? WALLET_AGES_ETH[a] : {}) };
-    ageChains.push(`${params.arguments.chain}:${a}`);
   } else throw new Error(`PG1 tool ${params.name} isn't mocked`);
   return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(out) }] } }));
 }
@@ -248,6 +242,8 @@ before(async () => {
     if (opts?.body && /g\.alchemy\.com|publicnode\.com/.test(u)) {
       const body = JSON.parse(opts.body);
       if (body.method === "eth_simulateV1") return simAnswer(u, body);
+      if (body.method === "eth_getBalance") return Response.json({ jsonrpc: "2.0", id: 1, result: "0x0" });
+      if (body.method === "alchemy_getAssetTransfers" && body.params[0].order === "asc") return mockAge(u, body.params[0]);
       if (body.method === "alchemy_getAssetTransfers") { historyCalls.push(body.params[0]); return historyAnswer === "down" ? new Response("{}", { status: 503 }) : Response.json({ jsonrpc: "2.0", id: 1, result: { transfers: historyAnswer.map((to) => ({ to })) } }); }
       if (u.includes("g.alchemy.com") || (Array.isArray(body) && body.every((c) => ["0x95d89b41", "0x313ce567"].includes(c.params?.[0]?.data)))) return tokenMetaAnswer(body);
     }
@@ -278,11 +274,12 @@ const approveData = (spender, amount) =>
 
 // ---------- approvals and transactions ----------
 
-// ---------- wallet age (PG1 check_wallet_age) ----------
+// ---------- wallet age (src/wallet-age.js) ----------
+const checkAge = (body) => withSim(SIM_OK, () => check(body));
 const ageReason = (r, code) => r.body.reasons.find((x) => x.code === code);
 
 test("wallet age: approving a wallet first seen 3 days ago is orange, with the age", async () => {
-  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: FRESH, amount: "1000000" });
+  const r = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: FRESH, amount: "1000000" });
   assert.equal(r.body.verdict, "orange");
   const hit = ageReason(r, "NEW_WALLET_SPENDER");
   assert.equal(hit.severity, "orange");
@@ -292,62 +289,65 @@ test("wallet age: approving a wallet first seen 3 days ago is orange, with the a
 
 test("wallet age: a spender wallet under a day old or with no history is red", async () => {
   for (const spender of [BRAND_NEW, NO_HISTORY]) {
-    const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender, amount: "1000000" });
+    const r = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender, amount: "1000000" });
     assert.equal(r.body.verdict, "red", spender);
     assert.equal(ageReason(r, "NEW_WALLET_SPENDER").severity, "red");
   }
-  const none = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: NO_HISTORY, amount: "1000000" });
+  const none = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: NO_HISTORY, amount: "1000000" });
   assert.equal(ageReason(none, "NEW_WALLET_SPENDER").details.history, "none");
 });
 
 test("wallet age: an old wallet is context only; a minimum age under 7 days is orange, never red", async () => {
-  const old = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount: "1000000" });
+  const old = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount: "1000000" });
   assert.equal(ageReason(old, "WALLET_AGE").severity, "info");
   assert.equal(ageReason(old, "WALLET_AGE").details.ageDays, 600);
   assert.ok(!codes(old).includes("NEW_WALLET_SPENDER"));
-  const approx = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: APPROX, amount: "1000000" });
+  const approx = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: APPROX, amount: "1000000" });
   const hit = ageReason(approx, "NEW_WALLET_SPENDER");
   assert.equal(hit.severity, "orange");
   assert.equal(hit.details.minimum, true);
 });
 
 test("wallet age: a wallet new to Base but old on Ethereum is not new; Base wallets with history skip the second lookup", async () => {
-  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: OLD_ON_ETH, amount: "1000000" });
+  const r = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: OLD_ON_ETH, amount: "1000000" });
   assert.ok(!codes(r).includes("NEW_WALLET_SPENDER"));
   const age = ageReason(r, "WALLET_AGE");
   assert.equal(age.details.chain, "ethereum");
   assert.equal(age.details.ageDays, 1400);
   ageChains.length = 0;
-  await check({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount: "1" });
-  assert.ok(!ageChains.some((c) => c.startsWith("ethereum:")), ageChains.join());
+  await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount: "1" });
+  assert.ok(!ageChains.some((c) => c.startsWith("eth:")), ageChains.join());
 });
 
-test("wallet age: PG1's unfinished lookup (status unknown) is never \"no history\", and a minimum age is asked again", async () => {
-  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: AGE_UNKNOWN, amount: "1000000" });
-  assert.equal(r.status, 200);
-  assert.ok(codes(r).includes("WALLET_AGE_UNAVAILABLE"), codes(r).join());
-  assert.ok(!codes(r).includes("NEW_WALLET_SPENDER"));
+test("wallet age: a minimum age is asked again; a full one is remembered; without the key it is unavailable", async () => {
+  const approve = (spender, amount) => checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender, amount });
   ageChains.length = 0;
-  await check({ type: "approval", chainId: 8453, token: TOKEN, spender: APPROX, amount: "2" });
-  await check({ type: "approval", chainId: 8453, token: TOKEN, spender: APPROX, amount: "3" });
+  for (const amount of ["2", "3"]) { await approve(APPROX, amount); await approve(FRESH, amount); }
   assert.equal(ageChains.filter((c) => c === `base:${APPROX}`).length, 2, ageChains.join());
+  assert.equal(ageChains.filter((c) => c === `base:${FRESH}`).length, 0, "known from the first test");
+  assert.ok((await approve(FRESH, "4")).body.sources.includes("alchemy"));
+  const off = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: FRESH, amount: "5" });
+  assert.ok(codes(off).includes("WALLET_AGE_UNAVAILABLE"));
+  assert.equal(off.body.checks_complete, false);
 });
 
 test("wallet age: a lookup that times out is info and the check still answers", async () => {
-  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: AGE_TIMEOUT, amount: "1000000" });
+  const r = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: AGE_TIMEOUT, amount: "1000000" });
   assert.equal(r.status, 200);
   assert.ok(codes(r).includes("WALLET_AGE_UNAVAILABLE"));
   assert.ok(!codes(r).includes("NEW_WALLET_SPENDER"));
 });
 
 test("wallet age: an x402 payment to a brand-new wallet is not judged by its age", async () => {
-  const r = await check(payment(BRAND_NEW, "20000"));
+  const r = await checkAge(payment(BRAND_NEW, "20000"));
   assert.equal(r.body.verdict, "green");
   assert.ok(!codes(r).some((c) => c.startsWith("NEW_WALLET") || c.startsWith("WALLET_AGE")));
 });
 
 test("wallet age: contract spenders are not looked up", async () => {
-  const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1" });
+  ageChains.length = 0;
+  const r = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1" });
+  assert.deepEqual(ageChains, []);
   assert.ok(!codes(r).some((c) => c.startsWith("NEW_WALLET") || c.startsWith("WALLET_AGE")));
 });
 
