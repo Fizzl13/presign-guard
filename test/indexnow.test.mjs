@@ -52,3 +52,18 @@ test("the homepage FAQ: every question in the FAQPage JSON-LD is on the page, wi
   const shown = [...html.matchAll(/<details><summary>([^<]*)<\/summary><p>([^<]*)<\/p><\/details>/g)].map((m) => [unescape(m[1]), unescape(m[2])]);
   assert.deepEqual(shown, faq.mainEntity.map((q) => [q.name, q.acceptedAnswer.text]));
 });
+
+test("the homepage: every element its script asks for is there, once, and so is every picture and video", () => {
+  const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, "no id twice");
+  const asked = new Set([...script.matchAll(/\$\('([\w-]+)'\)/g)].map((m) => m[1]));
+  assert.ok(asked.size >= 10);
+  for (const id of asked) assert.ok(ids.includes(id), id);
+  for (const name of [...html.matchAll(/data-preset="(\w+)"/g)].map((m) => m[1])) assert.match(script, new RegExp(`\\b${name}: \\(\\) =>`), name);
+  for (const [, file] of html.matchAll(/(?:src|poster)="\/media\/([^"]+)"/g)) assert.ok(fs.existsSync(new URL(`../public/media/${file}`, import.meta.url)), file);
+  // The free checks the page calls are routes of this server.
+  const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
+  for (const path of ["/v1/check/quick", "/v1/injection/quick"]) { assert.ok(script.includes(`'${path}'`), path); assert.ok(server.includes(`"${path}"`), path); }
+});
