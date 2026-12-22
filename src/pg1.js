@@ -1,19 +1,16 @@
 // PG1 (pg1-ai-agent.vercel.app), a free MCP server built on public data:
 // - check_wallet_sanctions: the address against the OFAC SDN list (US Treasury, synced daily).
-// - check_domain_age: RDAP registration age of a domain.
 // - check_hostname_reputation: MetaMask's eth-phishing-detect block/allowlist
 //   plus PG1's lookalike detection (synced daily).
 // Used as an extra source, credited as "pg1" in `sources`. When PG1 is slow or down,
 // the check goes on without it and says so (info), never a 503: GoPlus also carries
-// a sanctions flag, and a missing domain age is not a warning.
+// a sanctions flag. The domain age comes from the registries themselves (src/domain-age.js).
 
 const PG1_URL = () => process.env.PG1_MCP_URL || "https://pg1-ai-agent.vercel.app/api/mcp";
 const PG1_TIMEOUT_MS = 3000;
 const SANCTIONS_TTL_MS = 60 * 60 * 1000;      // the list syncs daily
-const DOMAIN_TTL_MS = 24 * 60 * 60 * 1000;   // PG1 caches RDAP answers for 24 h too
 const REPUTATION_TTL_MS = 60 * 60 * 1000;    // the lists sync daily; new phishing sites appear fast
 const RATE_LIMIT_PAUSE_MS = 5 * 60 * 1000;
-export const NEW_DOMAIN_DAYS = 30;
 const WALLET_AGE_TTL_MS = 10 * 60 * 1000;    // a brand-new wallet can get history any moment
 const CHAIN_NAMES = { 1: "ethereum", 10: "optimism", 56: "bsc", 137: "polygon", 8453: "base", 42161: "arbitrum" };
 
@@ -36,7 +33,7 @@ let rpcId = 0;
 // answer PG1 is left alone for a few minutes instead of being asked again.
 let pausedUntil = 0;
 export const pg1Paused = () => Date.now() < pausedUntil;
-export function resetPg1() { pausedUntil = 0; cache.clear(); keyStatus = null; lastKnown = null; }
+export function resetPg1() { pausedUntil = 0; cache.clear(); keyStatus = null; lastKnown = null; retryAt = 0; }
 
 // One tools/call; the tool's JSON result, or null when PG1 can't be used right now.
 // A timeout, network error or 5xx (e.g. a Vercel cold start) is tried once more.
@@ -107,13 +104,16 @@ export async function pg1KeyStatus() {
 
 // For /health, which Render also uses as its health check: never waits on PG1.
 // Returns the last known status ("checking" before the first answer) and refreshes in the background.
+// PG1 not answering: asked again after KEY_RETRY_MS, not at every health check (one every 5 s).
+const KEY_RETRY_MS = 10 * 60 * 1000;
 let lastKnown = null;
 let refreshing = false;
+let retryAt = 0;
 export function pg1KeyStatusNow() {
   if (!process.env.PG1_API_KEY?.trim()) return "unset";
-  if (!refreshing && !(keyStatus && keyStatus.expires > Date.now())) {
+  if (!refreshing && Date.now() >= retryAt && !(keyStatus && keyStatus.expires > Date.now())) {
     refreshing = true;
-    pg1KeyStatus().then((v) => { lastKnown = v; }).catch(() => {}).finally(() => { refreshing = false; });
+    pg1KeyStatus().then((v) => { lastKnown = v; if (v === "unknown") retryAt = Date.now() + KEY_RETRY_MS; }).catch(() => {}).finally(() => { refreshing = false; });
   }
   return keyStatus?.value ?? lastKnown ?? "checking";
 }
@@ -129,21 +129,6 @@ export function screenSanctions(address) {
       matches: (Array.isArray(r.matches) ? r.matches : []).map((m) => ({ sdnName: m.sdn_name ?? null, programs: m.programs ?? [], sdnUid: m.sdn_uid ?? null })),
       listSynced: r.list_last_synced ?? null,
     };
-  });
-}
-
-// { domain, found: true, ageDays, registered } | { domain, found: false, unregistered, reason } | null.
-export function domainAge(host) {
-  return cached(`domain:${host}`, DOMAIN_TTL_MS, async () => {
-    const r = await callTool("check_domain_age", { domain: host });
-    if (!r) return null;
-    const found = r.found ?? r.available;
-    if (found && Number.isFinite(Number(r.age_days))) {
-      return { domain: r.domain ?? host, found: true, ageDays: Number(r.age_days), registered: r.registration_date ?? null };
-    }
-    const reason = String(r.reason ?? "");
-    // RDAP 404 = the registry has no such domain; anything else = unknown (e.g. no RDAP for the TLD).
-    return { domain: r.domain ?? host, found: false, unregistered: /\b404\b/.test(reason), reason: reason.slice(0, 200) };
   });
 }
 

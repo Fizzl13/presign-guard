@@ -7,6 +7,7 @@ import { createCheckRouter, setPayeeNameReader } from "../src/presign-guard.js";
 import { serializeTransaction } from "viem";
 import { generateKeyPairSync, sign as edSign } from "node:crypto";
 import { jcs, mandateDigest, eip3009Binding } from "../src/mandate.js";
+import { resetDomainAge } from "../src/domain-age.js";
 import { resetPg1, pg1Paused, pg1KeyStatus, pg1KeyStatusNow } from "../src/pg1.js";
 import { loadSdn, resetOfac } from "../src/ofac.js";
 import { SDN_XML } from "./fixtures/sdn.mjs";
@@ -71,12 +72,18 @@ let pg1RateLimited = false;
 let pg1FailNext = 0; // this many PG1 calls answer 503 before it recovers
 let pg1LastKey;
 
-// PG1 MCP: check_wallet_sanctions and check_domain_age, shaped like the live responses.
-const DOMAINS = {
-  "uniswap.org": { available: true, domain: "uniswap.org", registration_date: "2018-11-26T05:33:07Z", age_days: 2860 },
-  "claim-usdc-drop.xyz": { available: true, domain: "claim-usdc-drop.xyz", registration_date: "2026-09-22T10:00:00Z", age_days: 3 },
-  "fizzl.eu": { available: false, domain: "fizzl.eu", reason: "No RDAP server registered for the '.eu' TLD in the IANA bootstrap file." },
-};
+// The domain registries (RDAP), shaped like the live answers: a registration event, or a 404.
+const REGISTERED = { "uniswap.org": "2018-11-26T05:33:07Z", "claim-usdc-drop.xyz": new Date(Date.now() - 3.5 * 86400e3).toISOString() };
+let rdapDown = false;
+let rdapCalls = 0;
+function mockRdap(u) {
+  rdapCalls++;
+  if (rdapDown) return new Response("down", { status: 503 });
+  if (u.includes("data.iana.org")) return Response.json({ services: [[["org", "com", "xyz", "io"], ["https://rdap.test/"]]] });
+  const domain = u.split("/domain/")[1];
+  return REGISTERED[domain] ? Response.json({ ldhName: domain.toUpperCase(), events: [{ eventAction: "registration", eventDate: REGISTERED[domain] }] }) : new Response("{}", { status: 404 });
+}
+// PG1 MCP: check_wallet_sanctions, shaped like the live responses.
 // check_wallet_age, shaped like the live answers (the default: a wallet with 600 days of history).
 const WALLET_AGES = {
   [FRESH]: { age_days: 3, first_seen: "2026-09-27T10:00:00.000Z" },
@@ -132,10 +139,7 @@ async function mockPg1(opts) {
     if (reputationDown) return new Response("db unreachable", { status: 503 });
     const h = params.arguments.hostname;
     out = { hostname: h, sources: [], lookalike_of: null, verdict: "not_listed", ...REPUTATION[h], list_synced_at: "2026-09-27T02:21:33Z" };
-  } else {
-    const d = params.arguments.domain;
-    out = DOMAINS[d] ?? { available: false, domain: d, reason: `RDAP server responded with 404 for '${d}'.` };
-  }
+  } else throw new Error(`PG1 tool ${params.name} isn't mocked`);
   return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(out) }] } }));
 }
 
@@ -254,6 +258,7 @@ before(async () => {
       if (u.includes("g.alchemy.com") || (Array.isArray(body) && body.every((c) => ["0x95d89b41", "0x313ce567"].includes(c.params?.[0]?.data)))) return tokenMetaAnswer(body);
     }
     if (u.includes("pg1-ai-agent.vercel.app")) return mockPg1(opts);
+    if (u.includes("data.iana.org") || u.startsWith("https://rdap.")) return mockRdap(u);
     if (u.includes("dapp-scanning.api.cx.metamask.io")) return mockMetamask(u);
     if (/publicnode\.com|mainnet\.base\.org|arbitrum\.io/.test(u)) return mockRpc(opts);
     return realFetch(url, opts);
@@ -264,7 +269,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => { server.close(); globalThis.fetch = realFetch; });
-beforeEach(() => { metamaskDown = false; reputationDown = false; goplusDown = false; claudeDown = false; rpcDown = false; goplusCalls = 0; pg1Down = false; pg1Calls = 0; pg1RateLimited = false; pg1FailNext = 0; });
+beforeEach(() => { rdapDown = false; rdapCalls = 0; metamaskDown = false; reputationDown = false; goplusDown = false; claudeDown = false; rpcDown = false; goplusCalls = 0; pg1Down = false; pg1Calls = 0; pg1RateLimited = false; pg1FailNext = 0; });
 
 async function check(body, path = "/v1/check") {
   const res = await realFetch(base + path, {
@@ -988,8 +993,10 @@ test("a sanctioned payment recipient in an x402 signature is red", async () => {
   assert.ok(codes(r).includes("SANCTIONED_ADDRESS"));
 });
 
-test("PG1 down: the check still answers, the gap is info, not charged as an error", async () => {
+test("PG1 and the registries down: the check still answers, the gap is info, not charged as an error", async () => {
   pg1Down = true;
+  rdapDown = true;
+  resetDomainAge();
   const FRESH = "0x5eeded0000000000000000000000000000000001"; // not screened before (results are cached)
   const r = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: FRESH, amount: "1000000", origin: "uniswap.org" });
   assert.equal(r.status, 200);
@@ -1007,6 +1014,17 @@ test("origin: a 3-day-old domain is orange; an old one is context", async () => 
   const old = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "uniswap.org" });
   assert.equal(old.body.verdict, "green");
   assert.ok(codes(old).includes("DOMAIN_AGE"));
+  assert.ok(old.body.sources.includes("rdap"));
+});
+
+test("origin: the domain age doesn't need PG1", async () => {
+  pg1Down = true;
+  resetPg1(); // forget PG1's cached answers
+  resetDomainAge();
+  const r = await check({ type: "message", message: "Sign in", origin: "https://claim-usdc-drop.xyz" });
+  assert.equal(r.body.verdict, "orange");
+  assert.ok(codes(r).includes("NEW_DOMAIN"));
+  assert.ok(r.body.sources.includes("rdap") && !r.body.sources.includes("pg1"));
 });
 
 test("origin: an unregistered domain is orange; a TLD without RDAP is unknown, not a warning", async () => {
@@ -1016,6 +1034,7 @@ test("origin: an unregistered domain is orange; a TLD without RDAP is unknown, n
   const eu = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "fizzl.eu" });
   assert.equal(eu.body.verdict, "green");
   assert.ok(codes(eu).includes("DOMAIN_AGE_UNKNOWN"));
+  assert.ok(!eu.body.sources.includes("rdap"), "no registry was asked");
 });
 
 test("origin reputation: a listed phishing site is red, credited to every list that has it", async () => {
@@ -1087,7 +1106,7 @@ test("origin: localhost and IPs are not looked up; junk is a 400 before any look
   goplusCalls = 0;
   const bad = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1", origin: "not a url" });
   assert.equal(bad.status, 400);
-  assert.equal(pg1Calls + goplusCalls, 0);
+  assert.equal(pg1Calls + goplusCalls + rdapCalls, 0);
 });
 
 test("PG1: the membership key goes along as x-api-key when set, and only then", async () => {
@@ -1183,6 +1202,21 @@ test("PG1 key status for /health: unset, PG1's verdict on the key, never the key
   assert.equal(pg1KeyStatusNow(), "checking", "never waits on PG1");
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(pg1KeyStatusNow(), "active");
+  delete process.env.PG1_API_KEY;
+  resetPg1();
+});
+
+test("/health doesn't ask PG1 again at every call while PG1 is down", async () => {
+  resetPg1();
+  process.env.PG1_API_KEY = "good-key";
+  pg1Down = true;
+  await warnings(async () => {
+    pg1KeyStatusNow();
+    await new Promise((r) => setTimeout(r, 50));
+    const calls = pg1Calls;
+    for (let i = 0; i < 5; i++) { assert.equal(pg1KeyStatusNow(), "unknown"); await new Promise((r) => setTimeout(r, 5)); }
+    assert.equal(pg1Calls, calls);
+  });
   delete process.env.PG1_API_KEY;
   resetPg1();
 });
