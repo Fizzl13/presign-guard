@@ -12,7 +12,7 @@ beforeEach(() => {
   answers = {};
   warnings = [];
   iana = () => Response.json({ services: [
-    [["com", "app"], ["https://rdap.gtld.test/v1/"]], [["uk"], ["http://plain.test/", "https://rdap.uk.test"]], [["br"], ["https://rdap.br.test/"]],
+    [["com", "app"], ["https://rdap.gtld.test/v1/"]], [["uk"], ["http://plain.test/", "https://rdap.uk.test"]], [["br", "id", "in", "fr", "ua", "name"], ["https://rdap.cc.test/"]],
     [["de"], ["https://rdap.de.test/"]], [["ai"], ["https://rdap.ai.test/"]], [["old"], ["http://only-http.test/"]],
   ] });
   console.warn = (...a) => warnings.push(a.join(" "));
@@ -57,24 +57,58 @@ test("a registry 404 is not registered; a 400, 403, 5xx or network error never i
   assert.equal((await domainAge("x.com")).ageDays, 100, "a failed lookup is not cached");
 });
 
-test("country registries: example.co.uk is judged by its own date, never by its suffix", async () => {
-  answers["co.uk"] = {};
-  answers["fresh.co.uk"] = reg(daysAgo(1.5));
-  assert.deepEqual([(await domainAge("www.fresh.co.uk")).domain, (await domainAge("www.fresh.co.uk")).ageDays], ["fresh.co.uk", 1]);
-  const gone = await domainAge("gone.co.uk");
-  assert.deepEqual([gone.domain, gone.unregistered], ["gone.co.uk", true]);
-  // A suffix with a date of its own must not make a new site look old.
-  answers["com.ai"] = reg("1995-02-16T00:00:00Z");
-  answers["fresh.com.ai"] = reg(daysAgo(3.5));
-  assert.equal((await domainAge("fresh.com.ai")).ageDays, 3);
-  const unsure = await domainAge("other.com.ai");
-  assert.deepEqual([unsure.found, unsure.unregistered], [false, false]);
+test("country suffixes: a new site is judged by its own date, never by the old date of its suffix", async () => {
+  for (const suffix of ["co.uk", "com.ai", "my.id", "io.in", "asso.fr", "kiev.ua", "art.br"]) {
+    answers[suffix] = reg("1999-01-01T00:00:00Z");
+    answers[`fresh.${suffix}`] = reg(daysAgo(2.5));
+    const a = await domainAge(`www.fresh.${suffix}`);
+    assert.deepEqual([a.domain, a.ageDays], [`fresh.${suffix}`, 2]);
+  }
 });
 
-test("a suffix the list doesn't have still leads to the site's own date", async () => {
-  answers["art.br"] = {};
-  answers["loja.art.br"] = reg(daysAgo(9.5));
-  assert.deepEqual([(await domainAge("loja.art.br")).domain, (await domainAge("loja.art.br")).ageDays], ["loja.art.br", 9]);
+test("a 404 below a longer suffix is unknown, not unregistered: the .uk registry doesn't hold ox.ac.uk", async () => {
+  for (const host of ["www.ox.ac.uk", "gone.co.uk"]) {
+    const a = await domainAge(host);
+    assert.deepEqual([a.found, a.unregistered], [false, false], host);
+  }
+});
+
+test("a new domain named like a suffix keeps its date on a subdomain", async () => {
+  answers["plc.so"] = reg(daysAgo(2.5));
+  for (const host of ["plc.so", "claim.plc.so"]) assert.equal((await domainAge(host)).ageDays, 2, host);
+});
+
+test("a site on shared hosting doesn't get the age of the host; the host itself does", async () => {
+  answers["vercel.app"] = answers["uk.com"] = reg("2010-01-01T00:00:00Z");
+  for (const host of ["drainer.vercel.app", "a.drainer.vercel.app", "fresh.uk.com"]) {
+    const a = await domainAge(host);
+    assert.deepEqual([a.domain, a.found, a.unregistered], [host, false, false]);
+    assert.match(a.reason, /anyone can get a name/);
+  }
+  assert.equal((await domainAge("vercel.app")).found, true);
+});
+
+test("shared hosting on a days-old domain is new, and so is every site on it", async () => {
+  answers["vercel.app"] = reg(daysAgo(2.5));
+  const a = await domainAge("claim.vercel.app");
+  assert.deepEqual([a.domain, a.ageDays], ["vercel.app", 2]);
+});
+
+test("first.last.name: the registry's date for that name, when it has none for last.name", async () => {
+  answers["smith.name"] = {};
+  answers["david.smith.name"] = reg(daysAgo(2.5));
+  const a = await domainAge("www.david.smith.name");
+  assert.deepEqual([a.domain, a.ageDays], ["david.smith.name", 2]);
+  assert.equal((await domainAge("www.other.smith.name")).found, false);
+});
+
+test("it.com has a registry of its own", async () => {
+  answers["it.com"] = reg("1998-01-01T00:00:00Z");
+  answers["claim.it.com"] = reg(daysAgo(2.5));
+  const a = await domainAge("www.claim.it.com");
+  assert.deepEqual([a.domain, a.ageDays], ["claim.it.com", 2]);
+  assert.ok(asked.includes("https://rdap.it.com/domain/claim.it.com"));
+  assert.equal((await domainAge("gone.it.com")).unregistered, true);
 });
 
 test("a registry without dates (.de) is unknown, also for a subdomain it answers 404 for", async () => {
@@ -101,7 +135,27 @@ test("registries IANA doesn't list are asked, also while IANA is down; the rest 
   answers["pump.io"] = reg(daysAgo(50));
   assert.equal((await domainAge("pump.io")).ageDays, 50);
   assert.equal(await domainAge("example.com"), null);
+  assert.equal(await domainAge("example.com"), null);
   assert.ok(asked.includes("https://rdap.identitydigital.services/rdap/domain/pump.io"));
+  assert.equal(asked.filter((u) => u === "iana").length, 1, "IANA is left alone for a while");
+});
+
+test("IANA hanging: our own entries don't wait for it, and an old list stays in use", async (t) => {
+  const hang = () => new Promise((_, reject) => { setTimeout(() => reject(new DOMException("t", "TimeoutError")), 2000); });
+  iana = hang;
+  answers["drainer.io"] = answers["drainer.com"] = answers["drainer2.com"] = reg(daysAgo(2.5));
+  const t0 = Date.now();
+  assert.equal((await domainAge("drainer.io")).ageDays, 2);
+  assert.ok(Date.now() - t0 < 1000, "didn't wait for IANA");
+
+  resetDomainAge();
+  iana = () => Response.json({ services: [[["com"], ["https://rdap.gtld.test/v1/"]]] });
+  assert.equal((await domainAge("drainer.com")).ageDays, 2);
+  iana = hang;
+  const later = Date.now() + 25 * 3600e3;
+  t.mock.method(Date, "now", () => later);
+  assert.equal((await domainAge("drainer2.com")).ageDays, 3);
+  assert.equal(asked.filter((u) => u === "iana").length, 3, "a new list was asked for in the background");
 });
 
 test("a rate-limited registry is left alone for a while", async () => {

@@ -933,7 +933,7 @@ function addOriginReasons(origin, domain, rep, add) {
       rdapUsed = domain.found || domain.unregistered;
       if (domain.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
       else if (!domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
-      else if (!domain.found) add("DOMAIN_AGE_UNKNOWN", "info", domain.domain);
+      else if (!domain.found) add("DOMAIN_AGE_UNKNOWN", "info", domain.domain, { why: domain.reason });
       else add("DOMAIN_AGE", "info", domain.domain, { ageDays: domain.ageDays });
     }
   }
