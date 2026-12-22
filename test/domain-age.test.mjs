@@ -12,7 +12,7 @@ beforeEach(() => {
   answers = {};
   warnings = [];
   iana = () => Response.json({ services: [
-    [["com", "app"], ["https://rdap.gtld.test/v1/"]], [["uk"], ["http://plain.test/", "https://rdap.uk.test"]], [["br", "id", "in", "fr", "ua"], ["https://rdap.cc.test/"]],
+    [["com", "app"], ["https://rdap.gtld.test/v1/"]], [["uk"], ["http://plain.test/", "https://rdap.uk.test"]], [["br", "id", "in", "fr", "ua", "name"], ["https://rdap.cc.test/"]],
     [["de"], ["https://rdap.de.test/"]], [["ai"], ["https://rdap.ai.test/"]], [["old"], ["http://only-http.test/"]],
   ] });
   console.warn = (...a) => warnings.push(a.join(" "));
@@ -85,8 +85,30 @@ test("a site on shared hosting doesn't get the age of the host; the host itself 
     assert.deepEqual([a.domain, a.found, a.unregistered], [host, false, false]);
     assert.match(a.reason, /anyone can get a name/);
   }
-  assert.deepEqual(asked, []);
   assert.equal((await domainAge("vercel.app")).found, true);
+});
+
+test("shared hosting on a days-old domain is new, and so is every site on it", async () => {
+  answers["vercel.app"] = reg(daysAgo(2.5));
+  const a = await domainAge("claim.vercel.app");
+  assert.deepEqual([a.domain, a.ageDays], ["vercel.app", 2]);
+});
+
+test("first.last.name: the registry's date for that name, when it has none for last.name", async () => {
+  answers["smith.name"] = {};
+  answers["david.smith.name"] = reg(daysAgo(2.5));
+  const a = await domainAge("www.david.smith.name");
+  assert.deepEqual([a.domain, a.ageDays], ["david.smith.name", 2]);
+  assert.equal((await domainAge("www.other.smith.name")).found, false);
+});
+
+test("it.com has a registry of its own", async () => {
+  answers["it.com"] = reg("1998-01-01T00:00:00Z");
+  answers["claim.it.com"] = reg(daysAgo(2.5));
+  const a = await domainAge("www.claim.it.com");
+  assert.deepEqual([a.domain, a.ageDays], ["claim.it.com", 2]);
+  assert.ok(asked.includes("https://rdap.it.com/domain/claim.it.com"));
+  assert.equal((await domainAge("gone.it.com")).unregistered, true);
 });
 
 test("a registry without dates (.de) is unknown, also for a subdomain it answers 404 for", async () => {

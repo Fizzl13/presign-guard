@@ -25,6 +25,8 @@ const EXTRA_SERVERS = {
   us: "https://rdap.nic.us/",
   so: "https://rdap.nic.so/",
 };
+// Private suffixes whose operator runs a registry of its own, with a date for each name.
+const PRIVATE_REGISTRIES = { "it.com": "https://rdap.it.com/" };
 
 const cache = new Map();
 let servers = null;       // { byTld, expires }
@@ -80,40 +82,54 @@ async function ask(server, domain, signal) {
 
 async function lookup(domain, suffix) {
   const tld = domain.split(".").at(-1);
-  const server = await serverFor(tld);
+  const server = PRIVATE_REGISTRIES[suffix] ?? await serverFor(tld);
   if (!server) return { domain, reason: `no RDAP server for .${tld}` };
   const answer = await ask(server, domain, AbortSignal.timeout(REGISTRY_TIMEOUT_MS));
   if (answer.registered) return { domain, registered: answer.registered };
   // Below a longer suffix the names may be somebody else's: the .uk registry answers 404 for ox.ac.uk.
-  if (answer.missing && suffix === tld) return { domain, unregistered: true, reason: "HTTP 404" };
+  if (answer.missing && (suffix === tld || PRIVATE_REGISTRIES[suffix])) return { domain, unregistered: true, reason: "HTTP 404" };
   return { domain, reason: answer.missing ? `the .${tld} registry doesn't know it` : "the registry gives no registration date" };
 }
 
+// lookup(), remembered. Throws when the registry didn't answer (never cached, so the next check asks again).
+async function remembered(domain, suffix) {
+  let hit = cache.get(domain);
+  if (!hit || hit.expires < Date.now()) {
+    const value = await lookup(domain, suffix);
+    hit = { value, expires: Date.now() + (value.registered ? FOUND_TTL_MS : OTHER_TTL_MS) };
+    cache.delete(domain);
+    cache.set(domain, hit);
+    if (cache.size > 5000) cache.delete(cache.keys().next().value);
+  }
+  const { registered, unregistered = false, reason } = hit.value;
+  if (!registered) return { domain, found: false, unregistered, reason };
+  // The age now, not the age when it was looked up.
+  return { domain, found: true, ageDays: Math.max(0, Math.floor((Date.now() - registered) / DAY_MS)), registered: registered.toISOString() };
+}
+
 // host: from originHost(). { domain, found: true, ageDays, registered } | { domain, found: false, unregistered, reason }
-// | null when the registry didn't answer (never cached, so the next check asks again).
+// | null when the registry didn't answer.
 export async function domainAge(host) {
   const name = String(host).toLowerCase().replace(/\.$/, "");
   const unknown = (reason) => ({ domain: name, found: false, unregistered: false, reason });
   if (!name.includes(".") || !name.split(".").every((l) => /^[a-z0-9_-]{1,63}$/.test(l))) return unknown("not a domain name");
-  const { domain: key, publicSuffix } = parse(name, { validateHostname: false });
-  if (!key) return unknown("a public suffix");
-  // foo.vercel.app, foo.github.io, foo.uk.com: anyone gets a name there, so the age of vercel.app says nothing.
-  if (key !== name && parse(name, { validateHostname: false, allowPrivateDomains: true }).isPrivate) return unknown(`a site on ${key}, where anyone can get a name`);
-  let hit = cache.get(key);
-  if (!hit || hit.expires < Date.now()) {
-    try {
-      const value = await lookup(key, publicSuffix);
-      hit = { value, expires: Date.now() + (value.registered ? FOUND_TTL_MS : OTHER_TTL_MS) };
-      cache.delete(key);
-      cache.set(key, hit);
-      if (cache.size > 5000) cache.delete(cache.keys().next().value);
-    } catch (e) {
-      console.warn(`[rdap] .${key.split(".").at(-1)}: ${why(e)}`);
-      return null;
+  const { domain, publicSuffix } = parse(name, { validateHostname: false });
+  if (!domain) return unknown("a public suffix");
+  const site = parse(name, { validateHostname: false, allowPrivateDomains: true });
+  try {
+    if (site.domain && PRIVATE_REGISTRIES[site.publicSuffix]) return await remembered(site.domain, site.publicSuffix);
+    const age = await remembered(domain, publicSuffix);
+    // foo.vercel.app, foo.github.io, foo.uk.com: anyone gets a name there, so an old vercel.app says nothing about it.
+    // A new one does: a site is never older than its domain.
+    if (domain !== name && site.isPrivate && !age.unregistered && !(age.ageDays < NEW_DOMAIN_DAYS)) return unknown(`a site on ${domain}, where anyone can get a name`);
+    // .name is sold as first.last.name too; the registry then gives no date for last.name.
+    if (publicSuffix === "name" && !age.found && domain !== name) {
+      const personal = await remembered(name.split(".").slice(-3).join("."), publicSuffix);
+      if (personal.found) return personal;
     }
+    return age;
+  } catch (e) {
+    console.warn(`[rdap] .${publicSuffix.split(".").at(-1)}: ${why(e)}`);
+    return null;
   }
-  const { domain, registered, unregistered = false, reason } = hit.value;
-  if (!registered) return { domain, found: false, unregistered, reason };
-  // The age now, not the age when it was looked up.
-  return { domain, found: true, ageDays: Math.max(0, Math.floor((Date.now() - registered) / DAY_MS)), registered: registered.toISOString() };
 }
