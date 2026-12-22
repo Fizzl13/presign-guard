@@ -73,6 +73,8 @@ async function lookUp(chainId, address, opts) {
   for (const [what, r] of [["received", to], ["sent", from]]) if (r.status === "rejected") warn(what, r.reason);
   const dates = [to, from].filter((r) => r.status === "fulfilled" && r.value !== null).map((r) => r.value);
   const complete = to.status === "fulfilled" && from.status === "fulfilled";
+  // It sent something before the first transfer it received that is listed: its first coins came earlier, unlisted.
+  if (complete && from.value !== null && (to.value === null || to.value > from.value)) minimum = true;
   if (dates.length) return { found: true, firstSeen: Math.min(...dates), minimum: minimum || !complete, complete };
   if (!complete || narrowed) return null; // narrowed: it may have NFTs or coins from a contract
   // No transfers, yet it holds coins: they came another way (a contract, a bridge, staking), at a date nobody can tell.
@@ -110,9 +112,10 @@ export async function walletAge(address, chainId, { env = process.env, fetch: fe
   // Old on Ethereum settles it, also when this chain couldn't be asked. New or absent there says nothing about this chain.
   if (!home) return mainnet?.found && mainnet.ageDays >= CROSS_CHECK_DAYS ? mainnet : null;
   if (!mainnet) return home.found ? { ...home, minimum: true } : null; // it may be older on Ethereum
-  if (!mainnet.found) return home.found ? home : { found: false, ...((home.holdsCoins || mainnet.holdsCoins) && { holdsCoins: true }) };
-  if (home.holdsCoins) return { ...mainnet, minimum: true };
-  return !home.found || mainnet.ageDays > home.ageDays ? mainnet : home;
+  const holdsCoins = home.holdsCoins || mainnet.holdsCoins; // of unknown age
+  if (!home.found && !mainnet.found) return { found: false, ...(holdsCoins && { holdsCoins }) };
+  const older = !home.found || (mainnet.found && mainnet.ageDays > home.ageDays) ? mainnet : home;
+  return { ...older, minimum: Boolean(home.minimum || mainnet.minimum || holdsCoins) }; // what one chain leaves open, the other can't settle
 }
 
 // GET /health: on which chains the lookup works (one old wallet per chain at startup); the key is never shown.

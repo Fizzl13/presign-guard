@@ -25,16 +25,18 @@ const age = (chainId, answers) => walletAge(A, chainId, { env, fetch: fake(answe
 const pick = (r) => r && (r.found ? [r.ageDays, r.chain, r.minimum] : "none");
 
 test("the oldest of received and sent counts", async () => {
-  assert.deepEqual(pick(await age(8453, { base: { to: ago(40), from: ago(90) } })), [90, "base", false]);
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(90), from: ago(40) } })), [90, "base", false]);
+  resetWalletAge();
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(40), from: ago(90) } })), [90, "base", true], "sent first: funded earlier, unlisted");
   const [to, from] = [calls.find((c) => c[2].toAddress)[2], calls.find((c) => c[2].fromAddress)[2]];
   assert.deepEqual([to.order, to.maxCount, to.excludeZeroValue], ["asc", "0x1", true]);
   assert.deepEqual(from.category, ["external"], "a token can log a transfer from anybody");
 });
 
 test("Ethereum is asked when the wallet looks new, and the older date wins", async () => {
-  assert.deepEqual(pick(await age(8453, { base: { to: ago(1) }, eth: { from: ago(900) } })), [900, "ethereum", false]);
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(1) }, eth: { to: ago(900) } })), [900, "ethereum", false]);
   resetWalletAge();
-  assert.deepEqual(pick(await age(8453, { base: { to: ago(3) }, eth: { from: ago(2) } })), [3, "base", false]);
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(3) }, eth: { to: ago(2) } })), [3, "base", false]);
   resetWalletAge();
   assert.equal(pick(await age(8453, {})), "none");
   resetWalletAge();
@@ -66,6 +68,22 @@ test("a chain without internal transfers gives a minimum; without dates the bloc
 test("a refused category: coins and tokens only, as a minimum", async () => {
   const picky = (p) => (p.category.length > 2 ? Response.json({ error: { code: -32602, message: "category not supported" } }) : Response.json({ result: { transfers: [{ blockNum: "0x1", metadata: { blockTimestamp: ago(20) } }] } }));
   assert.deepEqual(pick(await age(8453, { base: { to: picky } })), [20, "base", true]);
+});
+
+test("what one chain leaves open stays a minimum in the combined answer", async () => {
+  assert.deepEqual(pick(await age(42161, { arb: { to: ago(0.1) }, eth: { to: ago(0.3) } })), [0.3, "ethereum", true]);
+  resetWalletAge();
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(0.5) }, eth: { to: down, from: ago(0.2) } })), [0.5, "base", true]);
+  resetWalletAge();
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(0.5) }, eth: { balance: "0x1" } })), [0.5, "base", true]);
+  resetWalletAge();
+  assert.deepEqual(pick(await age(8453, { base: { to: ago(0.5), from: ago(0.4) }, eth: { to: ago(0.3) } })), [0.5, "base", false], "both complete: red");
+});
+
+test("a wallet that sent before it received anything listed is older than that", async () => {
+  assert.deepEqual(pick(await age(1, { eth: { from: ago(0.1), balance: "0x5" } })), [0.1, "ethereum", true]);
+  resetWalletAge();
+  assert.deepEqual(pick(await age(1, { eth: { from: ago(0.4), to: ago(0.1) } })), [0.4, "ethereum", true]);
 });
 
 test("a node error isn't a refused category: unavailable, and asked again", async () => {
