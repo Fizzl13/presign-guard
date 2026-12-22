@@ -56,7 +56,9 @@ const NO_HISTORY = "0xbad0000000000000000000000000000000000013"; // never seen o
 const APPROX = "0xbad0000000000000000000000000000000000014";     // half a day, but only a minimum
 const AGE_TIMEOUT = "0xbad0000000000000000000000000000000000015"; // the lookup times out
 const OLD_ON_ETH = "0xbad0000000000000000000000000000000000016"; // new to Base, years on Ethereum
-const AGE_WALLETS = [FRESH, BRAND_NEW, NO_HISTORY, APPROX, AGE_TIMEOUT, OLD_ON_ETH];
+const COINS_ONLY = "0xbad0000000000000000000000000000000000017"; // a coin from a contract, nothing else
+const balances = {};
+const AGE_WALLETS = [COINS_ONLY, FRESH, BRAND_NEW, NO_HISTORY, APPROX, AGE_TIMEOUT, OLD_ON_ETH];
 const FAR = "9999999999";
 const MAX256 = (2n ** 256n - 1n).toString();
 const MAX160 = (2n ** 160n - 1n).toString();
@@ -86,7 +88,7 @@ function mockRdap(u) {
 // PG1 MCP: check_wallet_sanctions, shaped like the live responses.
 // The wallets of the wallet age tests: days since the first transfer per chain (the default: 600), "none", "down" or
 // "half" (what it sent can't be read: a minimum age).
-const WALLET_AGES = { [FRESH]: { base: 3 }, [BRAND_NEW]: { base: 0.2 }, [NO_HISTORY]: { base: "none" }, [APPROX]: { base: 0.5, half: true }, [AGE_TIMEOUT]: { base: "down", eth: "down" }, [OLD_ON_ETH]: { base: "none", eth: 1400 } };
+const WALLET_AGES = { [FRESH]: { base: 3 }, [BRAND_NEW]: { base: 0.2 }, [NO_HISTORY]: { base: "none" }, [COINS_ONLY]: { base: "none" }, [APPROX]: { base: 0.5, half: true }, [AGE_TIMEOUT]: { base: "down", eth: "down" }, [OLD_ON_ETH]: { base: "none", eth: 1400 } };
 const ageChains = [];
 function mockAge(u, params) {
   const a = (params.toAddress ?? params.fromAddress).toLowerCase();
@@ -242,7 +244,7 @@ before(async () => {
     if (opts?.body && /g\.alchemy\.com|publicnode\.com/.test(u)) {
       const body = JSON.parse(opts.body);
       if (body.method === "eth_simulateV1") return simAnswer(u, body);
-      if (body.method === "eth_getBalance") return Response.json({ jsonrpc: "2.0", id: 1, result: "0x0" });
+      if (body.method === "eth_getBalance") return Response.json({ jsonrpc: "2.0", id: 1, result: balances[body.params[0].toLowerCase()] ?? "0x0" });
       if (body.method === "alchemy_getAssetTransfers" && body.params[0].order === "asc") return mockAge(u, body.params[0]);
       if (body.method === "alchemy_getAssetTransfers") { historyCalls.push(body.params[0]); return historyAnswer === "down" ? new Response("{}", { status: 503 }) : Response.json({ jsonrpc: "2.0", id: 1, result: { transfers: historyAnswer.map((to) => ({ to })) } }); }
       if (u.includes("g.alchemy.com") || (Array.isArray(body) && body.every((c) => ["0x95d89b41", "0x313ce567"].includes(c.params?.[0]?.data)))) return tokenMetaAnswer(body);
@@ -295,6 +297,9 @@ test("wallet age: a spender wallet under a day old or with no history is red", a
   }
   const none = await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: NO_HISTORY, amount: "1000000" });
   assert.equal(ageReason(none, "NEW_WALLET_SPENDER").details.history, "none");
+  balances[COINS_ONLY] = "0x1";
+  const coins = ageReason(await checkAge({ type: "approval", chainId: 8453, token: TOKEN, spender: COINS_ONLY, amount: "1000000" }), "NEW_WALLET_SPENDER");
+  assert.deepEqual([coins.severity, coins.details.history], ["orange", "coins only"]);
 });
 
 test("wallet age: an old wallet is context only; a minimum age under 7 days is orange, never red", async () => {

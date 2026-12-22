@@ -45,7 +45,14 @@ test("Ethereum is asked when the wallet looks new, and the older date wins", asy
 
 test("no history is only said when it is sure", async () => {
   assert.equal(await age(1, { eth: { to: down } }), null);
-  assert.equal(await age(1, { eth: { balance: "0x5" } }), null, "coins without a transfer came from a contract or staking");
+  assert.deepEqual(await age(1, { eth: { balance: "0x5" } }), { found: false, holdsCoins: true }, "coins without a transfer came from a contract or staking");
+  resetWalletAge();
+  assert.deepEqual(await age(42161, { arb: { balance: "0x1" } }), { found: false, holdsCoins: true }, "a coin from a contract doesn't hide a new wallet");
+  resetWalletAge();
+  assert.deepEqual(await age(8453, { eth: { balance: "0x1" } }), { found: false, holdsCoins: true });
+  resetWalletAge();
+  assert.deepEqual(pick(await age(42161, { arb: { balance: "0x1" }, eth: { to: ago(2) } })), [2, "ethereum", true]);
+  resetWalletAge();
   assert.equal(pick(await age(1, {})), "none");
 });
 
@@ -59,6 +66,16 @@ test("a chain without internal transfers gives a minimum; without dates the bloc
 test("a refused category: coins and tokens only, as a minimum", async () => {
   const picky = (p) => (p.category.length > 2 ? Response.json({ error: { code: -32602, message: "category not supported" } }) : Response.json({ result: { transfers: [{ blockNum: "0x1", metadata: { blockTimestamp: ago(20) } }] } }));
   assert.deepEqual(pick(await age(8453, { base: { to: picky } })), [20, "base", true]);
+});
+
+test("a node error isn't a refused category: unavailable, and asked again", async () => {
+  const hiccup = () => Response.json({ error: { code: -32000, message: "Request timed out. Client should retry." } });
+  assert.equal(await age(1, { eth: { to: hiccup } }), null);
+  assert.deepEqual(pick(await age(1, { eth: { to: hiccup, from: ago(2) } })), [2, "ethereum", true]);
+  assert.deepEqual(pick(await age(1, { eth: { to: ago(900), from: ago(2) } })), [900, "ethereum", false], "neither answer was kept");
+  resetWalletAge();
+  const picky = (p) => (p.category.length > 2 ? Response.json({ error: { code: -32602, message: "category not supported" } }) : Response.json({ result: { transfers: [] } }));
+  assert.equal(await age(1, { eth: { to: picky } }), null, "an NFT-only wallet would look empty");
 });
 
 test("a chain the key isn't enabled for is left alone for an hour; old on Ethereum still counts", async () => {

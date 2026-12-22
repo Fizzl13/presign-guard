@@ -1640,7 +1640,7 @@ async function analyzeAny(req) {
       else add(g.unlimited ? "UNLIMITED_APPROVAL_TO_EOA" : "APPROVAL_TO_EOA", g.unlimited ? "red" : "orange", g.spender);
       const age = walletAges.get(g.spender);
       if (!age) add("WALLET_AGE_UNAVAILABLE", "info", g.spender);
-      else if (!age.found) add("NEW_WALLET_SPENDER", "red", g.spender, { ageDays: null, firstSeen: null, history: "none" });
+      else if (!age.found) add("NEW_WALLET_SPENDER", age.holdsCoins ? "orange" : "red", g.spender, { ageDays: null, firstSeen: null, history: age.holdsCoins ? "coins only" : "none" });
       else {
         const seen = { ageDays: age.ageDays, firstSeen: age.firstSeen, chain: age.chain, ...(age.minimum ? { minimum: true } : {}) };
         // A minimum age under the threshold can't tell new from old: orange, never red.

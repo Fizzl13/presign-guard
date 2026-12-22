@@ -25,7 +25,7 @@ const refused = new Map(); // chain id -> until when it isn't asked
 export function resetWalletAge() { cache.clear(); refused.clear(); }
 
 const enabled = (env) => Boolean(env.ALCHEMY_API_KEY) && env.WALLET_AGE !== "off";
-class RpcError extends Error {}
+class CategoryError extends Error {}
 
 async function rpc(chainId, method, params, { env, fetchImpl, timeoutMs = TIMEOUT_MS }) {
   const res = await (fetchImpl ?? globalThis.fetch)(`https://${NETS[chainId]}.g.alchemy.com/v2/${env.ALCHEMY_API_KEY}`, {
@@ -38,7 +38,7 @@ async function rpc(chainId, method, params, { env, fetchImpl, timeoutMs = TIMEOU
   if (res.status === 401 || res.status === 403) refused.set(chainId, Date.now() + REFUSED_PAUSE_MS);
   if (!res.ok || answer?.error) {
     const message = answer?.error?.message ?? `HTTP ${res.status}`;
-    throw res.status === 400 || (res.ok && answer?.error) ? new RpcError(message) : new Error(message);
+    throw answer?.error?.code === -32602 || /categor/i.test(message) ? new CategoryError(message) : new Error(message);
   }
   return answer?.result;
 }
@@ -57,15 +57,16 @@ async function oldest(chainId, filter, opts) {
   return seconds * 1000;
 }
 
-// { found: true, firstSeen (ms), minimum } | { found: false } | null (the lookup did not finish: never "no history").
+// { found: true, firstSeen (ms), minimum } | { found: false } | { found: false, holdsCoins: true } (never sent anything,
+// and its coins came without a listed transfer) | null (the lookup did not finish: never "no history").
 async function lookUp(chainId, address, opts) {
   const warn = (what, e) => (opts.log ?? console).warn?.(`[wallet-age] chain ${chainId} ${what}: ${String(e?.message ?? e).split(opts.env.ALCHEMY_API_KEY).join("…").slice(0, 160)}`);
-  let minimum = !INTERNAL.has(chainId);
+  let minimum = !INTERNAL.has(chainId), narrowed = false;
   const all = ["external", ...(minimum ? [] : ["internal"]), "erc20", "erc721", "erc1155"];
   const received = (category) => oldest(chainId, { toAddress: address, category, excludeZeroValue: true }, opts);
   const [to, from] = await Promise.allSettled([
     // A network that refuses a category still answers for coins and tokens.
-    received(all).catch((e) => { if (!(e instanceof RpcError)) throw e; warn("all categories", e); minimum = true; return received(["external", "erc20"]); }),
+    received(all).catch((e) => { if (!(e instanceof CategoryError)) throw e; warn("all categories", e); minimum = narrowed = true; return received(["external", "erc20"]); }),
     // Only its own transactions: anyone can make a token log a transfer "from" somebody else.
     oldest(chainId, { fromAddress: address, category: ["external"], excludeZeroValue: false }, opts),
   ]);
@@ -73,9 +74,9 @@ async function lookUp(chainId, address, opts) {
   const dates = [to, from].filter((r) => r.status === "fulfilled" && r.value !== null).map((r) => r.value);
   const complete = to.status === "fulfilled" && from.status === "fulfilled";
   if (dates.length) return { found: true, firstSeen: Math.min(...dates), minimum: minimum || !complete, complete };
-  if (!complete) return null;
+  if (!complete || narrowed) return null; // narrowed: it may have NFTs or coins from a contract
   // No transfers, yet it holds coins: they came another way (a contract, a bridge, staking), at a date nobody can tell.
-  try { return BigInt(await rpc(chainId, "eth_getBalance", [address, "latest"], opts)) > 0n ? null : { found: false }; } catch (e) { warn("balance", e); return null; }
+  try { return BigInt(await rpc(chainId, "eth_getBalance", [address, "latest"], opts)) > 0n ? { found: false, holdsCoins: true } : { found: false }; } catch (e) { warn("balance", e); return null; }
 }
 
 async function chainAge(chainId, address, opts) {
@@ -98,7 +99,8 @@ async function chainAge(chainId, address, opts) {
 }
 
 // { found: true, ageDays, firstSeen, chain, minimum } (minimum: the wallet can be older, never younger),
-// { found: false } for a wallet without any history, or null when it couldn't be looked up.
+// { found: false } for a wallet without any history (holdsCoins: true when it does hold coins, of unknown age), or null
+// when it couldn't be looked up.
 export async function walletAge(address, chainId, { env = process.env, fetch: fetchImpl, log } = {}) {
   if (!enabled(env)) return null;
   const opts = { env, fetchImpl, log };
@@ -108,7 +110,8 @@ export async function walletAge(address, chainId, { env = process.env, fetch: fe
   // Old on Ethereum settles it, also when this chain couldn't be asked. New or absent there says nothing about this chain.
   if (!home) return mainnet?.found && mainnet.ageDays >= CROSS_CHECK_DAYS ? mainnet : null;
   if (!mainnet) return home.found ? { ...home, minimum: true } : null; // it may be older on Ethereum
-  if (!mainnet.found) return home;
+  if (!mainnet.found) return home.found ? home : { found: false, ...((home.holdsCoins || mainnet.holdsCoins) && { holdsCoins: true }) };
+  if (home.holdsCoins) return { ...mainnet, minimum: true };
   return !home.found || mainnet.ageDays > home.ageDays ? mainnet : home;
 }
 
