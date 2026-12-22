@@ -100,7 +100,7 @@
   .asks p { margin: 0; color: var(--soft); font-size: 16px; }
   .asks code { display: block; margin-top: 6px; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
   .asks .price { text-align: right; font: 600 21px/1.2 var(--head); color: var(--mint); font-variant-numeric: tabular-nums; }
-  .asks .price small { display: block; font: 400 13px/1.35 var(--body); color: var(--soft); }
+  .asks .price small { display: block; max-width: 96px; margin-left: auto; font: 400 13px/1.35 var(--body); color: var(--soft); }
   @media (max-width: 760px) {
     .asks li { grid-template-columns: minmax(0, 1fr) auto; }
     .asks p { grid-column: 1 / -1; grid-row: 2; }
@@ -288,7 +288,7 @@
    "name": "How do I check a token before an agent buys it?",
    "acceptedAnswer": {
     "@type": "Answer",
-    "text": "GET https://presign-guard.fizzl.eu/v1/token?chain=base&address=<token> gives a grade with reasons (honeypot and rug-pull signs, look-alike tokens, mint and freeze authority, liquidity) and market data for $0.01. It works for tokens on Base, Solana and Algorand."
+    "text": "GET https://presign-guard.fizzl.eu/v1/token?chain=base&address=<token> gives a grade with reasons (honeypot and rug-pull signs, look-alike tokens, mint and freeze authority, liquidity) and market data for $0.01. It works for tokens on Solana, Base, Ethereum, the XRP Ledger, Algorand and more."
    }
   },
   {
@@ -376,7 +376,7 @@
       <li id="approvals-card"><h3>Who can still take my tokens?</h3><p>Every open approval of a wallet, who the spender is, and which ones to revoke. Base, Ethereum and more, and Solana's token delegations.<code>GET /v1/approvals?chain=base&amp;address=…</code></p><span class="price">$0.02</span></li>
       <li id="credits-card"><h3>Checking often?</h3><p>Prepaid checks are 20% off for 100 and 30% off for 1,000, valid a year. Send the key in the x-credit-key header. <a href="/v1/credits">Prices and costs</a>.<code>GET /v1/credits/100</code></p><span class="price">$0.80<small>or $7.00</small></span></li>
     </ul>
-    <p class="fine">Free, the light only, 10 calls an hour: <code>POST /v1/check/quick</code>, <code>POST /v1/injection/quick</code> and <code>GET /v1/token/quick</code>.</p>
+    <p class="fine">Free, the light only, 10 calls an hour in total: <code>POST /v1/check/quick</code>, <code>POST /v1/injection/quick</code> and <code>GET /v1/token/quick</code>.</p>
     <p class="fine">Paid in USDC on Base, Solana, Monad, Polygon, Arbitrum, Avalanche, Celo, Algorand, Stellar or NEAR, in RLUSD or XRP on the XRP Ledger, in USD₮0 on X Layer, or over MPP.</p>
   </section>
 
@@ -384,7 +384,7 @@
     <h2 id="chainsTitle">What turns the light red</h2>
     <p class="intro">Every chain has its own way to lose a wallet. Open one to see what is read there.</p>
     <div class="chains">
-      <details class="chain"><summary><b>EVM chains</b><span>Approvals with no limit, permits to a stranger's wallet, honeypots, fake look-alike tokens.</span></summary><p>Approvals, raw transactions and EIP-712 signatures: Permit, Permit2, Seaport and x402 payments (EIP-3009). It checks who gets access and the token itself: honeypots, fake look-alikes and high taxes. For a Uniswap v4 swap or position it reads what the pool's hook may do: keep part of the swap, set the fee, block a withdrawal, or be replaced by its owner. <code>type: "transaction"</code>, <code>"approval"</code> or <code>"signature"</code>.</p></details>
+      <details class="chain"><summary><b>EVM chains</b><span>An approval or permit to a stranger's wallet, honeypots, fake look-alike tokens.</span></summary><p>Approvals, raw transactions and EIP-712 signatures: Permit, Permit2, Seaport and x402 payments (EIP-3009). It checks who gets access and the token itself: honeypots, fake look-alikes and high taxes. For a Uniswap v4 swap or position it reads what the pool's hook may do: keep part of the swap, set the fee, block a withdrawal, or be replaced by its owner. <code>type: "transaction"</code>, <code>"approval"</code> or <code>"signature"</code>.</p></details>
       <details class="chain" id="solana-card"><summary><b>Solana</b><span>Decoded, then simulated.</span></summary><p><code>type: "solana"</code>: the transaction is decoded and simulated, so the verdict is about what it does and not what it says. <a href="https://fizzl.eu/agents/solana/">Solana agents</a>.</p></details>
       <details class="chain"><summary><b>XRP Ledger</b><span>A new regular key, fake RLUSD, another account paying for you.</span></summary><p><code>type: "xrpl"</code>: a new regular key, fake RLUSD or letting another account pay for you is red, issuing a credential to someone else orange. Every transaction inside a Batch is checked.</p></details>
       <details class="chain"><summary><b>Algorand</b><span>A rekey, a close to someone else, fake USDC.</span></summary><p><code>type: "algorand"</code>: a rekey, a close to someone else or fake USDC is red. The transaction is simulated.</p></details>
@@ -441,7 +441,7 @@
     <details><summary>How do I check a transaction before an AI agent signs it?</summary><p>Send it to presign-guard: POST https://presign-guard.fizzl.eu/v1/check with the transaction, approval, typed-data signature or message. For $0.01 it answers green, orange or red with reason codes: known drainers, sanctioned addresses, unlimited approvals, look-alike tokens and a simulation of what the transaction does. On red, don't sign. Errors are never charged.</p></details>
     <details><summary>Which chains does presign-guard support?</summary><p>EVM chains (Ethereum, Optimism, BNB Chain, Polygon, Base, Arbitrum, Robinhood Chain, Avalanche, X Layer and Monad), Incentiv (smart-account user operations and signed transactions for its x402 schemes), Solana, the XRP Ledger, Algorand, Stellar and NEAR (transactions and NEAR Intents messages). Paid calls accept USDC on Base, Solana, Monad, Polygon, Arbitrum, Avalanche, Celo, Algorand, Stellar or NEAR, RLUSD or XRP on the XRP Ledger, USD₮0 on X Layer, $AFUEL on Solana (25% off), or MPP.</p></details>
     <details><summary>Is there an API to screen a wallet against the OFAC sanctions list?</summary><p>Yes: GET https://presign-guard.fizzl.eu/v1/screen?address=&lt;address&gt; screens any chain's address against the US Treasury's OFAC SDN list for $0.01, plus theft and phishing reports for EVM addresses. The whole list is free open data at GET https://presign-guard.fizzl.eu/v1/sanctions, refreshed from the Treasury every 6 hours.</p></details>
-    <details><summary>How do I check a token before an agent buys it?</summary><p>GET https://presign-guard.fizzl.eu/v1/token?chain=base&amp;address=&lt;token&gt; gives a grade with reasons (honeypot and rug-pull signs, look-alike tokens, mint and freeze authority, liquidity) and market data for $0.01. It works for tokens on Base, Solana and Algorand.</p></details>
+    <details><summary>How do I check a token before an agent buys it?</summary><p>GET https://presign-guard.fizzl.eu/v1/token?chain=base&amp;address=&lt;token&gt; gives a grade with reasons (honeypot and rug-pull signs, look-alike tokens, mint and freeze authority, liquidity) and market data for $0.01. It works for tokens on Solana, Base, Ethereum, the XRP Ledger, Algorand and more.</p></details>
     <details><summary>Can an AI agent use presign-guard without an account or API key?</summary><p>Yes. Each paid call is paid per use over x402 or MPP, with no account. The MCP server at https://presign-guard.fizzl.eu/mcp has free tools (presign_quick_check and token_quick_verdict) to try first, and the Fizzl Agent Wallet runs a presign-guard check on every signature it makes.</p></details>
     <details><summary>How do I add presign-guard to Claude or Cursor?</summary><p>Add the remote MCP server https://presign-guard.fizzl.eu/mcp. In Claude Code: claude mcp add --transport http presign-guard https://presign-guard.fizzl.eu/mcp. Agent skills: npx skills add Fizzl13/presign-guard, or in Claude Code /plugin marketplace add Fizzl13/x402-doctor and then /plugin install presign-guard@fizzl.</p></details>
   </div>
@@ -534,7 +534,7 @@
     light(seen[name]);
   };
   async function quick() {
-    if (isOff($('free'))) return;
+    if (paying || isOff($('free'))) return;
     let body;
     try { body = JSON.stringify(JSON.parse($('body').value)); } catch { return status('The request is not valid JSON.', true); }
     const name = preset, id = ++asked;
@@ -552,19 +552,20 @@
     if (id !== asked) return;
     idle();
     light(out.verdict);
-    if (out.error) status(out.error, true);
+    if (out.error) { status(out.error, true); $('verdict').textContent = 'No light'; $('advice').textContent = out.error; }
   }
   for (const b of document.querySelectorAll('#presets button')) {
     b.addEventListener('click', () => {
       if (isOff(b)) return;
       show(b.dataset.preset);
-      if (!seen[b.dataset.preset]) quick();
-      // On a phone the light can sit below the screen.
-      if ($('result').getBoundingClientRect().bottom > innerHeight) $('result').scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      // On a phone the light can sit below the screen; an error text can make it taller.
+      const inView = () => { if ($('result').getBoundingClientRect().bottom > innerHeight) $('result').scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); };
+      inView();
+      if (!seen[b.dataset.preset]) quick().then(inView);
     });
   }
   // An edited request is no longer the example: its light goes out.
-  const edited = () => { preset = null; asked += 1; idle(); status(''); light(null); $('what').textContent = 'Your own request.'; document.querySelectorAll('#presets button').forEach((x) => { x.classList.remove('active'); x.setAttribute('aria-pressed', false); }); };
+  const edited = () => { if (paying) return; preset = null; asked += 1; idle(); status(''); light(null); $('what').textContent = 'Your own request.'; document.querySelectorAll('#presets button').forEach((x) => { x.classList.remove('active'); x.setAttribute('aria-pressed', false); }); };
   $('body').addEventListener('input', edited);
   // A text check and a signature check are different questions: the light of one is not the light of the other.
   $('route').addEventListener('change', () => { priceTag(); if (isText() !== wasText) edited(); wasText = isText(); });
@@ -575,8 +576,17 @@
   const usd = (units) => `$${(Number(units) / 1e6).toFixed(2)}`;
   const BASE = 'eip155:8453';
 
+  // Nothing here may wait forever: the desk is locked meanwhile. An answer that comes too late is not used, so a
+  // signature given after the time limit is never sent.
+  const within = (promise, seconds, message) => {
+    let timer;
+    return Promise.race([promise, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error(message)), seconds * 1000); })]).finally(() => clearTimeout(timer));
+  };
+  const WALLET_WAIT = 'Your wallet did not answer. Open it, close the old request and try again. Nothing was paid.';
+
   async function requirement(route, body) {
-    const res = await fetch(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const res = await within(fetch(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }), 30, 'The service did not answer within 30 seconds. Nothing was paid.');
+    if (res.status >= 500) throw new Error(`The service did not answer (HTTP ${res.status}). Try again in a minute. Nothing was paid.`);
     if (res.status !== 402) return null;
     const data = await res.json().catch(() => ({}));
     return (data.accepts || []).find((a) => a.network === BASE) || null;
@@ -620,29 +630,30 @@
       $('payTo').textContent = `${need.payTo.slice(0, 6)}…${need.payTo.slice(-4)}`;
 
       status('Connecting your wallet…');
-      const [{ createWalletClient, custom }, { base }, { wrapFetchWithPayment, x402Client }, { ExactEvmScheme }] = await Promise.all([
+      const [{ createWalletClient, custom }, { base }, { wrapFetchWithPayment, x402Client }, { ExactEvmScheme }] = await within(Promise.all([
         import('https://esm.sh/viem@2.31.7'),
         import('https://esm.sh/viem@2.31.7/chains'),
         import('https://esm.sh/@x402/fetch@2.26.0'),
         import('https://esm.sh/@x402/evm@2.26.0'),
-      ]);
-      const [account] = await window.ethereum.request({ method: 'eth_requestAccounts' });
+      ]), 45, 'The payment code did not load. Try again. Nothing was paid.');
+      const [account] = await within(window.ethereum.request({ method: 'eth_requestAccounts' }), 120, WALLET_WAIT);
       if (!account) throw new Error('No wallet account selected.');
-      await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x2105' }] });
+      await within(window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x2105' }] }), 120, WALLET_WAIT);
 
       const data = '0x70a08231' + account.toLowerCase().slice(2).padStart(64, '0');
-      const balance = BigInt(await window.ethereum.request({ method: 'eth_call', params: [{ to: need.asset, data }, 'latest'] }));
+      const balance = BigInt(await within(window.ethereum.request({ method: 'eth_call', params: [{ to: need.asset, data }, 'latest'] }), 30, WALLET_WAIT));
       if (balance < BigInt(need.amount)) throw new Error(`This costs ${price} in USDC on Base, and this wallet has ${usd(balance)}. Nothing was paid.`);
 
       const wallet = createWalletClient({ account, chain: base, transport: custom(window.ethereum) });
       const client = new x402Client();
-      client.register('eip155:*', new ExactEvmScheme({ address: account, signTypedData: async (td) => { const s = await wallet.signTypedData(td); signed = true; return s; } }));
+      client.register('eip155:*', new ExactEvmScheme({ address: account, signTypedData: async (td) => { const s = await within(wallet.signTypedData(td), 180, WALLET_WAIT); signed = true; return s; } }));
       const payFetch = wrapFetchWithPayment(fetch, client);
 
       status(`Sign the ${price} payment in your wallet…`);
       const res = await payFetch(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(out.message || out.error || `HTTP ${res.status}`);
+      const out = (await res.json().catch(() => null)) || {};
+      if (!res.ok && (out.message || out.error)) throw new Error(out.message || out.error);
+      if (!res.ok || !out.verdict) throw new Error(signed ? `You signed, but the answer did not arrive (HTTP ${res.status}). Look in your wallet before you pay again.` : `The service did not answer (HTTP ${res.status}). Nothing was paid.`);
 
       status(`Paid ${price}.`);
       light(out.verdict);
