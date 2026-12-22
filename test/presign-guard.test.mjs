@@ -1006,6 +1006,7 @@ test("PG1 and the registries down: the check still answers, the gap is info, not
 });
 
 test("origin: a 3-day-old domain is orange; an old one is context", async () => {
+  resetDomainAge(); // the test above left IANA alone for a minute
   const fresh = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", origin: "https://claim-usdc-drop.xyz/connect?ref=1" });
   assert.equal(fresh.body.verdict, "orange");
   const hit = fresh.body.reasons.find((x) => x.code === "NEW_DOMAIN");
