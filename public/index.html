@@ -20,7 +20,7 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 128 128%22%3E%3Crect width=%22128%22 height=%22128%22 rx=%2228%22 fill=%22%23020708%22/%3E%3Cpath d=%22M78 30 A22 22 0 0 0 52 52 V104%22 fill=%22none%22 stroke=%22%23f4f8f7%22 stroke-width=%2216%22 stroke-linecap=%22round%22/%3E%3Cpath d=%22M36 68 H72%22 stroke=%22%23f4f8f7%22 stroke-width=%2216%22 stroke-linecap=%22round%22/%3E%3Cg fill=%22%2361f5c3%22%3E%3Ccircle cx=%2292%22 cy=%2272%22 r=%228%22/%3E%3Ccircle cx=%22100%22 cy=%2252%22 r=%225%22/%3E%3Ccircle cx=%22104%22 cy=%2238%22 r=%223%22/%3E%3C/g%3E%3C/svg%3E">
 <meta name="theme-color" content="#020708">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="A green, orange or red verdict before an AI agent signs a transaction, approval or signature, token included. $0.01 per check via x402 on ten networks.">
+<meta name="description" content="A green, orange or red verdict before an AI agent signs a transaction, approval or signature, token included. $0.01 per check via x402 on twelve networks.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
@@ -80,7 +80,7 @@
 
   .btn, button { font: 600 16px/1.3 var(--body); background: var(--mint); color: var(--ink); border: 0; border-radius: 999px; padding: 14px 24px; cursor: pointer; text-decoration: none; display: inline-block; }
   .btn:hover, button:hover { background: #8bf9d5; }
-  button:disabled { opacity: .5; cursor: default; }
+  button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; }
   .btn.ghost, button.ghost { background: none; color: var(--mint); border: 1px solid var(--mint-line); padding: 13px 23px; }
   .btn.ghost:hover, button.ghost:hover { background: var(--mint-soft); }
   .go { font-weight: 500; text-decoration: none; }
@@ -104,7 +104,6 @@
   @media (max-width: 760px) {
     .asks li { grid-template-columns: minmax(0, 1fr) auto; }
     .asks p { grid-column: 1 / -1; grid-row: 2; }
-    .asks p code { display: none; }
   }
   .fine { color: var(--soft); font-size: 15px; margin: 18px 0 0; max-width: 78ch; }
 
@@ -179,7 +178,7 @@
   .presets button:hover { color: var(--text); border-color: var(--mint-line); background: var(--ink-3); }
   .presets button.active { color: var(--text); border-color: var(--mint); }
   .what { margin: 16px 0 0; color: var(--soft); font-size: 16px; min-height: 4.8em; }
-  .light { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 16px; align-items: center; margin: 14px 0 18px; padding: 16px 0; border-block: 1px solid var(--line); min-height: 92px; }
+  .light { scroll-margin-bottom: 28px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 16px; align-items: center; margin: 14px 0 18px; padding: 16px 0; border-block: 1px solid var(--line); min-height: 92px; }
   .lamp { width: 52px; height: 52px; border-radius: 50%; background: var(--lamp); border: 2px solid rgba(244,248,247,.2); transition: background .25s, box-shadow .25s; }
   .desk:not([data-v=""]) .lamp { border-color: transparent; box-shadow: 0 0 44px var(--lamp); }
   .desk.busy .lamp { animation: wait .7s ease-in-out infinite alternate; }
@@ -367,16 +366,17 @@
   </div>
 
   <section id="asks" aria-labelledby="asksTitle">
-    <h2 id="asksTitle">Five questions your agent can ask</h2>
+    <h2 id="asksTitle">What your agent can ask</h2>
     <p class="intro">Errors are never charged: a bad request or an outage cancels the payment and never returns a guessed verdict.</p>
     <ul class="asks">
-      <li id="check-card"><h3>Is this safe to sign?</h3><p>A transaction, an approval or a signature. Who gets access, to how much, and what happens when it runs: known drainers, sanctioned addresses, approvals with no limit, fake tokens.<code>POST /v1/check</code></p><span class="price">$0.01</span></li>
-      <li id="token-card"><h3>Is this token a trap?</h3><p>A grade from SAFE to AVOID before your agent buys or accepts it: active mint or freeze authority, unlocked liquidity, a few big holders, and market data.<code>GET /v1/token?chain=solana&amp;address=…</code></p><span class="price">$0.01</span></li>
+      <li id="check-card"><h3>Is this safe to sign?</h3><p>A transaction, an approval or a signature. Who gets access, to how much, and what happens when it runs: known drainers, sanctioned addresses, approvals with no limit, fake tokens.<code>POST /v1/check</code></p><span class="price">$0.01<small>$0.03 explained in plain words</small></span></li>
+      <li id="token-card"><h3>Is this token a trap?</h3><p>A grade from SAFE to AVOID before your agent buys or accepts it: active mint or freeze authority, unlocked liquidity, a few big holders, and market data. On Solana, Base, Ethereum, the XRP Ledger, Algorand and more.<code>GET /v1/token?chain=solana&amp;address=…</code></p><span class="price">$0.01</span></li>
       <li id="screen-card"><h3>Is this wallet sanctioned?</h3><p>Any chain's address against the OFAC list, synced from the US Treasury, plus theft and phishing reports for EVM. Before paying someone, or accepting their money.<code>GET /v1/screen?address=…</code></p><span class="price">$0.01</span></li>
       <li id="injection-card"><h3>Is this text tricking my agent?</h3><p>A web page, email, tool result or another agent's message that tries to make it pay, hand over keys or ignore its instructions. Judged by TypeSafe Jev; hidden characters are caught too.<code>POST /v1/injection</code></p><span class="price">$0.01</span></li>
       <li id="approvals-card"><h3>Who can still take my tokens?</h3><p>Every open approval of a wallet, who the spender is, and which ones to revoke. Base, Ethereum and more, and Solana's token delegations.<code>GET /v1/approvals?chain=base&amp;address=…</code></p><span class="price">$0.02</span></li>
       <li id="credits-card"><h3>Checking often?</h3><p>Prepaid checks are 20% off for 100 and 30% off for 1,000, valid a year. Send the key in the x-credit-key header. <a href="/v1/credits">Prices and costs</a>.<code>GET /v1/credits/100</code></p><span class="price">$0.80<small>or $7.00</small></span></li>
     </ul>
+    <p class="fine">Free, the light only, 10 calls an hour: <code>POST /v1/check/quick</code>, <code>POST /v1/injection/quick</code> and <code>GET /v1/token/quick</code>.</p>
     <p class="fine">Paid in USDC on Base, Solana, Monad, Polygon, Arbitrum, Avalanche, Celo, Algorand, Stellar or NEAR, in RLUSD or XRP on the XRP Ledger, in USD₮0 on X Layer, or over MPP.</p>
   </section>
 
@@ -384,7 +384,7 @@
     <h2 id="chainsTitle">What turns the light red</h2>
     <p class="intro">Every chain has its own way to lose a wallet. Open one to see what is read there.</p>
     <div class="chains">
-      <details class="chain"><summary><b>EVM chains</b><span>Approvals and permits to strangers, honeypots, fake look-alike tokens.</span></summary><p>Approvals, raw transactions and EIP-712 signatures: Permit, Permit2, Seaport and x402 payments (EIP-3009). It checks who gets access and the token itself: honeypots, fake look-alikes and high taxes. For a Uniswap v4 swap or position it reads what the pool's hook may do: keep part of the swap, set the fee, block a withdrawal, or be replaced by its owner. <code>type: "transaction"</code>, <code>"approval"</code> or <code>"signature"</code>.</p></details>
+      <details class="chain"><summary><b>EVM chains</b><span>Approvals with no limit, permits to a stranger's wallet, honeypots, fake look-alike tokens.</span></summary><p>Approvals, raw transactions and EIP-712 signatures: Permit, Permit2, Seaport and x402 payments (EIP-3009). It checks who gets access and the token itself: honeypots, fake look-alikes and high taxes. For a Uniswap v4 swap or position it reads what the pool's hook may do: keep part of the swap, set the fee, block a withdrawal, or be replaced by its owner. <code>type: "transaction"</code>, <code>"approval"</code> or <code>"signature"</code>.</p></details>
       <details class="chain" id="solana-card"><summary><b>Solana</b><span>Decoded, then simulated.</span></summary><p><code>type: "solana"</code>: the transaction is decoded and simulated, so the verdict is about what it does and not what it says. <a href="https://fizzl.eu/agents/solana/">Solana agents</a>.</p></details>
       <details class="chain"><summary><b>XRP Ledger</b><span>A new regular key, fake RLUSD, another account paying for you.</span></summary><p><code>type: "xrpl"</code>: a new regular key, fake RLUSD or letting another account pay for you is red, issuing a credential to someone else orange. Every transaction inside a Batch is checked.</p></details>
       <details class="chain"><summary><b>Algorand</b><span>A rekey, a close to someone else, fake USDC.</span></summary><p><code>type: "algorand"</code>: a rekey, a close to someone else or fake USDC is red. The transaction is simulated.</p></details>
@@ -432,7 +432,7 @@
       <div class="cmd"><b>Agent skill</b><code>npx skills add Fizzl13/presign-guard</code><button type="button" data-copy>Copy</button></div>
       <div class="cmd"><b>A viem wallet</b><code>npm install presign-guard-wallet</code><button type="button" data-copy>Copy</button></div>
     </div>
-    <p class="fine"><a href="https://www.npmjs.com/package/presign-guard-wallet">presign-guard-wallet</a> checks every transaction and signature of a viem wallet before it goes out. Over plain HTTP, <code>POST /v1/check</code> answers 402 with the price; the agent pays and gets the verdict in the same request.</p>
+    <p class="fine"><a href="https://www.npmjs.com/package/presign-guard-wallet">presign-guard-wallet</a> checks every transaction and signature of a viem wallet before it goes out, at $0.01 a check. Over plain HTTP, <code>POST /v1/check</code> answers 402 with the price; the agent pays and gets the verdict in the same request.</p>
   </section>
 
   <section aria-labelledby="faqTitle">
@@ -515,46 +515,59 @@
   const priceTag = () => { $('pay').textContent = `Reasons, ${$('route').value === '/v1/check/explain' ? '$0.03' : '$0.01'}`; };
   // An example's verdict is asked once per visit; the free checks are 10 an hour.
   const seen = {};
-  let preset = null, asked = 0;
+  let preset = null, asked = 0, paying = false, wasText = false;
+  // Buttons are marked, not disabled: a disabled button drops the keyboard's place on the page.
+  const off = (el, on) => { el.setAttribute('aria-disabled', on); };
+  const isOff = (el) => el.getAttribute('aria-disabled') === 'true';
+  const idle = () => { $('desk').classList.remove('busy'); off($('free'), false); };
   const show = (name) => {
     preset = name;
     document.querySelectorAll('#presets button').forEach((x) => { const on = x.dataset.preset === name; x.classList.toggle('active', on); x.setAttribute('aria-pressed', on); });
     $('body').value = JSON.stringify(PRESETS[name](), null, 2);
     $('what').textContent = WHAT[name];
     $('route').value = name === 'trap' ? '/v1/injection' : '/v1/check';
+    wasText = isText();
     priceTag();
     asked += 1;
-    $('desk').classList.remove('busy'); $('free').disabled = false;
+    idle();
     status('');
     light(seen[name]);
   };
   async function quick() {
+    if (isOff($('free'))) return;
     let body;
     try { body = JSON.stringify(JSON.parse($('body').value)); } catch { return status('The request is not valid JSON.', true); }
     const name = preset, id = ++asked;
     light(null);
     $('verdict').textContent = 'Checking…'; $('advice').textContent = '';
-    $('desk').classList.add('busy'); $('free').disabled = true;
+    $('desk').classList.add('busy'); off($('free'), true);
     status('');
     let out;
     try {
       const res = await fetch(isText() ? '/v1/injection/quick' : '/v1/check/quick', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(30000) });
-      out = await res.json();
-      if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+      out = await res.json().catch((err) => { if (err.name === 'TimeoutError') throw err; return {}; });
+      if (!res.ok || !out.verdict) throw new Error(out.error || `The check did not answer (HTTP ${res.status}). Try again in a minute.`);
       if (name) seen[name] = out.verdict;
-    } catch (err) { out = { error: err.name === 'TimeoutError' ? 'No answer within 30 seconds. Try again.' : err.message }; }
+    } catch (err) { out = { error: err.name === 'TimeoutError' ? 'No answer within 30 seconds. Try again.' : err instanceof TypeError ? 'No connection to the check. Try again in a moment.' : err.message }; }
     if (id !== asked) return;
-    $('desk').classList.remove('busy'); $('free').disabled = false;
+    idle();
     light(out.verdict);
     if (out.error) status(out.error, true);
   }
   for (const b of document.querySelectorAll('#presets button')) {
-    b.addEventListener('click', () => { show(b.dataset.preset); if (!seen[b.dataset.preset]) quick(); });
+    b.addEventListener('click', () => {
+      if (isOff(b)) return;
+      show(b.dataset.preset);
+      if (!seen[b.dataset.preset]) quick();
+      // On a phone the light can sit below the screen.
+      if ($('result').getBoundingClientRect().bottom > innerHeight) $('result').scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    });
   }
   // An edited request is no longer the example: its light goes out.
-  const edited = () => { preset = null; asked += 1; $('desk').classList.remove('busy'); $('free').disabled = false; light(null); $('what').textContent = 'Your own request.'; document.querySelectorAll('#presets button').forEach((x) => { x.classList.remove('active'); x.setAttribute('aria-pressed', false); }); };
+  const edited = () => { preset = null; asked += 1; idle(); status(''); light(null); $('what').textContent = 'Your own request.'; document.querySelectorAll('#presets button').forEach((x) => { x.classList.remove('active'); x.setAttribute('aria-pressed', false); }); };
   $('body').addEventListener('input', edited);
-  $('route').addEventListener('change', () => { priceTag(); if (isText() !== (preset === 'trap')) edited(); });
+  // A text check and a signature check are different questions: the light of one is not the light of the other.
+  $('route').addEventListener('change', () => { priceTag(); if (isText() !== wasText) edited(); wasText = isText(); });
   $('free').addEventListener('click', quick);
 
   const status = (text, error = false) => { $('status').textContent = text; $('status').className = error ? 'status error' : 'status'; };
@@ -569,22 +582,36 @@
     return (data.accepts || []).find((a) => a.network === BASE) || null;
   }
 
-  function friendly(err, price) {
-    const raw = err instanceof Error ? err.message : String(err || '');
+  function friendly(err, price, signed) {
+    const raw = err instanceof Error ? err.message : String(err?.message || err || '');
     if (/user (rejected|denied)|rejected the request|cancel/i.test(raw)) return 'You cancelled the signature. Nothing was paid.';
     if (/execution reverted|insufficient|exceeds balance|invalid_payload|invalid_exact_evm_payload/i.test(raw)) {
       return `The payment was declined before any money moved. Most likely this wallet has less than ${price} in USDC on Base.`;
     }
-    return raw || 'Something went wrong. Nothing was paid.';
+    if (/failed to fetch|load failed|networkerror|importing a module|dynamically imported/i.test(raw)) {
+      return signed ? 'The connection dropped after you signed. Look in your wallet before you pay again.' : 'No connection. Nothing was paid.';
+    }
+    return raw || (signed ? 'Something went wrong. Look in your wallet before you pay again.' : 'Something went wrong. Nothing was paid.');
   }
 
+  // While you pay, the request stays as it is: the answer you buy belongs to what is on the desk.
+  const lock = (on) => {
+    paying = on;
+    for (const el of [$('pay'), $('free'), ...document.querySelectorAll('#presets button')]) off(el, on);
+    $('body').readOnly = on; $('route').disabled = on;
+  };
+
   async function run() {
+    if (paying) return;
     let body;
     try { body = JSON.stringify(JSON.parse($('body').value)); } catch { return status('The request is not valid JSON.', true); }
     if (!window.ethereum) return status('No browser wallet found. Install MetaMask and reload the page.', true);
     const route = $('route').value;
-    $('pay').disabled = true;
-    let price = 'the price';
+    // A free check still on its way no longer counts, so it can't wipe the reasons you paid for.
+    asked += 1;
+    if ($('desk').classList.contains('busy')) { idle(); light(seen[preset]); }
+    lock(true);
+    let price = 'the price', signed = false;
     try {
       status('Reading the price…');
       const need = await requirement(route, body);
@@ -609,7 +636,7 @@
 
       const wallet = createWalletClient({ account, chain: base, transport: custom(window.ethereum) });
       const client = new x402Client();
-      client.register('eip155:*', new ExactEvmScheme({ address: account, signTypedData: (td) => wallet.signTypedData(td) }));
+      client.register('eip155:*', new ExactEvmScheme({ address: account, signTypedData: async (td) => { const s = await wallet.signTypedData(td); signed = true; return s; } }));
       const payFetch = wrapFetchWithPayment(fetch, client);
 
       status(`Sign the ${price} payment in your wallet…`);
@@ -619,7 +646,7 @@
 
       status(`Paid ${price}.`);
       light(out.verdict);
-      $('reasons').replaceChildren(...out.reasons.map((r) => {
+      $('reasons').replaceChildren(...(out.reasons || []).map((r) => {
         const li = document.createElement('li');
         const code = document.createElement('code');
         code.textContent = r.code;
@@ -628,18 +655,27 @@
       }));
       $('explain').textContent = out.explanation?.text || '';
     } catch (err) {
-      status(friendly(err, price), true);
+      status(friendly(err, price, signed), true);
     } finally {
-      $('pay').disabled = false;
+      lock(false);
     }
   }
   $('pay').addEventListener('click', run);
 
-  for (const button of document.querySelectorAll('[data-copy]')) button.addEventListener('click', async () => {
+  for (const button of document.querySelectorAll('[data-copy]')) {
     const code = button.parentElement.querySelector('code');
-    try { await navigator.clipboard.writeText(code.textContent); button.textContent = 'Copied'; } catch { getSelection().selectAllChildren(code); button.textContent = 'Selected'; }
-    setTimeout(() => { button.textContent = 'Copy'; }, 1800);
-  });
+    const say = (text) => { button.textContent = text; button.setAttribute('aria-label', `${text}: ${code.textContent}`); };
+    say('Copy');
+    button.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(code.textContent); say('Copied'); } catch { getSelection().selectAllChildren(code); say('Selected'); }
+      setTimeout(() => say('Copy'), 1800);
+    });
+  }
+
+  // A link to one chain opens its row.
+  const openRow = () => { const row = document.getElementById(location.hash.slice(1)); if (row instanceof HTMLDetailsElement) row.open = true; };
+  addEventListener('hashchange', openRow);
+  openRow();
 </script>
 </body>
 </html>

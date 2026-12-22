@@ -58,12 +58,20 @@ test("the homepage: every element its script asks for is there, once, and so is 
   const script = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
   const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
   assert.equal(new Set(ids).size, ids.length, "no id twice");
-  const asked = new Set([...script.matchAll(/\$\('([\w-]+)'\)/g)].map((m) => m[1]));
+  const asked = new Set([...script.matchAll(/\$\('([\w-]+)'\)|querySelectorAll\('#([\w-]+) /g)].map((m) => m[1] || m[2]));
+  assert.ok(asked.has("presets"));
   assert.ok(asked.size >= 10);
   for (const id of asked) assert.ok(ids.includes(id), id);
   for (const name of [...html.matchAll(/data-preset="(\w+)"/g)].map((m) => m[1])) assert.match(script, new RegExp(`\\b${name}: \\(\\) =>`), name);
   for (const [, file] of html.matchAll(/(?:src|poster)="\/media\/([^"]+)"/g)) assert.ok(fs.existsSync(new URL(`../public/media/${file}`, import.meta.url)), file);
-  // The free checks the page calls are routes of this server.
+  // Links elsewhere point at these places on the page.
+  for (const id of ["token-card", "screen-card", "injection-card", "approvals-card", "credits-card", "solana-card", "near-card", "answer-card", "signed-card", "sellers-card"]) assert.ok(ids.includes(id), id);
+  // The free checks the page calls: the server mounts their routers.
   const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
-  for (const path of ["/v1/check/quick", "/v1/injection/quick"]) { assert.ok(script.includes(`'${path}'`), path); assert.ok(server.includes(`"${path}"`), path); }
+  for (const [path, file] of [["/v1/check/quick", "check-quick"], ["/v1/injection/quick", "injection-quick"]]) {
+    assert.ok(script.includes(`'${path}'`), path);
+    assert.ok(fs.readFileSync(new URL(`../src/${file}.js`, import.meta.url), "utf8").includes(`router.post("${path}"`), path);
+    const name = server.match(new RegExp(`import \\{ (\\w+) \\} from "\\./src/${file}\\.js"`))?.[1];
+    assert.ok(name && server.includes(`app.use(${name}(`), `${file} is mounted`);
+  }
 });
