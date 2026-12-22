@@ -31,6 +31,15 @@ export function transferRecipients(req, sim) {
   return [];
 }
 
+// Who a decoded token call pays, whatever wallet sends it: transfer, transferFrom and the NFT safe transfers.
+const TO_AT = { "0xa9059cbb": 0, "0x23b872dd": 1, "0x42842e0e": 1, "0xb88d4fde": 1, "0xf242432a": 1, "0x2eb2c2d6": 1 };
+export function calledRecipients(calldata) {
+  const data = lower(calldata) ?? "0x";
+  const i = TO_AT[data.slice(0, 10)];
+  if (i === undefined || data.length < 10 + 64 * (i + 1)) return [];
+  return ["0x" + data.slice(10 + 64 * i + 24, 10 + 64 * (i + 1))];
+}
+
 export function createHistory({ env = process.env, fetch: fetchImpl, timeoutMs = 4000, log = console } = {}) {
   const enabled = Boolean(env.ALCHEMY_API_KEY) && env.ADDRESS_HISTORY !== "off";
   // The addresses `from` has sent ETH or tokens to (the latest 1,000 transfers), or null when unknown.
@@ -55,17 +64,21 @@ export function createHistory({ env = process.env, fetch: fetchImpl, timeoutMs =
 }
 
 // Reasons for the recipients, given the wallet's past recipients (null: unknown, no reasons).
+// Every recipient is compared (one transaction can pay thousands), but an answer lists the first 50 of each kind.
+const SHOWN = 50;
+const ends = (a) => a.slice(2, 5) + a.slice(-3); // look-alikes share at least these
 export function poisoningReasons(history, recipients) {
   if (!history) return [];
-  const out = [];
+  const byEnds = new Map();
+  for (const h of history) byEnds.set(ends(h), [...(byEnds.get(ends(h)) ?? []), h]);
+  const alike = [], plain = [];
   for (const to of recipients) {
-    if (history.has(to)) { out.push({ code: "KNOWN_RECIPIENT", severity: "info", subject: to }); continue; }
-    const real = [...history].find((h) => lookalike(h, to));
-    out.push(real
-      ? { code: "ADDRESS_POISONING", severity: "red", subject: to, details: { lookalikeOf: real, note: "starts and ends like an address this wallet has paid before, but it is another address" } }
-      : { code: "NEW_RECIPIENT", severity: "info", subject: to, details: { pastRecipients: history.size } });
+    const known = history.has(to);
+    const real = known ? undefined : byEnds.get(ends(to))?.find((h) => lookalike(h, to));
+    if (real) alike.push({ code: "ADDRESS_POISONING", severity: "red", subject: to, details: { lookalikeOf: real, note: "starts and ends like an address this wallet has paid before, but it is another address" } });
+    else if (plain.length < SHOWN) plain.push(known ? { code: "KNOWN_RECIPIENT", severity: "info", subject: to } : { code: "NEW_RECIPIENT", severity: "info", subject: to, details: { pastRecipients: history.size } });
   }
-  return out;
+  return [...alike.slice(0, SHOWN), ...plain];
 }
 
 // Well-known contracts an attacker imitates: a vanity address with the same start and end (0x6fF5693b…9b43) passes a
@@ -111,6 +124,7 @@ export function knownLookalikeReasons(addresses, { token } = {}) {
   const out = [];
   for (const a of new Set(addresses.map(lower).filter(Boolean))) {
     if (known.has(a)) continue;
+    if (out.length >= SHOWN) break;
     const real = [...known.keys()].find((k) => knownLookalike(k, a));
     if (real) out.push({ code: "ADDRESS_POISONING", severity: "red", subject: a, details: { lookalikeOf: real, name: known.get(real), note: `starts and ends like ${known.get(real)}, but it is another address` } });
   }

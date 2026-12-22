@@ -26,6 +26,7 @@ import {
   recoverTransactionAddress, hexToBigInt, getAddress,
 } from "viem";
 import { getUserOperationHash } from "viem/account-abstraction";
+import { onlyEntry } from "./x402-requirements.js";
 
 // Chains whose x402 smart-account and transaction payments we know by their contracts (SPEC.md section 1).
 export const USEROP_CHAINS = {
@@ -91,10 +92,12 @@ const big = (h) => (h === undefined ? 0n : hexToBigInt(h));
 // The x402 requirements being paid (one accepts entry, or { accepted }). Light checks; the comparison is below.
 function parseQuote(raw) {
   if (raw === undefined || raw === null) return undefined;
-  const a = typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : raw;
+  const a = typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : onlyEntry(raw);
   if (!a || typeof a !== "object" || Array.isArray(a)) fail("x402 must be the payment requirements you are paying: { accepted: { scheme, network, amount, asset, payTo, maxTimeoutSeconds, extra } }");
   const amount = a.amount ?? a.maxAmountRequired;
-  if (amount !== undefined && !AMOUNT_RE.test(String(amount))) fail("x402 amount must be an integer in base units");
+  const missing = [["payTo", a.payTo], ["asset", a.asset], ["amount", amount]].filter(([, v]) => v === undefined || v === null || v === "").map(([k]) => k);
+  if (missing.length) fail(`x402 must name ${missing.join(", ")}: send the one entry of the 402's accepts list that you are paying${Array.isArray(raw.accepts) ? ", not the whole 402 with several" : ""}`);
+  if (!AMOUNT_RE.test(String(amount))) fail("x402 amount must be an integer in base units");
   for (const k of ["asset", "payTo"]) if (a[k] !== undefined && !isAddress(String(a[k]), { strict: false })) fail(`x402 ${k} must be a 0x address`);
   if (a.maxTimeoutSeconds !== undefined && !(Number.isInteger(a.maxTimeoutSeconds) && a.maxTimeoutSeconds >= 0)) fail("x402 maxTimeoutSeconds must be a whole number of seconds");
   return {
@@ -158,6 +161,7 @@ export function parseSignedTxRequest(body) {
   if (raw.length > 2 + 2 * 64 * 1024) fail("signedTransaction is longer than 64 KB");
   let tx;
   try { tx = parseTransaction(raw); } catch (err) { fail(`signedTransaction could not be decoded: ${String(err.shortMessage || err.message).slice(0, 160)}`); }
+  if (body.chainId !== undefined && body.chainId !== null && Number(body.chainId) !== tx.chainId) fail(`signedTransaction is for chain ${tx.chainId ?? "(none named)"}, not chainId ${body.chainId}`);
   return { kind: "signed_transaction", raw: raw.toLowerCase(), tx, chainId: tx.chainId, quote: parseQuote(body.x402) };
 }
 
@@ -231,7 +235,7 @@ export function userOpReasons(req, { now = Math.floor(Date.now() / 1000) } = {})
   const tokenName = (t) => (usdc && t === usdc ? "USDC" : t);
   const amountText = (t, a) => (usdc && t === usdc ? `${fmtUnits(a, 6)} USDC` : `${a} base units of ${t}`);
 
-  let calls, method, payer, gas = null, deadline = null;
+  let calls, method, payer, gas = null, deadline = null, delegates = [];
   if (req.kind === "userop") {
     const op = req.userOperation;
     payer = op.sender;
@@ -277,6 +281,9 @@ export function userOpReasons(req, { now = Math.floor(Date.now() / 1000) } = {})
     const tx = req.tx;
     payer = req.signer ?? null;
     if (tx.type !== "eip1559") add("TX_NOT_EIP1559", known ? "red" : "info", null, { type: tx.type });
+    // EIP-7702: each authorization hands the account that signed it to a contract, whatever the call itself does.
+    delegates = (tx.authorizationList ?? []).map((a) => lc(a.address ?? a.contractAddress)).filter((d) => !/^0x0*$/.test(d));
+    for (const d of new Set(delegates)) add("EIP7702_AUTHORIZATION", "red", d, { effect: "this transaction also delegates an account to this contract, which can then move everything the account holds" });
     calls = tx.to ? [{ to: lc(tx.to), value: tx.value ?? 0n, data: lc(tx.data ?? "0x") }] : [];
     if (!tx.to) add("TX_DEPLOYS_CONTRACT", "red", null, { effect: "this transaction deploys a contract" });
     gas = { limits: tx.gas ?? 0n, maxFeePerGas: tx.maxFeePerGas ?? tx.gasPrice ?? 0n, maxCostWei: (tx.gas ?? 0n) * (tx.maxFeePerGas ?? tx.gasPrice ?? 0n), paymaster: null };
@@ -287,6 +294,7 @@ export function userOpReasons(req, { now = Math.floor(Date.now() / 1000) } = {})
 
   // Each call, by what it does.
   const effects = calls.map(describeCall);
+  const delegations = delegates.map((to) => ({ kind: "delegation", to }));
   for (const e of effects) {
     if (e.value > 0n) add("CALL_SENDS_NATIVE", "orange", e.to, { value: e.value.toString() });
     if (e.kind === "approve") add(e.amount >= UNLIMITED ? "UNLIMITED_APPROVAL" : "APPROVAL", e.amount >= UNLIMITED ? "red" : "orange", e.spender, { token: e.token, amount: e.amount.toString() });
@@ -334,8 +342,9 @@ export function userOpReasons(req, { now = Math.floor(Date.now() / 1000) } = {})
     }
   }
 
-  const actions = effects.map((e) => {
+  const actions = [...effects, ...delegations].map((e) => {
     switch (e.kind) {
+      case "delegation": return `delegate an account to ${e.to} (EIP-7702)`;
       case "transfer": return `pay ${amountText(e.token, e.amount)} to ${e.to}`;
       case "approve": return `let ${e.spender} spend ${e.amount >= UNLIMITED ? "unlimited" : amountText(e.token, e.amount)} of ${tokenName(e.token)}`;
       case "approveAll": return `${e.approved ? "let" : "stop"} ${e.operator} move every token of ${e.token}`;
@@ -358,7 +367,7 @@ export function userOpReasons(req, { now = Math.floor(Date.now() / 1000) } = {})
     },
     ...(deadline !== null && { validUntil: deadline }),
   };
-  return { reasons, effects, subject };
+  return { reasons, effects: [...effects, ...delegations], subject };
 }
 
 // Every party a payment touches, for the sanctions screen.

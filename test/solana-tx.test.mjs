@@ -112,10 +112,23 @@ test("simulation: SOL and token changes of the wallet; an owner or delegate chan
   const failsWithToken = await simulateSolana(req2, { fetchImpl: rpcStub({ before: at2({ [W]: wallet(1e9), [TA]: tokenAccount(50) }), after: addrs2.map(() => null), err: { InstructionError: [0, { Custom: 1 }] } }) });
   assert.deepEqual(failsWithToken.changes, []);
 
-  // More writable accounts than are read: marked partial, so a wallet doesn't take the changes as complete.
+  // Every writable account is read, also past the twentieth. A node that refuses that many gets the first twenty, and
+  // the rest is marked: a change there isn't seen, so the answer is orange.
   const many = { ...req, writable: Array.from({ length: 25 }, (_, i) => k.getAddressDecoder().decode(new Uint8Array(32).fill(i + 1))) };
-  const wide = await simulateSolana(many, { fetchImpl: rpcStub({ before: Array(20).fill(null), after: Array(20).fill(null) }) });
-  assert.equal(wide.partial, true);
+  const asked = [];
+  const counting = (max) => async (_url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    const list = method === "getMultipleAccounts" ? params[0] : params[1].accounts.addresses;
+    asked.push(list.length);
+    if (list.length > max) return Response.json({ jsonrpc: "2.0", id: 1, error: { message: "Too many accounts provided" } });
+    const nulls = list.map(() => null);
+    return Response.json({ jsonrpc: "2.0", id: 1, result: { value: method === "getMultipleAccounts" ? nulls : { err: null, accounts: nulls, fee: 5000 } } });
+  };
+  const wide = await simulateSolana(many, { fetchImpl: counting(64) });
+  assert.deepEqual([wide.partial, asked], [undefined, [26, 26]]);
+  const cut = await simulateSolana(many, { fetchImpl: counting(20) });
+  assert.equal(cut.partial, true);
+  assert.equal(solanaSimulationReasons(cut, many, []).find((r) => r.code === "SOLANA_SIMULATION_PARTIAL").severity, "orange");
 
   // The RPC down: no simulation (null), never a guessed green.
   assert.equal(await simulateSolana(req, { fetchImpl: async () => new Response("down", { status: 503 }) }), null);
@@ -154,8 +167,16 @@ test("Project 0: a first deposit is two transactions sent in order; the deposit 
 
   // After step 1 has landed: 1 USDC and the fee leave the wallet, nothing else. Green.
   const later = { before: at({ [W]: wallet(1e9), [p0.account]: marginfiAccount, [usdcAccount]: tokenAccount(100) }), after: at({ [W]: wallet(1e9 - 5099), [p0.account]: marginfiAccount, [usdcAccount]: tokenAccount(99) }) };
+  // Its lookup tables are read first; with 256 filler addresses each, every index in the transaction resolves.
+  const table = { data: { parsed: { info: { addresses: Array.from({ length: 256 }, (_, i) => k.getAddressDecoder().decode(new Uint8Array(32).fill(i))) } } } };
+  const stub = rpcStub(later);
+  const withTables = async (url, init) => {
+    const b = JSON.parse(init.body);
+    if (b.method === "getMultipleAccounts" && b.params[0].every((a) => deposit.lookups.some((l) => l.table === a))) return Response.json({ jsonrpc: "2.0", id: 1, result: { value: b.params[0].map(() => table) } });
+    return stub(url, init);
+  };
   const realFetch = globalThis.fetch;
-  globalThis.fetch = rpcStub(later);
+  globalThis.fetch = withTables;
   let answer;
   try { answer = await analyze(parseRequest({ type: "solana", transaction: p0.transactions[1].base64 })); } finally { globalThis.fetch = realFetch; }
   assert.equal(answer.verdict, "green");

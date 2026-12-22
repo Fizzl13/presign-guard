@@ -53,13 +53,13 @@ import { intentAmountReasons } from "./intent-amount.js";
 import { checkMandatePayment } from "./mandate.js";
 import { parseRequirements, checkX402Payment } from "./x402-requirements.js";
 import { handlesScheme, checkX402Scheme } from "./x402-schemes.js";
-import { createSimulator, simulationReasons, simulationEffects, SIMULATED_CHAINS } from "./simulate.js";
+import { createSimulator, simulationReasons, simulationEffects, SIMULATED_CHAINS, shownSimulation } from "./simulate.js";
 import { isXrplRequest, parseXrplRequest, analyzeXrpl } from "./xrpl.js";
-import { isOwsContext, owsToCheck, owsResult } from "./ows.js";
+import { isOwsContext, owsToCheck, owsResult, mergeChecks } from "./ows.js";
 import { decodeMessage, parseSignIn, siteOf } from "./message.js";
-import { createHistory, poisoningReasons, transferRecipients, knownLookalikeReasons } from "./poisoning.js";
-import { parseSolanaRequest, instructionReasons, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients, solanaFormatReasons } from "./solana-tx.js";
-import { parseSolanaRequirements, solanaX402Reasons } from "./solana-x402.js";
+import { createHistory, poisoningReasons, transferRecipients, calledRecipients, knownLookalikeReasons } from "./poisoning.js";
+import { parseSolanaRequest, resolveLookupTables, instructionReasons, otherSignerReasons, cosignerApprovals, SOLANA_RPC_MS, simulateSolana, solanaSimulationReasons, addAgentPaymentRecipients, solanaFormatReasons } from "./solana-tx.js";
+import { parseSolanaRequirements, solanaX402Reasons, solanaX402Simulated } from "./solana-x402.js";
 import { verifyPayeeName, ensReader } from "./payee-name.js";
 import { parseAlgorandRequest, algorandReasons, simulateAlgorand, algorandSimulationReasons, describeAlgorandTxn, ALGORAND_NETWORKS } from "./algorand-tx.js";
 import { xrplAccept } from "./xrpl-facilitator.js";
@@ -75,6 +75,7 @@ import { evmCoverage, withCoverage } from "./coverage.js";
 import { knownDelegate } from "./known-delegates.js";
 import { xlayerAccept } from "./xlayer.js";
 import { monadAccept } from "./monad.js";
+import { pushReason } from "./reasons.js";
 
 const GOPLUS_BASE = "https://api.gopluslabs.io/api";
 const GOPLUS_TIMEOUT_MS = 4000;
@@ -111,6 +112,7 @@ const UINT160_UNLIMITED = UNLIMITED_THRESHOLD; // Permit2 allowance amounts are 
 
 // Canonical Permit2 deployment (same address on all supported chains)
 const PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3";
+const MAX_INSIDE_SCREENED = 20; // recipients and spenders only the simulation shows that PG1 is asked about, per check
 const PERMIT2_ALLOWANCE_TYPES = new Set(["PermitSingle", "PermitBatch"]);
 
 // Official contracts GoPlus has called malicious: its address reputation counts what phishers do through a router
@@ -138,6 +140,11 @@ const APPROVAL_ABI = parseAbi([
   "function increaseAllowance(address spender, uint256 addedValue)",
   "function setApprovalForAll(address operator, bool approved)",
 ]);
+// Permit2's own approve: an allowance on the token for the spender, through Permit2, until the expiration.
+const PERMIT2_APPROVE_ABI = parseAbi(["function approve(address token, address spender, uint160 amount, uint48 expiration)"]);
+const PERMIT2_APPROVE = "0x87517c45";
+// Approval calls by selector: calldata that starts with one of these but doesn't decode is not "just another call".
+const APPROVAL_SELECTORS = { "0x095ea7b3": "approve", "0x39509351": "increaseAllowance", "0xa22cb465": "setApprovalForAll" };
 
 const ADDRESS_RED_FLAGS = [
   "cybercrime", "money_laundering", "phishing_activities", "stealing_attack",
@@ -508,6 +515,8 @@ function toUint(v, name) {
   if (typeof v !== "string" && typeof v !== "number") {
     throw new ValidationError(`${name} must be an integer string`);
   }
+  // BigInt("") and BigInt(" ") are 0: an empty amount is a missing one, not a revoke.
+  if (typeof v === "string" && !/^\s*(0x[0-9a-fA-F]+|[0-9]+)\s*$/.test(v)) throw new ValidationError(`${name} must be a non-negative integer (decimal or 0x hex string)`);
   try {
     const n = BigInt(v);
     if (n < 0n) throw new Error();
@@ -529,11 +538,23 @@ function decodeTransaction(to, data) {
   const base = { target: to, grants: [], revoke: false };
   if (data === "0x") return { ...base, kind: "native_transfer" };
 
+  const selector = data.slice(0, 10);
+  if (to === PERMIT2 && selector === PERMIT2_APPROVE) {
+    try {
+      const [token, spender, amount, expiration] = decodeFunctionData({ abi: PERMIT2_APPROVE_ABI, data }).args;
+      const who = spender.toLowerCase();
+      if (amount === 0n) return { ...base, kind: "token_approve", revoke: true, revokedSpender: who };
+      return { ...base, kind: "token_approve", grants: [{ token: token.toLowerCase(), spender: who, amount, unlimited: amount >= UINT160_UNLIMITED, mode: "allowance", expiresAt: Number(expiration) }] };
+    } catch {
+      return { ...base, kind: "contract_call", selector, malformed: "approve" };
+    }
+  }
+
   let decoded;
   try {
     decoded = decodeFunctionData({ abi: APPROVAL_ABI, data });
   } catch {
-    return { ...base, kind: "contract_call", selector: data.slice(0, 10) };
+    return { ...base, kind: "contract_call", selector, ...(APPROVAL_SELECTORS[selector] && { malformed: APPROVAL_SELECTORS[selector] }) };
   }
   const { functionName, args } = decoded;
   const spender = args[0].toLowerCase();
@@ -598,8 +619,13 @@ function parseSignature(raw, chainId) {
     const token = requireVerifying();
     const spender = toAddress(message.spender, "message.spender");
 
-    if ("allowed" in message) {
-      const allowed = message.allowed === true || message.allowed === "true";
+    // Which permit this is comes from the signed type, not from the message: a field the type doesn't name isn't
+    // signed, so an extra `allowed: false` must not turn an EIP-2612 permit into a revoke.
+    const fields = Array.isArray(td.types?.Permit) && td.types.Permit.length ? new Set(td.types.Permit.map((f) => f?.name)) : null;
+    if (!fields && "allowed" in message && "value" in message) throw new ValidationError("typedData.types.Permit is needed: the message has both allowed and value");
+    if (fields ? fields.has("allowed") : "allowed" in message) {
+      // Only a plain false (or 0) revokes. Encoders take other values, also the text "false", as true.
+      const allowed = !((message.allowed === false || message.allowed === 0) && !fields?.has("value"));
       const expiry = toTimestamp(message.expiry, "message.expiry"); // 0 = never expires
       if (!allowed) return { ...base, kind: "permit", revoke: true, revokedSpender: spender, signatureDeadline: expiry || null };
       return {
@@ -870,9 +896,15 @@ function parseSubject(body) {
 
   if (body.type === "transaction") {
     const to = toAddress(body.to, "to");
-    const data = body.data ?? "0x";
-    if (typeof data !== "string" || !isHex(data)) throw new ValidationError("data must be 0x-prefixed hex");
-    const value = toUint(body.value ?? "0", "value");
+    // Wallets and JSON-RPC take the calldata as `data` or as `input`: both are read, and they may not differ.
+    const sent = [body.data, body.input].filter((d) => d !== undefined && d !== null);
+    const given = sent.length === 2 ? sent.filter((d) => d !== "") : sent; // an empty one beside the other says nothing
+    if (given.some((d) => typeof d !== "string" || !isHex(d))) throw new ValidationError("data must be 0x-prefixed hex");
+    if (given.length === 2 && given[0].toLowerCase() !== given[1].toLowerCase()) throw new ValidationError("data and input differ: send the calldata once");
+    const data = given[0] ?? "0x";
+    const value = toUint(body.value === "" ? "0" : body.value ?? "0", "value"); // wallets send an empty value for none
+    // An EIP-7702 list hands accounts to the contracts in it: never pass over it.
+    if (body.authorizationList !== undefined && body.authorizationList !== null && !(Array.isArray(body.authorizationList) && !body.authorizationList.length)) throw new ValidationError('authorizationList is not checked with the transaction: check each authorization with type "authorization", then the call without the list');
     // Optional: the wallet that would send it. With it the transaction is simulated (src/simulate.js).
     const from = body.from !== undefined && body.from !== null && body.from !== "" ? toAddress(body.from, "from") : undefined;
     return { chainId, offchain: false, value, calldata: data.toLowerCase(), ...(from && { from, data: data.toLowerCase() }), ...decodeTransaction(to, data.toLowerCase()) };
@@ -937,14 +969,16 @@ function addOriginReasons(origin, domain, rep, add) {
 async function analyzeSolana(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
   const reputation = req.origin && originReputationOn()
     ? Promise.all([hostnameReputation(req.origin), goplusPhishing(req.origin), metamaskSiteScan(req.origin)])
     : Promise.resolve(null);
-  const simulation = simulateSolana(req);
+  // The accounts an address lookup table brings in, read first: without them the instructions can't be judged.
+  const deadline = Date.now() + SOLANA_RPC_MS; // for the tables and the simulation together
+  if (req.usesLookupTables) await resolveLookupTables(req, { deadline });
+  const simulation = simulateSolana(req, { deadline });
   const intent = req.intent
     ? simulation.then((sim) => intentCheck({ intent: req.intent, effects: {
         chain: "solana",
@@ -955,13 +989,22 @@ async function analyzeSolana(req) {
 
   for (const r of solanaFormatReasons(req)) add(r.code, r.severity, r.subject, r.details);
   for (const r of instructionReasons(req)) add(r.code, r.severity, r.subject, r.details);
+  for (const r of otherSignerReasons(req)) add(r.code, r.severity, r.subject, r.details);
   // Not what the seller asked (x402 requirements, every leg incl. splits): paying more or someone else is red.
   if (req.x402) for (const r of await solanaX402Reasons(req, req.x402)) add(r.code, r.severity, r.subject, r.details);
   if (req.x402) await payeeNameReasons(req, req.x402.network === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : req.x402.network, req.x402.payTo, add);
   const sim = await simulation;
-  const shown = new Set(reasons.map((r) => r.code));
-  for (const r of solanaSimulationReasons(sim, req, shown)) add(r.code, r.severity, r.subject, r.details);
-  if (req.usesLookupTables) add("SOLANA_LOOKUP_TABLES", "info", req.wallet, { note: "some accounts come from address lookup tables; the simulation covers them, the instruction decoding does not" });
+  for (const r of solanaSimulationReasons(sim, req, [...instructionReasons(req), ...cosignerApprovals(req)])) add(r.code, r.severity, r.subject, r.details);
+  // What the simulation saw leave the wallet, against the amount asked: whatever way it left.
+  if (req.x402) {
+    const above = solanaX402Simulated(sim, req.x402);
+    if (above.length && reasons.some((r) => r.code === "X402_REQUIREMENTS_MATCH")) reasons.splice(reasons.findIndex((r) => r.code === "X402_REQUIREMENTS_MATCH"), 1);
+    for (const r of above) add(r.code, r.severity, r.subject, r.details);
+  }
+  if (req.usesLookupTables) {
+    if (req.lookupsUnread) add("SOLANA_LOOKUP_TABLES", "orange", req.wallet, { read: false, effect: "some accounts come from address lookup tables that couldn't be read, so what happens to them is unknown" });
+    else add("SOLANA_LOOKUP_TABLES", "info", req.wallet, { read: true, note: "some accounts come from address lookup tables; they were read and checked like the others" });
+  }
   if (!sim) add("SIMULATION_UNAVAILABLE", "info", req.wallet);
   await addAgentPaymentRecipients(reasons, sim?.tokenOwners);
   // Every account the transaction names, the new authorities and delegates, and the owners of the token accounts it
@@ -1001,8 +1044,7 @@ async function analyzeSolana(req) {
 async function analyzeAlgorand(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = ALGORAND_NETWORKS[req.network];
   const txns = req.txns.map(describeAlgorandTxn);
@@ -1058,8 +1100,7 @@ async function analyzeAlgorand(req) {
 async function analyzeStellar(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = STELLAR_NETWORKS[req.network];
   const operations = req.tx.operations.map((op) => describeStellarOp(op, req.tx.source));
@@ -1123,8 +1164,7 @@ async function analyzeStellar(req) {
 async function analyzeNear(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const net = NEAR_NETWORKS[req.network];
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
@@ -1204,8 +1244,7 @@ async function analyzeUserOp(req) {
 async function analyzeMessage(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const domain = req.origin ? domainAge(req.origin) : Promise.resolve(undefined);
   const reputation = req.origin && originReputationOn()
@@ -1268,8 +1307,7 @@ async function analyzeMessage(req) {
 async function analyzeAuthorization(req) {
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, subject, ...(details ? { details } : {}) });
+    pushReason(reasons, { code, severity, subject, ...(details ? { details } : {}) });
   };
   const d = req.delegate;
   const everyChain = req.authorizationChainId === 0;
@@ -1356,9 +1394,13 @@ async function analyzeAuthorization(req) {
 }
 
 // One address against the OFAC SDN list: our own copy of the Treasury list (src/ofac.js), PG1 while it isn't loaded.
-async function screenParty(address) {
+function screenLoaded(address) {
   const own = screenOfacLoaded(address);
-  if (own) return { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, source: "ofac-sdn" };
+  return own && { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, source: "ofac-sdn" };
+}
+async function screenParty(address) {
+  const own = screenLoaded(address);
+  if (own) return own;
   const pg1 = await screenSanctions(address);
   return pg1 && { ...pg1, source: "pg1" };
 }
@@ -1401,6 +1443,9 @@ async function analyzeAny(req) {
   // Revoked spenders are not looked up: revoking a bad address is safe.
   const subjects = new Set([req.target, ...req.grants.map((g) => g.spender)].filter(Boolean));
 
+  // The sanctions screen also takes who a decoded token transfer pays (the target is the token, not the recipient).
+  const screened = new Set([...subjects, ...calledRecipients(req.calldata)]);
+
   // Addresses that would receive an allowance, transfer right or payment: GoPlus
   // calls an EIP-7702 wallet a contract (it has code), so check the code ourselves.
   const spenders = new Set(req.grants.map((g) => g.spender));
@@ -1414,7 +1459,7 @@ async function analyzeAny(req) {
   // OFAC SDN (our own copy of the Treasury list, PG1 while it isn't loaded) and RDAP (PG1) run alongside GoPlus;
   // null = no list available, never an error.
   const pg1 = Promise.all([
-    Promise.all([...subjects].map(async (address) => [address, await screenParty(address)])),
+    Promise.all([...screened].map(async (address) => [address, await screenParty(address)])),
     req.origin ? domainAge(req.origin) : Promise.resolve(undefined),
   ]);
   // The origin against phishing lists (PG1: MetaMask eth-phishing-detect + lookalikes;
@@ -1603,7 +1648,7 @@ async function analyzeAny(req) {
       }
     }
 
-    if (req.kind === "permit2_allowance" && g.expiresAt !== null && g.expiresAt - now > LONG_LIVED_SECONDS) {
+    if (g.mode === "allowance" && g.expiresAt && g.expiresAt - now > LONG_LIVED_SECONDS) {
       add("LONG_LIVED_PERMISSION", "orange", g.spender, { ...token, expiresAt: g.expiresAt });
     }
   }
@@ -1621,6 +1666,7 @@ async function analyzeAny(req) {
   if (req.kind.startsWith("taperelay_")) tapeRelayReasons(req, add, req.chainId, now);
   if (req.kind === "unknown_signature") add("UNRECOGNIZED_SIGNATURE", "orange", req.target, { primaryType: req.primaryType });
   if (req.kind === "contract_call") add("UNDECODED_CALL", "info", req.target, { selector: req.selector });
+  if (req.malformed) add("MALFORMED_APPROVAL", "orange", req.target, { function: req.malformed, selector: req.selector, effect: `calls ${req.malformed}, but its arguments don't decode: a contract may still read them as an approval` });
 
   // Only adds orange, and not where a phishing list already named the site.
   const ai = await aiSecond;
@@ -1638,10 +1684,24 @@ async function analyzeAny(req) {
   // The simulation: an approval or NFT leaving the wallet that the decoded call doesn't show, or a transaction
   // that would fail, is orange; what leaves and arrives is an info line and the answer's `simulation` field.
   const sim = await simulation;
-  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind })) add(r.code, r.severity, r.subject, r.details);
+  for (const r of simulationReasons(sim, { from: req.from, kind: req.kind, spenders: req.grants.map((g) => g.spender), revoked: req.revokedSpender, target: req.target })) add(r.code, r.severity, r.subject, r.details);
   // A recipient that starts and ends like an address this wallet has paid before, but isn't it, is red.
   const pastRecipients = await history;
   const recipients = transferRecipients(req, sim);
+  // Who the simulation shows being paid or approved inside the call, against the sanctions list too.
+  if (sim?.ok) {
+    // The loaded list has them all; only without it is PG1 asked, and then about the first ones.
+    const inside = [...new Set([...recipients, ...sim.changes.filter((c) => c.type === "approve" && c.from === req.from).map((c) => c.to)])]
+      .filter((a) => a && a !== zeroAddress && !screened.has(a));
+    const own = inside.map((address) => [address, screenLoaded(address)]);
+    const answers = [...own.filter(([, sc]) => sc), ...await Promise.all(own.filter(([, sc]) => !sc).slice(0, MAX_INSIDE_SCREENED).map(async ([address]) => [address, await screenParty(address)]))];
+    for (const [address, sc] of answers) {
+      if (!sc?.listed) continue;
+      if (sc.source === "pg1") pg1Used = true;
+      else ofacUsed = true;
+      add("SANCTIONED_ADDRESS", "red", address, { list: "OFAC SDN", matches: sc.matches.map((m) => ({ name: m.sdnName, programs: m.programs })), listSynced: sc.listSynced, inside: true });
+    }
+  }
   const poisoning = poisoningReasons(pastRecipients, recipients);
   for (const r of poisoning) add(r.code, r.severity, r.subject, r.details);
   // Look-alikes of well-known contracts (and of the token itself), also for a wallet without history.
@@ -1708,7 +1768,7 @@ async function analyzeAny(req) {
     },
     scope: `On-chain transactions and approvals, plus EIP-712 Permit, Permit2, EIP-3009 (x402 payment) and Seaport signatures, TapeOut circuits, containers and on-chain websites (X Layer, Base, BNB Smart Chain), Uniswap v4 hooks (what a pool's hook may do to a swap or position), with GoPlus token security for the tokens involved, OFAC SDN sanctions screening (the US Treasury list, PG1 as fallback) and the requesting site's domain age (via PG1). ${createSimulator().enabled ? `Transactions sent with \`from\` are simulated (asset changes, on chains ${SIMULATED_CHAINS.join(", ")}).` : "Not covered: transaction simulation."} Plain messages (personal_sign, eth_sign) are checked with type \"message\".`,
     ...(mandate && { mandate }),
-    ...(sim && { simulation: sim }),
+    ...(sim && { simulation: shownSimulation(sim, req.from) }),
     // What this verdict covered and what it didn't (src/coverage.js): a green is never more than what was checked.
     ...evmCoverage(req, reasons, {
       simulation: sim,
@@ -1970,7 +2030,8 @@ export function createCheckRouter() {
       const body = translated ? translated.body : req.body;
       const work = (async () => {
         // XRP Ledger transactions have their own parser and rules (src/xrpl.js).
-        const result = isXrplRequest(body) ? withCoverage(withFixes(await analyzeXrpl(await parseXrplRequest(body)))) : await analyze(parseRequest(body));
+        const result = translated?.also?.length || translated?.reasons?.length ? mergeChecks(await Promise.all([body, ...(translated.also ?? [])].map((b) => analyze(parseRequest(b)))), translated.reasons)
+          : isXrplRequest(body) ? withCoverage(withFixes(await analyzeXrpl(await parseXrplRequest(body)))) : await analyze(parseRequest(body));
         if (withExplanation) {
           const lang = req.body.lang === "nl" ? "nl" : "en";
           result.explanation = { lang, text: await explain(result, lang) };
@@ -1985,7 +2046,8 @@ export function createCheckRouter() {
       if (status >= 500) console.error("[presign-guard]", err);
       // For OWS: something presign-guard can't judge is denied, unless the policy allows unchecked requests. Either
       // way the status stays an error, so no payment settles and credits come back.
-      const policy = ows ? { allow: status < 500 && allowUnchecked, reason: `presign-guard ${status < 500 && allowUnchecked ? "didn't check this (allow_unchecked)" : "denied"}: ${status === 500 ? "internal error" : err.message}`.slice(0, 500) } : {};
+      const unchecked = status < 500 && allowUnchecked && !err.denied;
+      const policy = ows ? { allow: unchecked, reason: `presign-guard ${unchecked ? "didn't check this (allow_unchecked)" : "denied"}: ${status === 500 ? "internal error" : err.message}`.slice(0, 500) } : {};
       res.status(status).json({
         error: status === 400 ? "invalid_request" : status === 503 ? "upstream_unavailable" : status === 504 ? "timeout" : "internal_error",
         message: status === 500 ? "Internal error" : err.message,

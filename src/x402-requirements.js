@@ -23,12 +23,18 @@ function chainOf(network) {
   return V1_NETWORKS[network.trim().toLowerCase()] ?? null;
 }
 
+// A whole 402 with one way to pay names what is paid; with more, the caller has to say which (parseRequirements).
+export const onlyEntry = (raw) => (raw && raw.payTo === undefined && Array.isArray(raw.accepts) && raw.accepts.length === 1 ? raw.accepts[0] : raw);
+
 // Parse and lightly validate what the agent says it is paying. Throws on a malformed value.
 export function parseRequirements(raw) {
-  const a = raw && typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : raw;
+  const a = raw && typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : onlyEntry(raw);
   if (!a || typeof a !== "object" || Array.isArray(a)) throw new Error("x402 must be the payment requirements you are paying: { accepted: { scheme, network, amount, asset, payTo, maxTimeoutSeconds } }");
   const amount = a.amount ?? a.maxAmountRequired;
-  if (amount !== undefined && !AMOUNT_RE.test(String(amount))) throw new Error("x402 amount must be an integer in base units");
+  // Without these three there is nothing to compare the payment with, and it would "match" whatever it pays.
+  const missing = [["payTo", a.payTo], ["asset", a.asset], ["amount", amount]].filter(([, v]) => v === undefined || v === null || v === "").map(([k]) => k);
+  if (missing.length) throw new Error(`x402 must name ${missing.join(", ")}: send the one entry of the 402's accepts list that you are paying${Array.isArray(raw.accepts) ? ", not the whole 402 with several" : ""}`);
+  if (!AMOUNT_RE.test(String(amount))) throw new Error("x402 amount must be an integer in base units");
   for (const k of ["asset", "payTo"]) if (a[k] !== undefined && !ADDRESS_RE.test(String(a[k]))) throw new Error(`x402 ${k} must be a 0x address`);
   if (a.maxTimeoutSeconds !== undefined && !(Number.isInteger(a.maxTimeoutSeconds) && a.maxTimeoutSeconds >= 0)) throw new Error("x402 maxTimeoutSeconds must be a whole number of seconds");
   return {

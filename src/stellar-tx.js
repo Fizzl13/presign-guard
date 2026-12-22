@@ -16,6 +16,7 @@
 // is red. Fail-closed as in presign-guard.js: errors are non-2xx,
 // never "green"; when Horizon or the RPC can't be reached the check says so (info) and the field rules still apply.
 import { TransactionBuilder, FeeBumpTransaction, Networks, StrKey, Address, Account, Operation, xdr, scValToNative, extractBaseAddress } from "@stellar/stellar-sdk";
+import { pushReason } from "./reasons.js";
 
 // Circle issues USDC and EURC on Stellar; a token with that code from any other issuer is a copy.
 export const STELLAR_NETWORKS = {
@@ -82,7 +83,7 @@ export function parseStellarRequest(body) {
     if (typeof body.from !== "string" || !StrKey.isValidEd25519PublicKey(base(body.from))) throw new StellarValidationError("from must be a Stellar account (G…)");
     wallet = base(body.from);
   }
-  return { network, wallet, tx, feeSource: feeBump ? base(env.feeSource) : null, fee: BigInt(feeBump ? env.fee : tx.fee), envelope: raw.trim() };
+  return { network, wallet, fromGiven: Boolean(body.from), tx, feeSource: feeBump ? base(env.feeSource) : null, fee: BigInt(feeBump ? env.fee : tx.fee), envelope: raw.trim() };
 }
 
 // A contract call as plain values: the contract, the function and its arguments.
@@ -193,8 +194,7 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
   const net = STELLAR_NETWORKS[req.network];
   const reasons = [];
   const add = (code, severity, subject, details) => {
-    if (reasons.some((r) => r.code === code && r.subject === subject)) return;
-    reasons.push({ code, severity, ...(subject && { subject }), ...(details && { details }) });
+    pushReason(reasons, { code, severity, ...(subject && { subject }), ...(details && { details }) });
   };
   const ask = horizon(net, fetchImpl);
   let nodeDown = false;
@@ -223,6 +223,10 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
   if (own && Array.isArray(own.signers) && own.signers.filter((s) => s.weight > 0).length > 1) add("STELLAR_MULTISIG", "info", req.wallet, { signers: own.signers.length });
 
   const recipients = new Set(); // whom the wallet sends money to, for the address-poisoning check
+  // Whether the wallet checked is one that signs here: given as `from`, and the source of the transaction, of an
+  // operation or of an authorization. If not, the account that has to sign may be another one in it.
+  const walletKnown = req.fromGiven && (txSource === req.wallet || req.feeSource === req.wallet || tx.operations.some((op) => (base(op.source) || txSource) === req.wallet || (op.type === "invokeHostFunction" && authorizations(op, txSource).some((a) => a.signer === req.wallet))));
+  const atRisk = (account, op, code) => add("OTHER_ACCOUNT_AT_RISK", "orange", account, { op, account, checked: req.wallet, found: [code], effect: "this transaction does something dangerous to another account, not to the wallet checked; if you sign for that account, send it as from" });
   for (const [i, op] of tx.operations.entries()) {
     const source = base(op.source) || txSource;
     const mine = source === req.wallet;
@@ -236,7 +240,10 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
       }
       // What the wallet authorizes: its address credentials, or the transaction source's own (source-account) credentials.
       for (const a of authorizations(op, txSource)) {
-        if (a.signer !== req.wallet) continue;
+        if (a.signer !== req.wallet) {
+          if (!walletKnown && a.calls.some((c) => c.fn === "approve" && c.args[0] === a.signer)) atRisk(a.signer, i, "STELLAR_TOKEN_APPROVE");
+          continue;
+        }
         for (const c of a.calls) {
           if (c.deploy) { add("STELLAR_CONTRACT_DEPLOY", "info", req.wallet, { op: i }); continue; }
           if (c.fn === "approve" && c.args[0] === req.wallet && c.args[1] && c.args[1] !== req.wallet) {
@@ -250,6 +257,11 @@ export async function stellarReasons(req, { fetchImpl = globalThis.fetch } = {})
         }
       }
       continue;
+    }
+    if (!mine && !walletKnown) {
+      if (op.type === "accountMerge" && base(op.destination) !== source) atRisk(source, i, "STELLAR_ACCOUNT_MERGE");
+      if (op.type === "setOptions" && op.signer && Number(op.signer.weight) !== 0) atRisk(source, i, "STELLAR_SIGNER_ADDED");
+      if (op.type === "setOptions" && op.masterWeight !== undefined && Number(op.masterWeight) === 0) atRisk(source, i, "STELLAR_MASTER_KEY_DISABLED");
     }
     if (!mine) { add("STELLAR_OTHER_SOURCE", "info", source, { op: i, note: "an operation of another account in this transaction; that account signs for it" }); continue; }
 

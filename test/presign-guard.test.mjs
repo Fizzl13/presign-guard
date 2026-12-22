@@ -1480,6 +1480,15 @@ test("simulation: an approval the call doesn't show, an NFT leaving, or a failin
   assert.match(broke.body.reasons.find((x) => x.code === "SIMULATION_FAILS").details.error, /^insufficient funds/);
 });
 
+test("simulation: approve(spender, 0) on an NFT contract hands over token id 0; on a token it revokes", async () => {
+  const call = { type: "transaction", chainId: 8453, from: SENDER, to: TOKEN, data: approveData(EOA, 0) };
+  const id0 = { address: TOKEN, topics: [T.approval, topic(SENDER), topic(EOA), simWord(0)], data: "0x" };
+  const nft = await withSim({ status: "0x1", logs: [id0] }, () => check(call));
+  assert.deepEqual([nft.body.verdict, nft.body.reasons.find((x) => x.code === "HIDDEN_APPROVAL")?.subject], ["orange", EOA]);
+  const revoke = await withSim({ status: "0x1", logs: [logs.approve(TOKEN, SENDER, EOA, 0)] }, () => check(call));
+  assert.deepEqual([revoke.body.verdict, revoke.body.reasons.some((x) => x.code === "HIDDEN_APPROVAL")], ["green", false]);
+});
+
 test("simulation: a plain approve call is not a hidden approval; no from, SIMULATION=off or every RPC down: no simulation", async () => {
   const approve = await withSim({ status: "0x1", logs: [logs.approve(TOKEN, SENDER, ROUTER, 1000000)] },
     () => check({ type: "transaction", chainId: 8453, from: SENDER, to: TOKEN, data: approveData(ROUTER, 1000000) }));
@@ -1738,4 +1747,200 @@ test("EIP-7702: Bitget Wallet's unverified 7702 Logic is named, and stays red / 
   // Other unverified code has no name.
   const other = await check({ type: "authorization", chainId: 8453, address: UNVERIFIED_IMPL });
   assert.equal(other.body.reasons.find((x) => x.code === "AUTHORIZATION_TO_UNVERIFIED_CONTRACT").details, undefined);
+});
+
+// ---------- Requests that used to get a better verdict than they deserve ----------
+
+const word32 = (a) => "0x" + String(a).replace(/^0x/, "").toLowerCase().padStart(64, "0");
+const sevOf = (r, code) => r.body.reasons?.find((x) => x.code === code)?.severity;
+const SIGNED_BY = "0x9999999999999999999999999999999999999991";
+const fieldsOf = (list) => list.map(([name, type]) => ({ name, type }));
+const EIP2612 = { Permit: fieldsOf([["owner", "address"], ["spender", "address"], ["value", "uint256"], ["nonce", "uint256"], ["deadline", "uint256"]]) };
+const DAI_PERMIT = { Permit: fieldsOf([["holder", "address"], ["spender", "address"], ["nonce", "uint256"], ["expiry", "uint256"], ["allowed", "bool"]]) };
+const permit = (types, message) => ({ type: "signature", chainId: 8453, typedData: { domain: { name: "T", version: "1", chainId: 8453, verifyingContract: TOKEN }, primaryType: "Permit", types, message } });
+
+test("Permit: the signed type says which permit it is; an extra `allowed` is not a revoke, and only a plain false is", async () => {
+  const soon = String(Math.floor(Date.now() / 1000) + 600);
+  const plain = { owner: USER, spender: EOA, value: MAX256, nonce: "0", deadline: soon };
+  for (const extra of [{}, { allowed: false, expiry: "0" }]) assert.equal((await check(permit(EIP2612, { ...plain, ...extra }))).body.verdict, "red");
+  const both = await check(permit({}, { ...plain, allowed: false }));
+  assert.equal(both.status, 400);
+  const dai = (allowed) => check(permit(DAI_PERMIT, { holder: USER, spender: EOA, nonce: "0", expiry: soon, allowed }));
+  for (const allowed of [true, 1, "1", "false"]) assert.equal((await dai(allowed)).body.verdict, "red", JSON.stringify(allowed));
+  assert.equal((await dai(false)).body.verdict, "green");
+});
+
+test("calldata sent as `input` is judged like `data`, and the two may not differ", async () => {
+  const evil = approveData(EOA, MAX256);
+  const tx = { type: "transaction", chainId: 8453, to: TOKEN };
+  assert.equal((await check({ ...tx, input: evil })).body.verdict, "red");
+  assert.equal((await check({ ...tx, input: evil, data: evil.toUpperCase().replace("0X", "0x") })).body.verdict, "red");
+  assert.equal((await check({ ...tx, input: "", data: evil })).body.verdict, "red", "an empty one beside it says nothing");
+  const differ = await check({ ...tx, input: evil, data: "0x" });
+  assert.equal(differ.status, 400);
+  assert.match(differ.body.message ?? differ.body.error, /differ/);
+});
+
+test("OWS: every delegation and the call of an EIP-7702 transaction count; a transaction for another chain is denied, also with allow_unchecked", async () => {
+  const sig = { r: "0x" + "11".repeat(32), s: "0x" + "22".repeat(32), yParity: 0 };
+  const auth = (address) => ({ address, chainId: 8453, nonce: 1, ...sig });
+  const fees = { nonce: 0, gas: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n };
+  const type4 = (list, data = "0x") => serializeTransaction({ chainId: 8453, type: "eip7702", to: TOKEN, data, ...fees, authorizationList: list }).slice(2);
+  const ZERO = "0x" + "0".repeat(40);
+  const ask = async (raw, config) => (await check(owsContext(raw, config))).body;
+  assert.equal((await ask(type4([auth(ZERO)]))).allow, true, "clearing the delegation is fine");
+  const call = await ask(type4([auth(ZERO)], approveData(EOA, MAX256)));
+  assert.deepEqual([call.verdict, call.allow], ["red", false]);
+  assert.match(call.reason, /UNLIMITED_APPROVAL_TO_EOA/);
+  const second = await ask(type4([auth(ZERO), auth(PHISH)]));
+  assert.deepEqual([second.verdict, second.allow, second.also.length], ["red", false, 1]);
+  const mixed = await ask(type4([auth(GOOD)], "0xdeadbeef"));
+  assert.ok(mixed.reasons.some((r) => r.code === "EIP7702_CALL_WITH_DELEGATION" && r.severity === "orange"));
+
+  const other = serializeTransaction({ chainId: 1, type: "eip1559", to: TOKEN, data: approveData(GOOD, 1000000), ...fees }).slice(2);
+  const noChain = serializeTransaction({ type: "legacy", to: TOKEN, data: approveData(GOOD, 1000000), nonce: 0, gas: 100000n, gasPrice: 1n }).slice(2);
+  for (const [raw, why] of [[other, /for chain 1/], [noChain, /no chain id/], [type4(Array(6).fill(auth(ZERO))), /at most 5/]]) for (const config of [undefined, { allow_unchecked: true, allow_orange: true }]) {
+    const r = await ask(raw, config);
+    assert.equal(r.allow, false);
+    assert.match(r.reason, why);
+  }
+});
+
+test("signed transaction: an EIP-7702 delegation in it is red, and a chainId that isn't its own is refused", async () => {
+  const sig = { r: "0x" + "11".repeat(32), s: "0x" + "22".repeat(32), yParity: 0 };
+  const signedWith = (address) => serializeTransaction({ chainId: 24101, type: "eip7702", to: USER, data: "0x", nonce: 0, gas: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, authorizationList: [{ address, chainId: 24101, nonce: 1, ...sig }] });
+  const r = await check({ type: "signed_transaction", chainId: 24101, signedTransaction: signedWith(PHISH) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(sevOf(r, "EIP7702_AUTHORIZATION"), "red");
+  assert.ok(r.body.subject.actions.some((a) => a.startsWith("delegate an account to")));
+  const cleared = await check({ type: "signed_transaction", chainId: 24101, signedTransaction: signedWith("0x" + "0".repeat(40)) });
+  assert.equal(sevOf(cleared, "EIP7702_AUTHORIZATION"), undefined);
+  assert.equal((await check({ type: "signed_transaction", chainId: 8453, signedTransaction: signedWith(PHISH) })).status, 400);
+});
+
+test("an approval call that doesn't decode is orange, not just another call", async () => {
+  const cut = approveData(EOA, MAX256).slice(0, -2);
+  const oddBool = "0xa22cb465" + word32(EOA).slice(2) + word32("2").slice(2);
+  for (const [to, data, fn] of [[TOKEN, cut, "approve"], [GOOD, oddBool, "setApprovalForAll"]]) {
+    const r = await check({ type: "transaction", chainId: 8453, to, data });
+    assert.equal(r.body.verdict, "orange");
+    assert.equal(r.body.reasons.find((x) => x.code === "MALFORMED_APPROVAL").details.function, fn);
+  }
+  assert.equal(sevOf(await check({ type: "transaction", chainId: 8453, to: GOOD, data: "0xdeadbeef" }), "MALFORMED_APPROVAL"), undefined);
+});
+
+test("Permit2's own approve is decoded and its events count in the simulation, as do ERC-1155 batches", async () => {
+  const data = "0x87517c45" + [TOKEN, EOA, "0x" + "f".repeat(40), "0x" + "f".repeat(12)].map((a) => word32(a).slice(2)).join("");
+  const direct = await check({ type: "transaction", chainId: 8453, to: PERMIT2, data });
+  assert.equal(direct.body.verdict, "red");
+  assert.ok(codes(direct).includes("UNLIMITED_APPROVAL_TO_EOA"));
+  const revoke = await check({ type: "transaction", chainId: 8453, to: PERMIT2, data: "0x87517c45" + [TOKEN, EOA, "0x0", "0x0"].map((a) => word32(a).slice(2)).join("") });
+  assert.equal(revoke.body.verdict, "green");
+  const event = (topic) => ({ address: PERMIT2, topics: [topic, word32(SIGNED_BY), word32(TOKEN), word32(EOA)], data: "0x" + word32("0x" + "f".repeat(40)).slice(2) + word32("0xffff").slice(2) });
+  for (const topic of ["0xda9fa7c1b00402c17d0161b249b1ab8bbec047c5a52207b9c112deffd817036b", "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec"]) {
+    const hidden = await withSim({ ...SIM_OK, logs: [event(topic)] }, () => check({ type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" }));
+    const found = hidden.body.reasons.find((x) => /^HIDDEN_APPROVAL/.test(x.code));
+    assert.equal(found?.subject, EOA, JSON.stringify(codes(hidden)));
+  }
+  const words = [64, 128, 1, 7, 1, 3].map((n) => word32(n.toString(16)).slice(2)).join("");
+  const batch = { address: GOOD, topics: ["0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb", word32(SIGNED_BY), word32(SIGNED_BY), word32(PHISH)], data: "0x" + words };
+  const r = await withSim({ ...SIM_OK, logs: [batch] }, () => check({ type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" }));
+  assert.deepEqual(r.body.simulation.changes.map((c) => [c.asset, c.to, c.tokenId]), [["erc1155", PHISH, "7"]]);
+});
+
+test("simulation: an approval behind fifty empty transfers, or next to a decoded one for someone else, is still found", async () => {
+  const T = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", A = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+  const noise = Array.from({ length: 60 }, () => ({ address: GOOD, topics: [T, word32(SIGNED_BY), word32(GOOD)], data: word32("0") }));
+  const approval = (to) => ({ address: TOKEN, topics: [A, word32(SIGNED_BY), word32(to)], data: "0x" + "f".repeat(64) });
+  const buried = await withSim({ ...SIM_OK, logs: [...noise, approval(EOA)] }, () => check({ type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" }));
+  assert.ok(codes(buried).some((c) => /^HIDDEN_APPROVAL/.test(c)), JSON.stringify(codes(buried)));
+  assert.deepEqual([buried.body.simulation.changes.length, buried.body.simulation.changesTotal], [50, 61]);
+  assert.ok(buried.body.simulation.changes.some((c) => c.type === "approve"), "the approval is among the changes shown");
+  const visible = { type: "transaction", chainId: 8453, from: SIGNED_BY, to: TOKEN, data: approveData(GOOD, 1000000) };
+  const beside = await withSim({ ...SIM_OK, logs: [approval(GOOD), approval(EOA)] }, () => check(visible));
+  assert.deepEqual(beside.body.reasons.filter((r) => /^HIDDEN_APPROVAL/.test(r.code)).map((r) => r.subject), [EOA]);
+  const only = await withSim({ ...SIM_OK, logs: [approval(GOOD)] }, () => check(visible));
+  assert.ok(!codes(only).some((c) => /^HIDDEN_APPROVAL/.test(c)));
+});
+
+test("an x402 quote without payTo, asset or amount is refused: there is nothing to compare the payment with", async () => {
+  const pay = (x402) => check({ type: "signature", chainId: 8453, typedData: { domain: { name: "USD Coin", version: "2", chainId: 8453, verifyingContract: TOKEN }, primaryType: "TransferWithAuthorization", types: {}, message: { from: USER, to: GOOD, value: "10000", validAfter: "0", validBefore: String(Math.floor(Date.now() / 1000) + 600), nonce: "0x" + "ab".repeat(32) } }, x402 });
+  const entry = { scheme: "exact", network: "eip155:8453", amount: "10000", asset: TOKEN, payTo: GOOD };
+  assert.equal((await pay(entry)).status, 200);
+  assert.equal((await pay({ accepts: [entry] })).status, 200, "one way to pay: that is the one");
+  const elsewhere = await pay({ accepts: [{ ...entry, payTo: EOA }] });
+  assert.equal(sevOf(elsewhere, "X402_RECIPIENT_MISMATCH"), "red");
+  for (const [x402, why] of [[{}, /payTo, asset, amount/], [{ accepts: [entry, entry] }, /one entry of the 402's accepts/], [{ ...entry, payTo: undefined }, /payTo/]]) {
+    const r = await pay(x402);
+    assert.equal(r.status, 400);
+    assert.match(r.body.message ?? r.body.error, why);
+  }
+});
+
+test("an empty or unreadable amount is refused, not read as zero (a revoke)", async () => {
+  for (const amount of ["", " ", "1e6", "0b11"]) assert.equal((await check({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount })).status, 400, JSON.stringify(amount));
+  assert.equal((await check({ type: "approval", chainId: 8453, token: TOKEN, spender: EOA, amount: " 0 " })).body.verdict, "green");
+  assert.equal((await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "0x0f4240" })).status, 200);
+});
+
+test("a token transfer to a sanctioned address is red, also when only the simulation shows it", async () => {
+  await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
+  try {
+    const amount = word32("0f4240").slice(2);
+    for (const data of ["0xa9059cbb" + word32(SANCTIONED).slice(2) + amount, "0x23b872dd" + word32(USER).slice(2) + word32(SANCTIONED).slice(2) + amount]) {
+      const r = await check({ type: "transaction", chainId: 8453, to: TOKEN, data });
+      assert.equal(r.body.reasons.find((x) => x.code === "SANCTIONED_ADDRESS")?.subject, SANCTIONED);
+    }
+    const inside = { address: TOKEN, topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", word32(SIGNED_BY), word32(SANCTIONED)], data: "0x" + amount };
+    const r = await withSim({ ...SIM_OK, logs: [inside] }, () => check({ type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" }));
+    const hit = r.body.reasons.find((x) => x.code === "SANCTIONED_ADDRESS");
+    assert.deepEqual([hit.subject, hit.details.inside, r.body.verdict], [SANCTIONED, true, "red"]);
+  } finally { resetOfac(); }
+});
+
+const topics = { transfer: "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", approval: "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925", permit: "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec" };
+const calls = { type: "transaction", chainId: 8453, from: SIGNED_BY, to: GOOD, data: "0xdeadbeef" };
+
+test("simulation: a Permit2 permit for the router being called, and an approval of nothing, are not hidden approvals", async () => {
+  const permitFor = (spender) => ({ address: PERMIT2, topics: [topics.permit, word32(SIGNED_BY), word32(TOKEN), word32(spender)], data: "0x" + word32("ffff").slice(2) + word32("ffff").slice(2) });
+  const spent = { address: TOKEN, topics: [topics.approval, word32(SIGNED_BY), word32(EOA)], data: word32("0") };
+  const cleared = { address: GOOD, topics: [topics.approval, word32(SIGNED_BY), word32("0"), word32("7")], data: "0x" };
+  const hidden = async (...logs) => (await withSim({ ...SIM_OK, logs }, () => check(calls))).body.reasons.filter((r) => /^HIDDEN_APPROVAL/.test(r.code)).map((r) => r.subject);
+  assert.deepEqual(await hidden(permitFor(GOOD), spent, cleared), []);
+  assert.deepEqual(await hidden(permitFor(EOA)), [EOA]);
+});
+
+test("a call that pays thousands of addresses: a look-alike or a sanctioned one among them is found, and the answer stays short", async () => {
+  const at = (n) => "0x" + n.toString(16).padStart(6, "0") + "5".repeat(28) + n.toString(16).padStart(6, "0");
+  const real = "0xabc1" + "1".repeat(32) + "beef", fake = "0xabc1" + "2".repeat(32) + "beef";
+  const paid = (to) => ({ address: GOOD, topics: [topics.transfer, word32(SIGNED_BY), word32(to)], data: word32("1") });
+  historyAnswer = [real, ...Array.from({ length: 1000 }, (_, i) => at((i + 1) * 4096 + 7))];
+  await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
+  try {
+    const started = Date.now();
+    const r = await withSim({ ...SIM_OK, logs: [...Array.from({ length: 20000 }, (_, i) => paid(at(i * 16 + 1))), paid(fake), paid(SANCTIONED)] }, () => check(calls));
+    assert.ok(Date.now() - started < 3000, `${Date.now() - started} ms`);
+    assert.ok(r.body.reasons.length < 80, String(r.body.reasons.length));
+    assert.equal(r.body.reasons.find((x) => x.code === "ADDRESS_POISONING")?.subject, fake);
+    assert.equal(r.body.reasons.find((x) => x.code === "SANCTIONED_ADDRESS")?.subject, SANCTIONED);
+  } finally { resetOfac(); historyAnswer = []; }
+});
+
+test("transaction: an empty value is none; an authorizationList is refused, not passed over", async () => {
+  assert.equal((await check({ ...calls, from: undefined, value: "" })).status, 200);
+  assert.equal((await check({ ...calls, from: undefined, authorizationList: [] })).status, 200);
+  const r = await check({ ...calls, from: undefined, authorizationList: [{ address: PHISH, chainId: 8453, nonce: 0 }] });
+  assert.equal(r.status, 400);
+  assert.match(r.body.message ?? r.body.error, /type "authorization"/);
+});
+
+test("OWS: a delegation for another chain is denied, also with allow_unchecked; explain explains a delegation with a call", async () => {
+  const sig = { r: "0x" + "11".repeat(32), s: "0x" + "22".repeat(32), yParity: 0 };
+  const raw = (chainId, data) => serializeTransaction({ chainId: 8453, type: "eip7702", to: TOKEN, data, nonce: 0, gas: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, authorizationList: [{ address: GOOD, chainId, nonce: 1, ...sig }] }).slice(2);
+  const denied = (await check(owsContext(raw(1, approveData(EOA, MAX256)), { allow_unchecked: true }))).body;
+  assert.equal(denied.allow, false);
+  assert.match(denied.reason, /for chain 1/);
+  const explained = await check(owsContext(raw(8453, "0xdeadbeef")), "/v1/check/explain");
+  assert.equal(explained.status, 200);
+  assert.ok(explained.body.explanation?.text);
 });

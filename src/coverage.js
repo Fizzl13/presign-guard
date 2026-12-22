@@ -143,7 +143,12 @@ export function evmCoverage(req, reasons, facts = {}) {
 // and the checks that said they couldn't run.
 export function genericCoverage(result) {
   const checked = (result.sources ?? []).map((s) => ({ check: s, what: SOURCES[s] ?? s }));
-  return finish(checked, unavailableFrom(result.reasons ?? []));
+  const not = unavailableFrom(result.reasons ?? []);
+  for (const r of result.reasons ?? []) {
+    if (r.code === "SOLANA_LOOKUP_TABLES" && r.details?.read === false) not.push({ check: "lookup_tables", because: "unavailable", why: "The address lookup tables couldn't be read: what happens to the accounts they bring in is unknown." });
+    if (r.code === "SOLANA_SIMULATION_PARTIAL") not.push({ check: "simulation", because: "unavailable", why: "Not every account the transaction writes to could be read back." });
+  }
+  return finish(checked, not);
 }
 
 // Adds checked, not_checked and checks_complete to a result that doesn't have them yet.

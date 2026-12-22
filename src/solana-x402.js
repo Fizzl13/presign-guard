@@ -5,6 +5,7 @@
 // asked. A transfer from the wallet to anyone else, or more than a leg asks, is red; a leg the transaction leaves
 // out (the facilitator then refuses it) or less than a leg asks is orange. Offline apart from deriving token accounts.
 import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+import { onlyEntry } from "./x402-requirements.js";
 
 const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -25,7 +26,7 @@ export class SolanaX402Error extends Error {
 // The requirements the agent says it is paying ({ accepted: {...} } or the entry itself), kept as sent: splits are
 // judged against the reference rules in paymentLegs, so a seller's broken splits become a reason, not a 400.
 export function parseSolanaRequirements(raw) {
-  const a = raw && typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : raw;
+  const a = raw && typeof raw === "object" && !Array.isArray(raw) && raw.accepted && typeof raw.accepted === "object" ? raw.accepted : onlyEntry(raw);
   if (!a || typeof a !== "object" || Array.isArray(a)) throw new SolanaX402Error("x402 must be the payment requirements you are paying: { accepted: { scheme, network, amount, asset, payTo, extra } }");
   const amount = a.amount ?? a.maxAmountRequired;
   if (typeof a.payTo !== "string" || !BASE58.test(a.payTo)) throw new SolanaX402Error("x402 payTo must be a Solana address");
@@ -76,16 +77,82 @@ async function ata(owner, tokenProgram, mint) {
 
 const u64 = (d, o) => (d.length >= o + 8 ? new DataView(d.buffer, d.byteOffset).getBigUint64(o, true) : null);
 
-// Token transfers the wallet (or an agent wallet it executes for) signs: Transfer and TransferChecked.
+// Programs an x402 payment uses besides the token transfer itself: compute budget, memo, creating the seller's token
+// account and Lighthouse, whose instructions only assert (wallets add them).
+const SYSTEM = "11111111111111111111111111111111";
+const PAYMENT_PROGRAMS = new Set([...TOKEN_PROGRAMS, ASSOCIATED_TOKEN, "ComputeBudget111111111111111111111111111111", "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo", "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95"]);
+const MPL_CORE = "CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d"; // its Execute (31) is unwrapped in agentExecutes
+const u32 = (d, o) => (d && d.length >= o + 4 ? new DataView(d.buffer, d.byteOffset).getUint32(o, true) : null);
+
+// A Token program Batch (255) as the instructions in it: [accounts, data length, data] each, over the accounts in
+// order (wanted: how many it takes). Any other instruction is itself.
+export function tokenInstructions(ix) {
+  if (!TOKEN_PROGRAMS.includes(ix.program) || ix.data?.[0] !== 255) return [ix];
+  const out = [];
+  let at = 1, account = 0;
+  while (at + 2 <= ix.data.length) {
+    const n = ix.data[at], len = ix.data[at + 1];
+    out.push({ program: ix.program, wanted: n, accounts: ix.accounts.slice(account, account + n), data: ix.data.subarray(at + 2, at + 2 + len) });
+    at += 2 + len;
+    account += n;
+  }
+  return out;
+}
+// Token instructions that move nothing by themselves, or that the general rules judge (authorities, closing).
+const TOKEN_QUIET = new Set([0, 1, 2, 5, 6, 7, 9, 10, 11, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+
+// System instructions that send SOL: [who pays, who gets it, where the lamports are], as positions. CreateAccount (0),
+// Transfer (2), CreateAccountWithSeed (3, the amount comes after a text), WithdrawNonceAccount (5), TransferWithSeed (11),
+// CreateAccountAllowPrefund (13).
+const SOL_OUT = { 0: [0, 1, 4], 2: [0, 1, 4], 3: [0, 1, null], 5: [4, 1, 4], 11: [1, 2, 4], 13: [1, 0, 4] };
+
+// What else moves money out of the wallet in the same transaction: SOL (System transfers and new accounts it funds),
+// burned tokens, and approvals that let someone else take them; and other programs the wallet's account goes into, whose effect isn't read here.
+function otherOutflows(req) {
+  const mine = new Set([req.wallet, ...(req.agentWallets ?? [])]);
+  const ixs = [...req.instructions, ...(req.agentExecutes ?? []).map((e) => e.inner).filter(Boolean)].flatMap(tokenInstructions);
+  const out = [];
+  for (const ix of ixs) {
+    if (ix.program === SYSTEM) {
+      const op = u32(ix.data, 0);
+      const [payer, to, amount] = SOL_OUT[op] ?? [];
+      if (payer !== undefined && !(op === 5 && mine.has(ix.accounts[to])) && (mine.has(ix.accounts[payer]) || (op === 11 && mine.has(ix.accounts[0])))) out.push({ kind: "sol", program: ix.program, to: ix.accounts[to] ?? null, lamports: amount === null ? null : String(u64(ix.data, amount)) });
+      else if (ix.accounts.some((a) => mine.has(a))) out.push({ kind: "program", program: ix.program, to: null, instruction: op });
+    } else if (TOKEN_PROGRAMS.includes(ix.program)) {
+      const op = ix.data?.[0];
+      if ((op === 8 || op === 15) && mine.has(ix.accounts[2])) out.push({ kind: "burn", program: ix.program, to: null, amount: String(u64(ix.data, 1)) });
+      else if (op === 4 || op === 13) { if (mine.has(ix.accounts[op === 4 ? 2 : 3])) out.push({ kind: "approve", program: ix.program, to: ix.accounts[op === 4 ? 1 : 2] ?? null, amount: String(u64(ix.data, 1)) }); }
+      else if (![3, 8, 12, 15, 26].includes(op) && !TOKEN_QUIET.has(op) && ix.accounts.some((a) => mine.has(a))) out.push({ kind: "program", program: ix.program, to: null, instruction: op ?? null });
+    } else if (!PAYMENT_PROGRAMS.has(ix.program) && !(ix.program === MPL_CORE && ix.data?.[0] === 31) && ix.accounts.some((a) => mine.has(a))) out.push({ kind: "program", program: ix.program, to: null });
+  }
+  return out;
+}
+
+// Token transfers the wallet (or an agent wallet it executes for) signs: Transfer, TransferChecked and Token-2022's
+// TransferCheckedWithFee.
 function walletTransfers(req) {
   const mine = new Set([req.wallet, ...(req.agentWallets ?? [])]);
-  const ixs = [...req.instructions, ...(req.agentExecutes ?? []).map((e) => e.inner).filter(Boolean)];
+  const ixs = [...req.instructions, ...(req.agentExecutes ?? []).map((e) => e.inner).filter(Boolean)].flatMap(tokenInstructions);
   const out = [];
   for (const ix of ixs) {
     if (!TOKEN_PROGRAMS.includes(ix.program)) continue;
     const op = ix.data?.[0];
     if (op === 3 && mine.has(ix.accounts[2])) out.push({ program: ix.program, destination: ix.accounts[1], mint: null, amount: u64(ix.data, 1) });
     if (op === 12 && mine.has(ix.accounts[3])) out.push({ program: ix.program, destination: ix.accounts[2], mint: ix.accounts[1], amount: u64(ix.data, 1) });
+    if (op === 26 && ix.data[1] === 1 && mine.has(ix.accounts[3])) out.push({ program: ix.program, destination: ix.accounts[2], mint: ix.accounts[1], amount: u64(ix.data, 2) });
+  }
+  return out;
+}
+
+// The simulation against the same requirements: more of the asset asked, or any of another token, left the wallet.
+export function solanaX402Simulated(sim, x) {
+  if (!sim?.ok) return [];
+  const left = new Map(); // mint -> base units
+  for (const c of sim.changes) if (c.type === "token" && !c.signer && c.raw !== undefined) left.set(c.mint, (left.get(c.mint) ?? 0n) - BigInt(c.raw));
+  const out = [];
+  for (const [mint, amount] of left) {
+    if (mint === x.asset && amount > BigInt(x.amount)) out.push({ code: "X402_AMOUNT_ABOVE_REQUIRED", severity: "red", subject: x.payTo, details: { reason: `the simulation takes ${amount} out of the wallet, more than the ${x.amount} the seller asked`, required: String(x.amount), paid: String(amount), simulated: true } });
+    if (mint !== x.asset && amount > 0n) out.push({ code: "X402_ASSET_MISMATCH", severity: "red", subject: mint, details: { reason: `the simulation takes ${amount} of mint ${mint} out of the wallet; the seller asked for ${x.asset}`, simulated: true } });
   }
   return out;
 }
@@ -125,6 +192,10 @@ export async function solanaX402Reasons(req, x) {
     }
     paid.set(leg, (paid.get(leg) ?? 0n) + (t.amount ?? 0n));
   }
+  const others = otherOutflows(req);
+  const moves = others.filter((o) => o.kind !== "program");
+  if (moves.length) add("X402_EXTRA_CALLS", "red", moves[0].to ?? req.wallet, { calls: moves, reason: "the transaction moves more out of the wallet, or lets someone else do so, than the payment the seller asked" });
+  else if (others.length) add("X402_EXTRA_CALLS", "orange", others[0].program, { calls: others, reason: "another program runs in this payment with the wallet's account: the 402 doesn't ask for it, and what it does isn't read here" });
   for (const leg of legs) {
     const got = paid.get(leg) ?? 0n;
     const who = leg.primary ? "payTo" : "split recipient";
