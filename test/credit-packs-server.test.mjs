@@ -1,0 +1,66 @@
+// The real server.js with credit packs on: a mock facilitator, a mock pass check and a local Redis, no network.
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createClient } from "redis";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const BUYER = "0x1111111111111111111111111111111111111111";
+const b64 = (v) => Buffer.from(JSON.stringify(v)).toString("base64");
+const hasRedis = spawnSync("redis-server", ["--version"]).status === 0;
+const until = async (fn, ms = 30_000) => { const end = Date.now() + ms; while (Date.now() < end) { try { const r = await fn(); if (r) return r; } catch { /* not up yet */ } await new Promise((r) => setTimeout(r, 100)); } throw new Error("timed out"); };
+
+test("credit packs on the real server: no vault credit and no replayed key, in any letter case", { skip: !hasRedis && "redis-server not installed", timeout: 90_000 }, async () => {
+  let settles = 0;
+  const mock = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.setHeader("content-type", "application/json");
+    const network = "eip155:84532";
+    if (req.url.endsWith("/supported")) return res.end(JSON.stringify({ kinds: [{ x402Version: 2, scheme: "exact", network }], extensions: [], signers: {} }));
+    if (req.url.endsWith("/verify")) return res.end(JSON.stringify({ isValid: true, payer: BUYER }));
+    if (req.url.endsWith("/settle")) return res.end(JSON.stringify({ success: true, transaction: `0x${++settles}`, network, payer: BUYER }));
+    res.end(JSON.stringify({ pass: { tier: "gold", until: Date.now() + 1e9 } }));
+  });
+  await new Promise((ok) => mock.listen(0, "127.0.0.1", ok));
+  const mockUrl = `http://127.0.0.1:${mock.address().port}`;
+  const redisPort = 20000 + Math.floor(Math.random() * 20000);
+  const redis = spawn("redis-server", ["--port", String(redisPort), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
+  const port = 40000 + Math.floor(Math.random() * 20000);
+  const client = createClient({ url: `redis://127.0.0.1:${redisPort}` });
+  client.on("error", () => {});
+  await until(async () => { if (!client.isOpen) await client.connect(); return (await client.ping()) === "PONG"; });
+  const server = spawn(process.execPath, ["server.js"], { cwd: ROOT, stdio: "ignore", env: { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), PAY_TO: "0x2222222222222222222222222222222222222222", X402_NETWORK: "eip155:84532", FACILITATOR_URL: mockUrl, PASS_STATUS_URL: mockUrl, PASS_JWKS_URL: mockUrl, CREDITS_REDIS_URL: `redis://127.0.0.1:${redisPort}`, BACKGROUND_JOBS: "off", OFAC_SDN: "off", SIMULATION: "off", XRPL_PAY_TO: "off", PUBLIC_URL: `http://127.0.0.1:${port}` } });
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    await until(async () => (await fetch(`${base}/v1/credits/100`)).status === 402);
+    const pay = async (path, id) => {
+      const ask = JSON.parse(Buffer.from((await fetch(base + path)).headers.get("payment-required"), "base64").toString("utf8"));
+      const accepted = ask.accepts.find((a) => a.network === "eip155:84532");
+      const payment = { x402Version: 2, resource: ask.resource, accepted, payload: { signature: "0x00", authorization: { from: BUYER, to: accepted.payTo, value: accepted.amount, validAfter: "0", validBefore: "99999999999", nonce: `0x${"1".repeat(64)}` } }, ...(id && { extensions: { "payment-identifier": { info: { required: false, id }, schema: {} } } }) };
+      return fetch(base + path, { headers: { "payment-signature": b64(payment) } });
+    };
+    for (const path of ["/v1/credits/100", "/V1/credits/100", "/v1/Credits/1000"]) {
+      const res = await pay(path);
+      assert.equal(res.status, 200, path);
+      assert.match((await res.json()).credit_key, /./);
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(await client.keys("fizzl-vault:*"), [], "a pack earns no vault credit");
+
+    // The same payment id again: a new payment, a new key, never the first buyer's key.
+    const id = "pay_order_0000000000000001";
+    const before = settles;
+    const first = await (await pay("/v1/credits/100", id)).json();
+    const second = await (await pay("/v1/credits/100", id)).json();
+    assert.equal(settles, before + 2);
+    assert.notEqual(first.credit_key, second.credit_key);
+  } finally {
+    server.kill();
+    await client.quit().catch(() => {});
+    redis.kill();
+    mock.close();
+  }
+});

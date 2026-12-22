@@ -5,6 +5,10 @@
 // The wallet's pass is known from the X-Fizzl-Pass proof on the call (when it lists the paying wallet) or from the
 // Agent Wallet's free check (GET wallet.fizzl.eu/v1/pass/status?wallet=…, kept 10 minutes). No client change needed.
 //
+// The credit is over the verified payment only: never on a repeated answer (payment-retry.js) or a header the paywall
+// didn't match against its own price, only over dollar stablecoins, and over res.locals.vaultCreditUsd at most when a
+// service sets it (Fizzl Pay: the seller's price passes through, so the credit is over Fizzl's fee).
+//
 // Spend: a call to a paid route with a valid X-Fizzl-Pass proof and no payment is paid from the vault when it holds
 // enough; a call that fails (4xx or 5xx) gets it back. Without enough credit the normal 402 applies.
 //
@@ -20,6 +24,7 @@ const MICRO = 1e6;
 const MAX_WALLETS = 50;
 import { createRequire } from 'node:module';
 const { sharedXrpRate } = createRequire(import.meta.url)('./xrp-rate.cjs');
+const SOLANA_USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const RLUSD_HEX = '524C555344000000000000000000000000000000';
 
 // One spelling per wallet (as the Agent Wallet's pass index): EVM addresses in lower case, others as they are.
@@ -41,7 +46,17 @@ export function usdOf(accepted) {
     if (accepted.asset === "XRP") return sharedXrpRate().usdOfDrops(amount); // drops at the current rate
     return accepted.asset === RLUSD_HEX && /^\d+(\.\d+)?$/.test(String(amount)) ? Number(amount) : null;
   }
+  // $AFUEL on Solana and CCD on Concordium also come in millionths, but of a token that isn't a dollar.
+  if (/^solana:/.test(String(accepted.network || '')) && accepted.asset !== SOLANA_USDC) return null;
+  if (/^ccd:/.test(String(accepted.network || '')) && String(accepted.asset).toUpperCase() === 'CCD') return null;
   return /^\d+$/.test(String(amount)) ? Number(amount) / (/^stellar:/.test(String(accepted.network || '')) ? 1e7 : 1e6) : null;
+}
+
+// The dollars a settled payment counts for, from its payload. Only x402 v2's accepted is compared with the server's own
+// requirement by the paywall (HTTP and MCP); in another version the field would be the buyer's word.
+export function paidUsdOf(payload) {
+  if (!payload || (payload.x402Version !== undefined && payload.x402Version !== 2)) return null;
+  return usdOf(payload.accepted || payload.requirements);
 }
 
 // What a finished call was paid: { payer, usd }, from the settlement header and the payment header (or MPP). Null
@@ -53,8 +68,10 @@ export function paidOf(req, res) {
   const settlement = decodeBase64Json(res.getHeader('PAYMENT-RESPONSE') || res.getHeader('X-PAYMENT-RESPONSE'));
   if (!settlement || settlement.success === false || !settlement.payer) return null;
   const payload = decodeBase64Json(req.headers['payment-signature'] || req.headers['x-payment']);
-  const usd = usdOf(payload && (payload.accepted || payload.requirements));
-  return usd > 0 ? { payer: settlement.payer, usd } : null;
+  const usd = paidUsdOf(payload);
+  const most = res.locals && res.locals.vaultCreditUsd;
+  const over = most === undefined || most === null ? usd : Math.min(usd, most);
+  return over > 0 ? { payer: settlement.payer, usd: over } : null;
 }
 
 // In-memory vault, for tests and local runs only.
@@ -149,6 +166,18 @@ export function redisVault(rawUrl, { log = console, connect = null, client: shar
   return store;
 }
 
+// Calls done(res) once, when the handler has ended the response: not on 'finish', which never comes when the caller
+// hung up first (the credit of a call that then failed would be gone).
+export function whenEnded(res, done) {
+  const end = res.end;
+  let called = false;
+  res.end = function (...args) {
+    const out = end.apply(this, args);
+    if (!called) { called = true; done(res); }
+    return out;
+  };
+}
+
 // The vault for a service. store: memoryVault() or redisVault(); pass: the createPassVerifier() of lib/fizzl-pass.js.
 export function createVault({ store, pass, statusUrl = STATUS_URL, fetchImpl = globalThis.fetch, now = () => Date.now(), log = console } = {}) {
   const known = new Map(); // wallet -> { tier|null, at }
@@ -234,7 +263,7 @@ export function createVault({ store, pass, statusUrl = STATUS_URL, fetchImpl = g
       req.fizzlCredits = { vault: micro, cost: 0 };
       res.set('x-fizzl-vault', 'paid');
       res.set('Cache-Control', 'private, no-store');
-      res.on('finish', () => { if (res.statusCode >= 400) store.refund(wallets[0], micro, ttlFor(claims.tier)).catch(() => {}); });
+      whenEnded(res, () => { if (res.statusCode >= 400) store.refund(wallets[0], micro, ttlFor(claims.tier)).catch(() => {}); });
       next();
     };
   }

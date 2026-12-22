@@ -24,7 +24,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { createPaymentWrapper } from "@x402/mcp";
-import { usdOf } from "./fizzl-vault.js";
+import { paidUsdOf } from "./fizzl-vault.js";
 import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
 import { merchantExtension } from "./merchant.js";
 import { parseRequest, analyze, explain } from "./presign-guard.js";
@@ -618,7 +618,7 @@ function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLI
         })(args, extra);
         // Credit back for a pass wallet, once the payment settled (src/fizzl-vault.js).
         const settled = out && !out.isError && out._meta && out._meta["x402/payment-response"];
-        if (vault && settled && settled.success && settled.payer) vault.creditSettled({ payer: settled.payer, usd: usdOf(offered && offered.accepted), req: caller.req }).catch(() => {});
+        if (vault && settled && settled.success && settled.payer) vault.creditSettled({ payer: settled.payer, usd: paidUsdOf(offered), req: caller.req }).catch(() => {});
         return out;
       }
     );

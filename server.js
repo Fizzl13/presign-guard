@@ -61,7 +61,7 @@ import { internalAccess, unlessInternal } from "./src/internal.js";
 import { createSigner, signPaidResponses, verifyReceipt, ALGORITHM, AUTHORITY, SERVICE } from "./src/receipt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { signPageRouter } from "./src/sign-page.js";
-import { creditCosts, creditsRouter, packRoutes, payWithCredits, redisStore, withCreditsHint, CREDIT_HEADER } from "./src/credits.js";
+import { creditCosts, creditsRouter, isPackRoute, packRoutes, payWithCredits, redisStore, withCreditsHint, CREDIT_HEADER } from "./src/credits.js";
 import { trustProxyHops } from "./src/proxy.js";
 import { jevStatus, jevSelfTest } from "./src/jev.js";
 import { simulationStatus, simulationSelfTest } from "./src/simulate.js";
@@ -391,8 +391,8 @@ const passVerifier = createPassVerifier({ jwksUrl: process.env.PASS_JWKS_URL || 
 // Fizzl Pass vault (src/fizzl-vault.js): credit back after a paid check by a pass wallet, and checks paid from the vault.
 // It shares the credits store's Redis connection; off without CREDITS_REDIS_URL.
 const vault = createVault({ store: creditStore?.client ? redisVault(null, { client: creditStore.client }) : null, pass: passVerifier, statusUrl: process.env.PASS_STATUS_URL || undefined });
-// Buying a credit pack earns no credit back.
-app.use((req, res, next) => { if (req.path.startsWith("/v1/credits/")) res.locals.noVaultCredit = true; next(); });
+// Buying a credit pack earns no credit back (the router and the paywall take any letter case, so this does too).
+app.use((req, res, next) => { if (isPackRoute(req)) res.locals.noVaultCredit = true; next(); });
 app.use(vault.creditBack());
 app.get("/v1/vault", vault.balanceHandler());
 const allowFreeQuick = async (ip, req) => { const { key, factor } = await limitKeyOf(passVerifier, req, ip); return freeLimiter(key, factor); };
@@ -435,7 +435,8 @@ app.use(partnerKeys({ priceOf: routeUsd }));
 const injectionJson = express.json({ limit: "160kb" });
 app.post("/v1/injection", (req, res, next) => injectionJson(req, res, () => next())); // a bad body still gets its 402 first, then 400 once paid
 const paymentRetry = createPaymentRetry();
-app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal ? next() : paymentRetry.middleware(req, res, next)));
+// Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again.
+app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal || isPackRoute(req) ? next() : paymentRetry.middleware(req, res, next)));
 // Challenges (and so the Bazaar listing) name presign-guard.fizzl.eu, also when called on the Render address.
 const paywall = unlessInternal((req) => req.fizzlInternal === true, onPublicHost(PUBLIC_URL, paymentMiddleware(PAYWALL_ROUTES, resourceServer, undefined, undefined, false /* no start-up exit: src/facilitator-start.cjs fetches the kinds */)));
 if (MPP_SESSION) app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal ? next() : MPP_SESSION.middleware(req, res, next)));

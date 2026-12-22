@@ -17,6 +17,7 @@ import { stellarAccept } from "./stellar.js";
 import { xlayerAccept } from "./xlayer.js";
 import { monadAccept } from "./monad.js";
 import { extraEvmAccept } from "./extra-evm.js";
+import { whenEnded } from "./fizzl-vault.js";
 
 export const CREDIT_HEADER = "x-credit-key";
 export const PACKS = {
@@ -149,6 +150,9 @@ export function packRoutes(network, payTo, solana = null, xrpl = null, algorand 
   return routes;
 }
 
+// A credit pack's route (GET /v1/credits/100), in any letter case, as Express and the paywall match it.
+export const isPackRoute = (req) => String(req.path).toLowerCase().startsWith("/v1/credits/");
+
 // Free: how many credits a key has left.
 export function creditsRouter(express, { store, costs, publicUrl }) {
   const router = express.Router();
@@ -163,7 +167,7 @@ export function creditsRouter(express, { store, costs, publicUrl }) {
   });
   // Runs after the paywall: the payment for the pack is verified by now.
   router.get("/v1/credits/:size", async (req, res, next) => {
-    const pack = PACKS[req.params.size];
+    const pack = Object.hasOwn(PACKS, req.params.size) ? PACKS[req.params.size] : null;
     if (!pack) return next();
     const key = newKey();
     await store.issue(hashKey(key), pack.credits, CREDIT_TTL_DAYS);
@@ -201,7 +205,7 @@ export function payWithCredits({ store, costs }) {
     req.fizzlCredits = { cost };
     res.set("x-credit-status", "paid");
     res.set("x-credits-remaining", String(taken.credits));
-    res.on("finish", () => {
+    whenEnded(res, () => {
       if (res.statusCode >= 400) store.refund(hash, cost).catch((err) => console.warn(`[credits] refund failed: ${err.message}`));
     });
     next();

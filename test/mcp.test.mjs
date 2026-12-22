@@ -451,6 +451,17 @@ test("vault: a paid presign_check earns 10% back; then a check with the proof an
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(await store.balance([wallet]), 1000, "$0.01 paid: $0.001 back");
   await paying.close();
+  // x402 v1 in the payment: the library then compares only scheme and network, so its amount is the buyer's word.
+  const v1 = new Client({ name: "v1-agent", version: "1.0.0" });
+  await v1.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers } }));
+  const unpaid = await v1.callTool({ name: "presign_check", arguments: APPROVAL });
+  const payload = await payments.createPaymentPayload(unpaid.structuredContent ?? JSON.parse(unpaid.content[0].text));
+  const before = state.settle;
+  await v1.callTool({ name: "presign_check", arguments: APPROVAL, _meta: { "x402/payment": { ...payload, x402Version: 1, accepted: { ...payload.accepted, amount: "1000000000" } } } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(state.settle, before + 1, "taken as a payment");
+  assert.equal(await store.balance([wallet]), 1000, "but no credit over its own amount");
+  await v1.close();
   await store.credit(wallet, 9000, 86400); // topped up to the $0.01 a presign_check costs
 
   const plain = new Client({ name: "vault-agent", version: "1.0.0" });

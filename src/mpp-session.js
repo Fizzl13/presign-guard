@@ -52,18 +52,20 @@ function decodeCredential(auth) {
   if (!m) return null;
   try { return JSON.parse(Buffer.from(m[1], "base64url").toString("utf8")); } catch { return null; }
 }
+// What a client does to its channel rather than pay a call with it.
+const MANAGED = new Set(["topUp", "close"]);
 // The credential's intent: "session", "charge" or null.
 export const credentialIntent = (auth) => decodeCredential(auth)?.challenge?.intent ?? null;
 
 // routes: { "POST /v1/check": "$0.01", ... }. Returns null when the operator key, recipient or store is missing.
-export function createMppSession({ operatorKey, recipient, secret, realm, routes, chainId = 4217, store, publicUrl, rpcUrl, settlementSchedule = { amount: "0.5", intervalMs: SWEEP_MS }, suggestedDeposit = "1", offer = true, log = console }) {
+export function createMppSession({ operatorKey, recipient, secret, realm, routes, chainId = 4217, store, publicUrl, rpcUrl, settlementSchedule = { amount: "0.5", intervalMs: SWEEP_MS }, suggestedDeposit = "1", offer = true, log = console, create = Mppx.create }) {
   if (!operatorKey || !recipient || !secret || !store) return null;
   const known = TEMPO_CHAINS[chainId];
   if (!known) throw new Error(`MPP sessions: unknown Tempo chain ${chainId}`);
   const account = privateKeyToAccount(operatorKey.trim().startsWith("0x") ? operatorKey.trim() : `0x${operatorKey.trim()}`);
   // mppx wants its own 32+ byte secret for challenge ids; derived from MPP_SECRET so there is nothing new to set.
   const secretKey = createHash("sha256").update(`mpp-session:${secret}`).digest("base64");
-  const mppx = Mppx.create({
+  const mppx = create({
     secretKey,
     realm,
     methods: [tempo.session({ account, recipient, operator: account.address, chainId, currency: known.currency, store, settlementSchedule, suggestedDeposit })],
@@ -79,6 +81,7 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
     const path = `${req.baseUrl || ""}${req.path}`;
     return patterns.find((p) => p.method === req.method && p.re.test(path))?.route ?? null;
   };
+  const routeAt = (req) => patterns.find((p) => p.re.test(`${req.baseUrl || ""}${req.path}`))?.route ?? null;
   const toRequest = (req) => {
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
@@ -106,9 +109,10 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
 
   // Before the MPP charge middleware and the x402 paywall.
   function middleware(req, res, next) {
-    const route = routeOf(req);
-    if (!route) return next();
     const auth = req.headers.authorization;
+    // A client sends its top-up or close of the channel as a POST to the route it pays, also when that route is a GET.
+    const route = routeOf(req) ?? (req.method === "POST" && MANAGED.has(decodeCredential(auth)?.payload?.action) ? routeAt(req) : null);
+    if (!route) return next();
     if (credentialIntent(auth) !== "session") {
       // offer false: no session challenge in the 402 (the header stays small); a channel already open still pays.
       if (!offer) return next();
@@ -130,10 +134,17 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
         res.locals.mppRefused = "session credential refused";
         return send(res, result.challenge);
       }
-      const receipt = result.withReceipt(new Response(null)).headers.get("payment-receipt");
+      const answered = result.withReceipt(new Response(null));
+      const receipt = answered.headers.get("payment-receipt");
       const rawId = decodeCredential(auth)?.payload?.channelId;
       const channelId = /^0x[0-9a-fA-F]{64}$/.test(rawId ?? "") ? norm(rawId) : null;
       if (channelId) await track(channelId).catch((err) => log.warn(`[mpp-session] track ${channelId}: ${err.message}`));
+      // A top-up, a close or a voucher without a request pays for no call: mppx then answers itself (a 204), and the
+      // route doesn't run. Only when it hands back our own empty 200 was this call paid from the channel.
+      if (answered.status !== 200) {
+        res.locals.noVaultCredit = true;
+        return send(res, answered);
+      }
       const payer = channelId ? (await store.get(channelId).catch(() => null))?.payer ?? null : null;
       req.mppPaid = { payer, amount: prices.get(route), session: true };
       res.locals.mppPayment = { usd: Number(prices.get(route)), network: known.name, payer, tx: null, channel: channelId, protocol: "mpp", intent: "session" };

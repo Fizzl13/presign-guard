@@ -84,6 +84,29 @@ test("middleware: signs 200 JSON on paid routes only; errors and free routes sta
   }
 });
 
+test("middleware: a call paid from credits, by a partner or over MPP names no x402 payment, also when a payment header came along", async () => {
+  const signer = createSigner({ RECEIPT_SIGNER_SECRET: SECRET });
+  const app = express();
+  app.use((req, _res, next) => { if (req.get("x-test-credits")) req.fizzlCredits = { cost: 1 }; if (req.get("x-test-mpp")) req.mppPaid = { payer: null }; if (req.get("x-test-partner")) req.fizzlInternal = true; next(); });
+  app.use(signPaidResponses(signer, ["GET /v1/token"]));
+  app.get("/v1/token", (_req, res) => res.json({ verdict: "green" }));
+  const server = app.listen(0);
+  const url = `http://127.0.0.1:${server.address().port}/v1/token`;
+  const header = Buffer.from(JSON.stringify({ x402Version: 2, accepted: { network: "eip155:8453", amount: "10000" }, payload: { authorization: { from: "0x0fD3D46E688855B24536df33BBa3dFa35b67445C", nonce: "0xabc" } } })).toString("base64");
+  try {
+    const paid = await (await fetch(url, { headers: { "payment-signature": header } })).json();
+    assert.equal(paid.receipt.payment.nonce, "0xabc");
+    const credits = await (await fetch(url, { headers: { "payment-signature": header, "x-test-credits": "1" } })).json();
+    assert.ok(credits.receipt);
+    assert.ok(!credits.receipt.payment);
+    for (const how of ["x-test-mpp", "x-test-partner"]) {
+      const other = await (await fetch(url, { headers: { "payment-signature": header, [how]: "1" } })).json();
+      assert.ok(other.receipt, how);
+      assert.ok(!other.receipt.payment, how);
+    }
+  } finally { server.close(); }
+});
+
 test("without a signer the middleware does nothing", async () => {
   const app = express();
   app.use(signPaidResponses(null, ["GET /v1/token"]));
@@ -180,4 +203,12 @@ test("certificate: a rotated key works as soon as it is certified; a wrong, fore
 
   const unsigned = await createSigner({ RECEIPT_SIGNER_SECRET: `${SECRET}-rotated` }).sign({ verdict: "green" }, { route: "r", input: {} });
   assert.equal(unsigned.receipt.cert, undefined, "no certificate configured: none in the receipt");
+});
+
+test("payment: an x402 v1 payload puts only what was signed in the receipt", () => {
+  const authorization = { from: "0x0fD3D46E688855B24536df33BBa3dFa35b67445C", to: "0x6B0F4651eD42893ab58139938175E4a69f175F25", value: "10000", nonce: "0xabc" };
+  const claimed = { network: "eip155:1", asset: "0xother", amount: "999000000", payTo: "0x0000000000000000000000000000000000000001" };
+  assert.deepEqual(paymentOf({ x402Version: 1, scheme: "exact", ...claimed, network: "base", accepted: claimed, payload: { signature: "0x11", authorization } }),
+    { network: "base", asset: null, amount: "10000", pay_to: authorization.to, payer: authorization.from, nonce: "0xabc", proof: "eip3009" });
+  assert.equal(paymentOf({ x402Version: 1, scheme: "exact", network: "xrpl", accepted: claimed, payload: { signedTxBlob: "AB" } }), null);
 });
