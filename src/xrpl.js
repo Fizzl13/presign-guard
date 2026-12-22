@@ -23,7 +23,8 @@
 // rules that need no ledger still apply. Fail-closed as in presign-guard.js: errors are non-2xx, never "green".
 
 import { createHash } from "node:crypto";
-import { domainAge, hostnameReputation, NEW_DOMAIN_DAYS } from "./pg1.js";
+import { hostnameReputation } from "./pg1.js";
+import { domainAge, NEW_DOMAIN_DAYS } from "./domain-age.js";
 import { secondOpinion } from "./jev.js";
 import { partySanctionsReasons } from "./ofac.js";
 
@@ -777,13 +778,15 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
     for (const s of tx.BatchSigners ?? []) parties.push(s.BatchSigner.Account);
   } else await judge(tx);
 
-  // The site asking for the signature: phishing lists and domain age (PG1), as for EVM checks.
+  // The site asking for the signature: phishing lists (PG1) and domain age (RDAP), as for EVM checks.
+  let siteSources = [];
   if (req.origin) {
     const [rep, domain] = await Promise.all([hostnameReputation(req.origin).catch(() => null), domainAge(req.origin).catch(() => null)]);
     if (rep?.verdict === "listed") add("PHISHING_SITE", "red", req.origin, { flaggedBy: ["pg1"], list: "MetaMask eth-phishing-detect", matchType: rep.matchType });
     else if (rep?.lookalikeOf) add("LOOKALIKE_SITE", "orange", req.origin, { lookalikeOf: rep.lookalikeOf });
     if (domain?.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
     else if (domain && !domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
+    siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep ? ["pg1"] : [])];
   }
 
   const sanctions = partySanctionsReasons(parties, { exclude: [tx.Account] });
@@ -810,7 +813,7 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
       ...(req.origin && { origin: req.origin }),
     },
     scope: "XRP Ledger transactions before signing: account takeover (SetRegularKey, SignerListSet, disabling the master key), AccountDelete, partial payments, fake RLUSD (and RLUSD look-alike names; other famous token names via the AI check), destinations that refuse or need a tag, trust lines to issuers that can claw back, freeze or charge a transfer fee, escrows, checks, payment channels and NFT offers that hand value to someone else, credentials issued for another account or accepted when there is nothing valid to accept, Batch transactions (every inner transaction judged; batches of several accounts that aren't all-or-nothing), permission delegation (DelegateSet that lets another account move funds), MPTs (opting in to one whose issuer can claw back, has locked it or charges a fee; fake RLUSD tickers; payments that would fail), vaults (deposits into vaults that lend without collateral, fixed-term funds that lock the deposit, vaults with a paper loss; withdrawals to another account; deposits and withdrawals that would fail) and loans (the terms and the borrower's effective yearly cost, flagged above 36%; loans and loan payments that would fail), every destination, new key, signer, delegate, token issuer, vault owner, lender and borrower against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. DEX orders are screened for the token bought and a limit far below the order book or AMM price; AMM pool funding for risky tokens. Not covered: full simulation of how an order fills.",
-    sources: [...(ledgerUsed ? ["xrpl-ledger"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(req.origin ? ["pg1"] : []), ...aiSources],
+    sources: [...(ledgerUsed ? ["xrpl-ledger"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...siteSources, ...aiSources],
     checkedAt: new Date().toISOString(),
   };
 }

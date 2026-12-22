@@ -38,7 +38,8 @@ import { nearAccept } from "./near-pay.js";
 import { refusalExtension } from "./refusal.js";
 import { paymentIdentifierExtension } from "./payment-retry.js";
 import { decodeFunctionData, encodeFunctionData, isAddress, isHex, parseAbi, recoverTransactionAddress, zeroAddress } from "viem";
-import { screenSanctions, domainAge, hostnameReputation, originHost, walletAge, NEW_DOMAIN_DAYS } from "./pg1.js";
+import { screenSanctions, hostnameReputation, originHost, walletAge } from "./pg1.js";
+import { domainAge, NEW_DOMAIN_DAYS } from "./domain-age.js";
 import { screenOfacLoaded, partySanctionsReasons } from "./ofac.js";
 
 // A plain wallet that receives an allowance or transfer right and has no
@@ -921,14 +922,15 @@ function parseSubject(body) {
 
 // ---------- analysis ----------
 
-// The requesting site's reasons: domain age (PG1), phishing lists (PG1 and GoPlus) and MetaMask's site scanner.
+// The requesting site's reasons: domain age (the registries' RDAP), phishing lists (PG1 and GoPlus) and MetaMask's site scanner.
 // domain is domainAge()'s answer, rep the [pg1, goplus, metamask] answers (null when not asked).
 function addOriginReasons(origin, domain, rep, add) {
   let pg1Used = false;
+  let rdapUsed = false;
   if (origin) {
     if (!domain) add("DOMAIN_AGE_UNAVAILABLE", "info", origin);
     else {
-      pg1Used = true;
+      rdapUsed = domain.found || domain.unregistered;
       if (domain.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
       else if (!domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
       else if (!domain.found) add("DOMAIN_AGE_UNKNOWN", "info", domain.domain);
@@ -961,7 +963,7 @@ function addOriginReasons(origin, domain, rep, add) {
     const unavailable = [...(pg1Rep ? [] : ["pg1"]), ...(gpPhish ? [] : ["goplus"]), ...(scan || process.env.METAMASK_SCAN !== "on" ? [] : ["metamask"])];
     if (unavailable.length) add("SITE_REPUTATION_UNAVAILABLE", "info", origin, { sources: unavailable });
   }
-  return { pg1Used, metamaskUsed };
+  return { pg1Used, rdapUsed, metamaskUsed };
 }
 
 // A Solana transaction (src/solana-tx.js): its instructions decoded, then simulated on the RPC to see what really
@@ -1033,7 +1035,7 @@ async function analyzeSolana(req) {
     },
     ...(sim && { simulation: sim }),
     scope: "Solana transactions before signing: token accounts handed to another owner (SetAuthority), the wallet handed to a program (System Assign), token delegates (Approve), durable nonces, closing token accounts to someone else, all also when hidden inside other programs (simulateTransaction: SOL and token balances, owners and delegates after); Metaplex agents: what a Core Execute makes the agent's own wallet do (an x402 payment, an approval, another program) and execution delegates that let an executive pay for the agent; every account involved (and the owners of the token accounts written to) against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a program may do later with a delegate it was given.",
-    sources: ["solana-rpc", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: ["solana-rpc", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1088,7 +1090,7 @@ async function analyzeAlgorand(req) {
       transactions: txns,
     },
     scope: "Algorand transactions before signing: rekeying the account to another key, closing the account or an asset holding to someone else, clawback transfers, fake USDC/USDt (and assets named ALGO), opting in to assets with a clawback or frozen by default, app updates, deletes and clear-state, asset control addresses handed over or cleared, giving up consensus participation, fees far above normal, transactions from a group that wasn't sent whole, and whether the group would fail (algod simulate, with the amounts a close would send), every receiver, close-to, rekey and other sender against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what an app's program does with the state it keeps for you.",
-    sources: [...(rules.nodeUsed || sim ? ["algod"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.nodeUsed || sim ? ["algod"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1152,7 +1154,7 @@ async function analyzeStellar(req) {
     },
     ...(sim && sim.ok && { simulation: { ok: true, changes: sim.changes } }),
     scope: "Stellar transactions before signing: merging the account into another, adding a signer or switching off the master key, changed thresholds, payments, trustlines and DEX offers in a fake USDC or EURC, payments without a memo to accounts that require one (SEP-29), to accounts that don't exist, to a look-alike of an account the wallet dealt with before (address poisoning), path payments without a minimum, fees far above normal, and Soroban calls (x402 payments among them): token approvals the wallet authorizes, also in sub-calls, and the call simulated on a public Soroban RPC for the transfers and approvals it makes, every party against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a contract does beyond the token events it emits.",
-    sources: [...(rules.nodeUsed ? ["horizon"] : []), ...(sim ? ["soroban-rpc"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.nodeUsed ? ["horizon"] : []), ...(sim ? ["soroban-rpc"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1195,7 +1197,7 @@ async function analyzeNear(req) {
       actions: rules.operations,
     },
     scope: "NEAR transactions before signing: full-access keys added to the wallet, function-call keys and their gas allowance, the account deleted, contract code deployed over the wallet, the last full-access key deleted, NEAR Intents keys added (add_public_key on intents.near), tokens burned by a forced storage_unregister, fake USDC, USDT or wNEAR, look-alike accounts of well-known contracts, NEAR Intents messages before they are signed (token_diff swaps that only give or give back far less in dollars than they take, at NEAR Intents' own prices, keys added, fake tokens received, transfers and withdrawals to others, another verifier, long deadlines), also inside execute_intents, NFT approvals, deposits into NEAR Intents for someone else, large deposits to unknown contracts, meta transactions by their inner actions, every party against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a contract does beyond the call it is sent (NEAR has no public simulation).",
-    sources: [...(rules.rpcUsed ? ["near-rpc"] : []), ...(rules.pricesUsed ? ["near-intents-prices"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.rpcUsed ? ["near-rpc"] : []), ...(rules.pricesUsed ? ["near-intents-prices"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1233,7 +1235,7 @@ async function analyzeUserOp(req) {
     reasons,
     subject: { ...rules.subject, ...(req.origin && { origin: req.origin }) },
     scope: USEROP_SCOPE,
-    sources: ["rules", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: ["rules", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1294,7 +1296,7 @@ async function analyzeMessage(req) {
       preview: req.text !== null ? req.text.slice(0, 200) : null,
     },
     scope: "Plain message signatures (personal_sign, eth_sign): eth_sign and unreadable messages, Sign-In with Ethereum messages for another site than the one asking, and the requesting site's phishing-list status and domain age. A message moves no tokens by itself; what a site does with a signed message is not covered.",
-    sources: [...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(site.rdapUsed ? ["rdap"] : []), ...(site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1388,7 +1390,7 @@ async function analyzeAuthorization(req) {
       ...(req.origin && { origin: req.origin }),
     },
     scope: "EIP-7702 authorizations (delegating the wallet's code to a contract): whether the contract exists, is verified, flagged or on GoPlus's trust list, recently deployed or on the OFAC SDN list, an authorization valid on every chain, the wallet's current delegation (with from), and the requesting site's phishing-list status and domain age. What a verified contract's code does is not audited: delegating to any contract hands it the wallet.",
-    sources: [...new Set([...(d !== zeroAddress ? ["goplus", "chain-rpc"] : []), ...(req.from ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used || site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources])],
+    sources: [...new Set([...(d !== zeroAddress ? ["goplus", "chain-rpc"] : []), ...(req.from ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used || site.pg1Used ? ["pg1"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources])],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1456,7 +1458,7 @@ async function analyzeAny(req) {
   const ages = Promise.all(ageSubjects.map(async (address) => [address, await walletAge(address, req.chainId)]))
     .then((list) => new Map(list));
 
-  // OFAC SDN (our own copy of the Treasury list, PG1 while it isn't loaded) and RDAP (PG1) run alongside GoPlus;
+  // OFAC SDN (our own copy of the Treasury list, PG1 while it isn't loaded) and the domain registries (RDAP) run alongside GoPlus;
   // null = no list available, never an error.
   const pg1 = Promise.all([
     Promise.all([...screened].map(async (address) => [address, await screenParty(address)])),
@@ -1776,7 +1778,7 @@ async function analyzeAny(req) {
       history: Boolean(pastRecipients),
       intentSources: intent.sources,
     }),
-    sources: [...new Set(["goplus", "chain-rpc", ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used ? ["pg1"] : []), ...(metamaskUsed ? ["metamask"] : []), ...(sim?.source === "alchemy" || pastRecipients ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
+    sources: [...new Set(["goplus", "chain-rpc", ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used ? ["pg1"] : []), ...(metamaskUsed ? ["metamask"] : []), ...(sim?.source === "alchemy" || pastRecipients ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
     checkedAt: new Date().toISOString(),
   };
 }
