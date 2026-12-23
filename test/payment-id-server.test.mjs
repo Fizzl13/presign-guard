@@ -53,7 +53,7 @@ net.Server.prototype.listen = function (...args) {
 `;
 
 async function world(t) {
-  const w = { mode: "ok", booting: null, answer: null, landed: null, settles: 0, kept: new Map() };
+  const w = { mode: "ok", booting: null, answer: null, landed: null, settles: 0, back: 1, kept: new Map() }; // back: how many blocks ago the authorization was used; one is 2 s
   const hex = (n) => `0x${n.toString(16)}`, word = (h) => `0x${h.slice(2).toLowerCase().padStart(64, "0")}`;
   const chain = ({ id, method, params }) => {
     const latest = 5_000_000, a = w.landed, ok = (result) => ({ jsonrpc: "2.0", id, result });
@@ -62,9 +62,9 @@ async function world(t) {
     const logs = a ? [
       { address: USDC, topics: ["0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5", word(a.from), a.nonce], data: "0x" },
       { address: USDC, topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", word(a.from), word(a.to)], data: word(hex(BigInt(a.value))) },
-    ].map((l, i) => ({ ...l, logIndex: hex(i), transactionHash: TX, blockNumber: hex(latest - 1) })) : [];
+    ].map((l, i) => ({ ...l, logIndex: hex(i), transactionHash: TX, blockNumber: hex(latest - w.back) })) : [];
     if (method === "eth_getLogs") return ok(logs.filter((l) => l.topics[2] === params[0].topics[2]));
-    if (method === "eth_getTransactionReceipt") return ok({ status: "0x1", logs, blockNumber: hex(latest - 1), transactionHash: TX });
+    if (method === "eth_getTransactionReceipt") return ok({ status: "0x1", logs, blockNumber: hex(latest - w.back), transactionHash: TX });
     return { jsonrpc: "2.0", id, error: { message: `no ${method}` } };
   };
   const redis = (cmd, [key, value, options]) => {
@@ -173,6 +173,28 @@ async function signBoth(w, buyer) {
     overMpp: () => send(w, CHECK, { authorization: `Payment ${Buffer.from(JSON.stringify(wire)).toString("base64url")}` }),
   };
 }
+
+test("the authorization was spent on something else: the id is free once that is a minute old, and the answers say where that was read", async (t) => {
+  const w = await world(t);
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  w.mode = "lost";
+  assert.equal((await send(w, CHECK, encode(await sign(w, CHECK, buyer, "pay_0123456789abcdef")))).status, 402);
+  Object.assign(w, { mode: "ok", landed: { ...w.landed, value: "1" } });
+  const again = async () => send(w, CHECK, encode(await sign(w, CHECK, buyer, "pay_0123456789abcdef")));
+  const held = await again();
+  const { code, reason, check } = await held.json();
+  assert.deepEqual([held.status, code, reason], [409, "payment_open", "pending_finality"]);
+  assert.deepEqual([check.branch, check.block, check.margin_seconds], ["other_transfer", 5_000_000, 60]);
+  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, block=5000000, /);
+  assert.equal(w.settles, 1);
+  await w.stop();
+  w.back = 40;
+  await w.start();
+  const free = await again();
+  assert.equal(free.status, 200);
+  assert.match(free.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=free, .*margin-seconds=60, observed-seconds=(79|80|81)$/);
+  assert.equal(w.settles, 2);
+});
 
 test("one payment over x402 and over MPP: its answer over MPP is the only one", async (t) => {
   const w = await world(t);

@@ -18,21 +18,21 @@ const event = (topic, nonce = NONCE, address = USDC) => ({ address, topics: [top
 const transfer = (to, value, address = USDC, from = BUYER) => ({ address, topics: [TRANSFER, word(from), word(to)], data: word(hex(value)) });
 
 // A chain with a block every 2 s, the latest one `age` seconds after the payment was sent. tx: the logs of the one
-// transaction that used the nonce, 10 s after the payment was sent.
-function node({ age = 60, used = false, tx = null, status = 1, range = Infinity, fail = {}, stale = 0 } = {}) {
-  const latest = 5_000_000, latestTime = SENT + age - stale;
-  const numberAt = (time) => latest - Math.floor((SENT + age - time) / 2);
-  const logs = (tx ?? []).map((l, i) => ({ ...l, logIndex: hex(40 + i), transactionHash: TX, blockNumber: hex(numberAt(SENT + 10)) }));
+// transaction that used the nonce, 10 s after the payment was sent. off: how far this service's own clock is ahead.
+function node({ age = 60, used = false, tx = null, usedAt = 10, status = 1, range = Infinity, fail = {}, off = 0, times = {}, eventTime } = {}) {
+  const latest = 5_000_000, latestTime = SENT + age;
+  const numberAt = (time) => latest - Math.floor((latestTime - time) / 2);
+  const logs = (tx ?? []).map((l, i) => ({ ...l, logIndex: hex(40 + i), transactionHash: TX, blockNumber: hex(numberAt(SENT + usedAt)) }));
   const seen = [];
   const rail = createRail({
-    rpcs: { [NET]: ["https://one.test", "https://two.test"] }, log: { warn() {} },
+    rpcs: { [NET]: ["https://one.test", "https://two.test"] }, log: { warn() {} }, now: () => (SENT + (age || 0) + off) * 1000,
     fetchImpl: async (url, { body }) => {
       const { method, params } = JSON.parse(body);
       seen.push([new URL(url).hostname, method, params]);
       const answer = (result) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
       const error = (message) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message } }));
       if (fail[new URL(url).hostname]) throw new Error("down");
-      if (method === "eth_getBlockByNumber") { const n = params[0] === "latest" ? latest : Number(params[0]); return answer({ number: hex(n), timestamp: hex(latestTime - (latest - n) * 2) }); }
+      if (method === "eth_getBlockByNumber") { const n = params[0] === "latest" ? latest : Number(params[0]); return answer({ number: hex(n), timestamp: n === numberAt(SENT + usedAt) && eventTime !== undefined ? eventTime : times[new URL(url).hostname] ?? hex(latestTime - (latest - n) * 2) }); }
       if (method === "eth_call") return used === "garbage" ? answer("0x") : answer(word(used ? "0x1" : "0x0"));
       if (method === "eth_getLogs") {
         const [{ address, topics, fromBlock, toBlock }] = params;
@@ -43,34 +43,73 @@ function node({ age = 60, used = false, tx = null, status = 1, range = Infinity,
       return error("no such method");
     },
   });
-  return { rail, seen, ask: (t = terms) => rail.outcome(t, SENT * 1000) };
+  return { rail, seen, ask: (t = terms) => rail.outcome(t, (SENT + off) * 1000) };
 }
 const paidTx = [event(USED), transfer(SELLER, 10000)];
+// What the rail says besides `check`, and the part of `check` that differs.
+const said = ({ check, ...rest }) => (check ? { ...rest, is: `${check.branch} ${check.verdict} ${check.observed_seconds}` } : rest);
 
 test("landed: the authorization was used and the transfer right after it paid the seller this amount", async () => {
-  assert.deepEqual(await node({ used: true, tx: paidTx }).ask(), { state: "landed", tx: TX });
-  assert.deepEqual(await node({ used: true, tx: paidTx, age: 86_000 }).ask(), { state: "landed", tx: TX }, "also found a day later");
+  // Used 10 s after it was sent. Within the margin it is given all the same, and called provisional.
+  assert.deepEqual(said(await node({ used: true, tx: paidTx }).ask()), { state: "landed", tx: TX, is: "this_payment paid_provisional 50" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 70 }).ask()), { state: "landed", tx: TX, is: "this_payment paid_provisional 60" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 72 }).ask()), { state: "landed", tx: TX, is: "this_payment paid 62" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 86_000 }).ask()), { state: "landed", tx: TX, is: "this_payment paid 85990" }, "also found a day later");
   const small = node({ used: true, tx: paidTx, age: 4000, range: 100 });
-  assert.deepEqual(await small.ask(), { state: "landed", tx: TX }, "with a node that reads 100 blocks at a time");
+  assert.deepEqual(said(await small.ask()), { state: "landed", tx: TX, is: "this_payment paid 3990" }, "with a node that reads 100 blocks at a time");
   // Searched by payer and nonce, never by amount: two unrelated payments can have the same payer, seller and amount.
   const logs = small.seen.filter(([, m]) => m === "eth_getLogs");
   assert.ok(logs.every(([, , [f]]) => f.address === USDC && f.topics[1] === word(BUYER) && f.topics[2] === NONCE));
 });
 
-test("never: past validBefore unused, cancelled, or its nonce spent on another transfer", async () => {
-  assert.deepEqual(await node({ age: 361 }).ask(), { state: "never" });
-  assert.deepEqual(await node({ used: true, tx: [event(CANCELED)] }).ask(), { state: "never" });
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0)] }).ask(), { state: "never" }, "to the payer itself");
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(SELLER, 9999)] }).ask(), { state: "never" }, "another amount");
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask(), { state: "never" }, "to someone else");
+test("never: past validBefore unused, cancelled, or its nonce spent on another transfer, each more than a minute ago", async () => {
+  assert.deepEqual(said(await node({ age: 361 }).ask()), { state: "never", is: "expired free 61" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(CANCELED)] }).ask()), { state: "never", is: "cancelled free 62" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(BUYER, 0)] }).ask()), { state: "never", is: "other_transfer free 62" }, "to the payer itself");
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(SELLER, 9999)] }).ask()), { state: "never", is: "other_transfer free 62" }, "another amount");
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask()), { state: "never", is: "other_transfer free 62" }, "to someone else");
   // The seller paid in the same transaction, but by another authorization: this one paid nobody.
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0), event(USED, `0x${"08".repeat(32)}`), transfer(SELLER, 10000)] }).ask(), { state: "never" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(BUYER, 0), event(USED, `0x${"08".repeat(32)}`), transfer(SELLER, 10000)] }).ask()), { state: "never", is: "other_transfer free 62" });
 });
 
 test("open: unused and still valid, by the chain's own clock", async () => {
-  assert.deepEqual(await node({ age: 60 }).ask(), { state: "open", until: SENT + 360 });
-  assert.deepEqual(await node({ age: 360 }).ask(), { state: "open", until: SENT + 360 }, "a minute more, for blocks taken back");
-  assert.deepEqual(await node({ age: 4000, stale: 3900 }).ask(), { state: "open", until: SENT + 360 }, "a node that is behind frees nothing");
+  assert.deepEqual(said(await node({ age: 60 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" });
+  assert.deepEqual(said(await node({ age: 299 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" });
+  assert.deepEqual(said(await node({ age: 100, off: 299 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" }, "a node that is a little behind frees nothing");
+});
+
+// A chain can take back its last blocks: then the payment that was cancelled there can still land.
+test("open too: expired, cancelled or spent on another transfer, but inside the margin", async () => {
+  assert.deepEqual(said(await node({ age: 300 }).ask()), { state: "open", until: SENT + 360, is: "expired pending_finality 0" });
+  assert.deepEqual(said(await node({ age: 360 }).ask()), { state: "open", until: SENT + 360, is: "expired pending_finality 60" });
+  for (const [branch, tx] of [["cancelled", [event(CANCELED)]], ["other_transfer", [event(USED), transfer(OTHER, 10000)]]]) {
+    assert.deepEqual(said(await node({ age: 10, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 0` });
+    assert.deepEqual(said(await node({ age: 70, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 60` });
+    assert.deepEqual(said(await node({ age: 50, off: 200, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 40` }, "by the chain's own clock");
+    assert.equal((await node({ age: 72, used: true, tx }).ask()).state, "never");
+  }
+});
+
+test("a node that gives the block of the cancellation without a time frees nothing", async () => {
+  for (const eventTime of [null, "", "0x0", "-0x1", -5, "soon"]) assert.deepEqual(await node({ age: 20, used: true, tx: [event(CANCELED)], eventTime }).ask(), { state: "unknown" }, String(eventTime));
+});
+
+test("this service's clock runs ahead of the chain: a payment that landed right after it was sent is still found", async () => {
+  for (const off of [90, 200, 299]) assert.deepEqual(said(await node({ age: 100, off, usedAt: 2, used: true, tx: paidTx }).ask()), { state: "landed", tx: TX, is: "this_payment paid 98" }, `${off} s`);
+});
+
+test("cancelled after it had expired: found too, and free once that is a minute old", async () => {
+  const late = { used: true, tx: [event(CANCELED)], usedAt: 500 };
+  assert.deepEqual(said(await node({ ...late, age: 510 }).ask()), { state: "open", until: SENT + 560, is: "cancelled pending_finality 10" });
+  assert.deepEqual(said(await node({ ...late, age: 800 }).ask()), { state: "never", is: "cancelled free 300" });
+  assert.deepEqual(said(await node({ ...late, age: 800, range: 100 }).ask()), { state: "never", is: "cancelled free 300" });
+  assert.deepEqual(await node({ ...late, age: 86_000, range: 100 }).ask(), { state: "unknown", unclear: true }, "too far back for this node");
+});
+
+test("check: where it was read, in the chain's own time", async () => {
+  const at = { network: NET, block: 5_000_000, margin_seconds: 60 };
+  assert.deepEqual((await node({ age: 361 }).ask()).check, { branch: "expired", verdict: "free", ...at, block_time: SENT + 361, observed_seconds: 61 });
+  assert.deepEqual((await node({ age: 60, used: true, tx: paidTx }).ask()).check, { branch: "this_payment", verdict: "paid_provisional", ...at, block_time: SENT + 60, observed_seconds: 50 });
 });
 
 test("unknown: whatever leaves doubt", async () => {
@@ -82,29 +121,37 @@ test("unknown: whatever leaves doubt", async () => {
     "a transfer of another token": node({ used: true, tx: [event(USED), transfer(SELLER, 10000, token)] }),
     "a failed transaction": node({ used: true, tx: paidTx, status: 0 }),
     "no authorizationState": node({ used: "garbage" }),
+  })) assert.deepEqual(await n.ask(), { state: "unknown", unclear: true }, why);
+  for (const [why, n] of Object.entries({
     "no node answers": node({ age: 361, fail: { "one.test": true, "two.test": true } }),
+    "a block without a time": node({ age: NaN }),
+    "a time beyond all numbers": node({ times: { "one.test": "1e999", "two.test": "1e999" } }),
+    "every node hangs far behind": node({ age: 361, off: 301 }),
+    "every node is far ahead": node({ age: 361, off: -301 }),
   })) assert.deepEqual(await n.ask(), { state: "unknown" }, why);
   assert.deepEqual(await node({ age: 361 }).ask({ ...terms, network: "solana:x" }), { state: "unknown" });
   assert.deepEqual(await node({ age: 361 }).ask(null), { state: "unknown" });
   const second = node({ age: 361, fail: { "one.test": true } });
-  assert.deepEqual(await second.ask(), { state: "never" }, "one node down: the next is asked");
+  assert.equal((await second.ask()).state, "never", "one node down: the next is asked");
+  const behind = node({ age: 361, times: { "one.test": hex(SENT - 86_400) } });
+  assert.deepEqual(said(await behind.ask()), { state: "never", is: "expired free 61" }, "and so when one stands still");
 });
 
 test("at most so many look-ups a minute", async () => {
-  let clock = 0;
+  let clock = (SENT + 999) * 1000;
   const rail = createRail({ maxPerMinute: 2, now: () => clock, rpcs: { [NET]: ["https://one.test"] }, log: { warn() {} }, fetchImpl: async (_u, { body }) => new Response(JSON.stringify({ result: JSON.parse(body).method === "eth_call" ? word("0x0") : { number: "0x64", timestamp: hex(SENT + 999) } })) });
   const ask = async () => (await rail.outcome(terms, SENT * 1000)).state;
   assert.deepEqual([await ask(), await ask(), await ask()], ["never", "never", "unknown"]);
-  clock = 60_000;
+  clock += 60_000;
   assert.equal(await ask(), "never");
 });
 
 test("one payer gets a part of that, and a look-up ends in time", async () => {
-  let clock = 0, hang = false;
+  let clock = (SENT + 999) * 1000, hang = false;
   const rail = createRail({ maxPerPayer: 2, maxMs: 40, now: () => clock, rpcs: { [NET]: ["https://one.test", "https://two.test"] }, log: { warn() {} }, fetchImpl: async (_u, { body }) => (hang ? new Promise(() => {}) : new Response(JSON.stringify({ result: JSON.parse(body).method === "eth_call" ? word("0x0") : { number: "0x64", timestamp: hex(SENT + 999) } }))) });
   const ask = async (from) => (await rail.outcome({ ...terms, from }, SENT * 1000)).state;
   assert.deepEqual([await ask(BUYER), await ask(BUYER), await ask(BUYER), await ask(OTHER)], ["never", "never", "unknown", "never"]);
-  clock = 60_000;
+  clock += 60_000;
   hang = true;
   const from = Date.now();
   assert.equal(await ask(BUYER), "unknown");
