@@ -174,19 +174,22 @@ test("the same id and payer with another request: 409, nothing served or settled
   } finally { s.close(); }
 });
 
-test("an id is free again when its request failed without a charge", async () => {
-  let ok = false;
-  const s = await boot({ settleOk: () => ok });
-  try {
-    const btc = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
-    const buyer = privateKeyToAccount(generatePrivateKey());
-    const id = "pay_0123456789abcdef";
-    assert.equal((await get(btc, await pay(btc, buyer, id))).status, 402);
-    ok = true;
-    assert.equal((await get(eth, await pay(eth, buyer, id))).status, 200);
-    assert.equal((await get(btc, await pay(btc, buyer, id))).status, 409, "now it belongs to the other request");
-    assert.equal(s.counts().settled, 1);
-  } finally { s.close(); }
+test("a settlement that failed, or whose outcome nobody knows, keeps the id for its own request", async () => {
+  for (const fails of [() => false, () => { throw new Error("facilitator timed out"); }]) {
+    let ok = fails;
+    const s = await boot({ settleOk: () => ok() });
+    try {
+      const btc = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
+      const buyer = privateKeyToAccount(generatePrivateKey());
+      const id = "pay_0123456789abcdef";
+      assert.equal((await get(btc, await pay(btc, buyer, id))).status, 402);
+      ok = () => true;
+      assert.equal((await get(eth, await pay(eth, buyer, id))).status, 409, "the money may have moved");
+      assert.equal(s.counts().settled, 0);
+      assert.equal((await get(btc, await pay(btc, buyer, id))).status, 200, "the same request may try again");
+      assert.equal(s.counts().settled, 1);
+    } finally { s.close(); }
+  }
 });
 
 // The middleware alone, with a stub behind it that "settles".
@@ -246,5 +249,54 @@ test("an id is free again after the answers' day, and memory keeps a limited num
     assert.equal((await s.buy({ q: "b" })).status, 200, "the oldest was forgotten");
     clock = 1001;
     assert.equal((await s.buy({ q: "b" }, { payload: { authorization: { from: "0xC" } } })).status, 200);
+  } finally { s.close(); }
+});
+
+test("a copy of the same request that fails doesn't free the id while the other copy still runs", async () => {
+  const go = [];
+  const app = express();
+  app.use(express.json(), createPaymentRetry().middleware);
+  let settled = 0;
+  app.post("/buy", async (req, res) => { const ok = await new Promise((r) => { go.push(r); }); if (!ok) return res.status(502).json({ error: "no" }); settled++; res.set("payment-response", "x"); res.json({ q: req.body.q }); });
+  const http = await new Promise((resolve) => { const h = app.listen(0, "127.0.0.1", () => resolve(h)); });
+  const payment = Buffer.from(JSON.stringify({ x402Version: 2, payload: { authorization: { from: "0xA" } }, extensions: { "payment-identifier": { info: { required: false, id: "pay_0123456789abcdef" } } } })).toString("base64");
+  const buy = (q) => fetch(`http://127.0.0.1:${http.address().port}/buy`, { method: "POST", headers: { "content-type": "application/json", "payment-signature": payment }, body: JSON.stringify({ q }) });
+  try {
+    const one = buy("a"), two = buy("a");
+    while (go.length < 2) await tick();
+    go[0](false);
+    await Promise.race([one, two]);
+    assert.equal((await buy("b")).status, 409);
+    go[1](true);
+    await Promise.all([one, two]);
+    assert.equal((await buy("b")).status, 409);
+    assert.equal(settled, 1);
+  } finally { http.close(); }
+});
+
+test("a buyer that hung up still earns Fizzl Pass credit for its purchase", async () => {
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  const wallet = buyer.address.toLowerCase();
+  const store = memoryVault();
+  const vault = createVault({ store, fetchImpl: async () => ({ ok: true, json: async () => ({ pass: { tier: "gold", until: Date.now() + 86_400_000 } }) }) });
+  let go, dropped, started = false;
+  const hungUp = new Promise((r) => { dropped = r; });
+  const held = new Promise((r) => { go = r; });
+  const s = await boot({ before: (req, res, next) => vault.creditBack()(req, res, async () => { if (req.get("payment-signature") && !started) { started = true; res.on("close", dropped); await held; } next(); }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const header = await pay(url, buyer, "pay_0123456789abcdef");
+    const gone = new AbortController();
+    const lost = fetch(url, { headers: { "payment-signature": header }, signal: gone.signal }).catch(() => null);
+    while (!started) await tick();
+    gone.abort();
+    await lost;
+    await hungUp; // the server knows too: "finish" won't come any more
+    go();
+    while (!s.counts().settled) await tick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok((await store.balance([wallet])) > 0);
+    assert.deepEqual(await (await get(url, header)).json(), { pair: "BTC-USDT", n: 1 }, "and its answer is there");
+    assert.equal(s.counts().settled, 1);
   } finally { s.close(); }
 });

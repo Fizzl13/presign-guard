@@ -236,10 +236,10 @@ export function createVault({ store, pass, statusUrl = STATUS_URL, fetchImpl = g
     return { usd, balance_usd: usdText(taken.balance), refund: () => store.refund(wallets[0], micro, ttlFor(claims.tier)).catch(() => {}) };
   }
 
-  // Middleware for every request (before the paywall): after a paid call finishes, credit back.
+  // Middleware for every request (before the paywall): after a paid call ends, credit back, also when the buyer hung up.
   function creditBack() {
     return (req, res, next) => {
-      if (enabled()) res.on('finish', () => { creditPaid(req, res).catch((err) => log.warn(`[vault] credit: ${err.message}`)); });
+      if (enabled()) whenEnded(res, () => { creditPaid(req, res).catch((err) => log.warn(`[vault] credit: ${err.message}`)); });
       next();
     };
   }

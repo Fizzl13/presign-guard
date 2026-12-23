@@ -6,8 +6,8 @@
 //
 // The same id with another request (another route, query or body) is refused with a 409 before anything settles, as the
 // extension's specification asks (payment_identifier.md, "Request Binding"): it is a client's mistake, and a second
-// purchase would charge it for that. An id is used from the moment a request with it runs until that request failed
-// without a charge, else for as long as answers are kept. The exception is a Concordium transfer already on chain: that
+// purchase would charge it for that. An id is used from the moment a request with it runs until every such request failed
+// before its payment was sent to settle, else for a day (a settlement that failed may still have moved money). The exception is a Concordium transfer already on chain: that
 // money has moved, so a refusal would leave the buyer with neither the money nor an answer. It is a new purchase, known by
 // its own transaction (which PAYMENT-RESPONSE names); the id's first purchase keeps its request and its answer.
 import { createHash } from "node:crypto";
@@ -18,7 +18,7 @@ const KEPT_HEADERS = ["content-type", "payment-response", "cache-control"];
 const SWEEP_MS = 10 * 60_000;
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const MISMATCH = {
-  error: "This payment id was already used for another request. Nothing was charged for this one. Repeat that request exactly to get its answer again, or send this one with a new payment id.",
+  error: "This payment id was already used for another request. Nothing was charged for this one. Send it again with a new payment id.",
   code: "request_mismatch",
 };
 
@@ -31,7 +31,7 @@ const payerOf = (payment) => String(payment?.payload?.submittedTransaction?.hash
 
 export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 256 * 1024, maxUsed = 20_000, stuckMs = 15 * 60_000, now = () => Date.now() } = {}) {
   const answers = new Map(); // key → { status, headers, body, until }, oldest first
-  const used = new Map(); // buyer (id and payer) → { request, until }: which request the id was used for
+  const used = new Map(); // buyer (id and payer) → { request, until, running }: which request the id was used for
 
   function prune() {
     const t = now();
@@ -74,8 +74,9 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
       res.locals.noVaultCredit = true;
       return res.status(409).set("Cache-Control", "no-store").json(MISMATCH);
     }
-    // Used while this request runs; a request that never ends lets go of it after stuckMs.
-    const mine = before ? null : use(buyer, { request: mark, until: now() + stuckMs });
+    // Used while this request, or a copy of it, runs; a request that never ends lets go of it after stuckMs.
+    const mine = before ?? use(buyer, { request: mark, until: now() + stuckMs, running: 0 });
+    mine.running += 1;
     let sent = null;
     const send = res.send.bind(res);
     res.send = (body) => { sent = body; return send(body); };
@@ -84,8 +85,12 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
     const end = res.end;
     res.end = function (...args) {
       res.end = end;
-      if (res.statusCode < 400 && res.getHeader("payment-response")) {
-        use(buyer, { request: mark, until: now() + ttlMs });
+      const settling = res.getHeader("payment-response"); // also on a settlement that failed
+      const settled = res.statusCode < 400 && settling;
+      // running: 1 stands for the purchase itself, so a copy that fails later doesn't free the id.
+      if (settling) use(buyer, { request: mark, until: now() + ttlMs, running: 1 });
+      else if (--mine.running === 0 && used.get(buyer) === mine) used.delete(buyer);
+      if (settled) {
         const body = sent == null ? null : Buffer.isBuffer(sent) ? sent : Buffer.from(typeof sent === "string" ? sent : JSON.stringify(sent));
         if (body && body.length <= maxBytes) {
           const headers = {};
@@ -94,7 +99,7 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
           answers.set(key, { status: res.statusCode, headers, body, until: now() + ttlMs });
           prune();
         }
-      } else if (mine && used.get(buyer) === mine) used.delete(buyer);
+      }
       return end.apply(res, args);
     };
     next();
