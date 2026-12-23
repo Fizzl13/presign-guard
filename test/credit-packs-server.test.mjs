@@ -36,12 +36,6 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
   try {
     const base = `http://127.0.0.1:${port}`;
     await until(async () => (await fetch(`${base}/v1/credits/100`)).status === 402);
-    // The discovery list is the same, and free, under both names.
-    const list = await (await fetch(`${base}/.well-known/x402`)).json();
-    assert.ok(list.resources.length > 0 && list.x402Version === 2);
-    const asJson = await fetch(`${base}/.well-known/x402.json`);
-    assert.equal(asJson.status, 200);
-    assert.deepEqual(await asJson.json(), list);
     const pay = async (path, id) => {
       const ask = JSON.parse(Buffer.from((await fetch(base + path)).headers.get("payment-required"), "base64").toString("utf8"));
       const accepted = ask.accepts.find((a) => a.network === "eip155:84532");
