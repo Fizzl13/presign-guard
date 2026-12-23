@@ -29,22 +29,27 @@
 //            id stays with its request until the chain says how it ended (src/payment-rail.js):
 //              landed  the buyer paid, so a retry gets the answer that was made for it, and nothing is charged
 //              never   the id is free
-//              open    refused (409) until the payment can't land any more, unless the retry carries that same payment:
-//                      a chain takes it only once
-//              unknown (a network this can't read) the same
+//              open    refused (409) until the payment can't land any more
+//              unknown refused (409) too. On a network this can't read the same payment may go again: a chain takes it only
+//                      once, and nothing is ever given there on the chain's word
 //   paid     settled: the id stays with that purchase, also when its answer is no longer kept
 //   refunded a CCD transfer that was sent back: the same request may go again
 // All of it ends after a week (holdMs); answers are kept for a day (ttlMs).
 // A request that failed before its payment was sent frees the id. If a next request brings another payment, the chain is
 // asked about the first one all the same.
 //
-// One payment pays one answer: an authorization sent for two requests, here, over MPP (noteSent) or at another Fizzl service
-// on the same store, never gets an answer from the chain's word alone. Nor does one the facilitator refused in so many words:
-// when it landed all the same, somebody else sent it, perhaps for an answer of theirs. That word is for a payment whose end
-// nobody told: a crash, a timeout, a facilitator in trouble.
+// One payment pays one answer. Each request that works for an id is a run with a number of its own. Before its payment is
+// sent, the run writes three things down under that number: the id is its (one run at a time, also when two processes run
+// next to each other: the second one's payment is stopped), the authorization is its, and its answer. An answer is given on
+// the chain's word only when all three still name the same run. An authorization that is also sent for something else, here
+// (a paid MCP tool, a call without an id), over MPP (noteSent) or at another Fizzl service on the same store, is nobody's from
+// then on. So is one the facilitator refused in so many words: when it landed all the same, somebody else sent it, perhaps
+// for an answer of theirs. The chain's word is for a payment whose end nobody told: a crash, a timeout, a facilitator in
+// trouble.
 //
 // In memory, and with a store (src/answer-store.js) also outside this process, so a restart doesn't lose them.
-import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomBytes } from "node:crypto";
 import { authorizationOf } from "./payment-rail.js";
 import { PAYMENT_IDENTIFIER, declarePaymentIdentifierExtension, extractPaymentIdentifier } from "@x402/extensions/payment-identifier";
 
@@ -79,10 +84,11 @@ const refusal = (body, headers = {}) => ({ status: 409, headers: { "content-type
 const MISMATCH = refusal({ error: "This payment id was already used for another request. Nothing was charged for this one. Send it again with a new payment id.", code: "request_mismatch" });
 const ALREADY_PAID = refusal({ error: "This payment id already paid for this request, and its answer is no longer kept. Nothing was charged for this one. To buy it again, send it with a new payment id.", code: "already_paid" });
 const UNKNOWN = refusal({ error: "An earlier payment with this id was sent, and this service can't tell whether it went through. Nothing was charged for this one. Look that payment up in your wallet: if it did not go through, send this request with a new payment id.", code: "payment_unknown" });
+const NO_NODE = refusal({ error: "An earlier payment with this id was sent, and this service can't look up right now whether it went through. Nothing was charged for this one. Send the same request again in a minute; to buy it separately now, use a new payment id.", code: "payment_unknown" }, { "retry-after": "30" });
 // seconds comes from the buyer's own authorization (validBefore), which may name any year.
 const openUntil = (seconds, now) => refusal({ error: `An earlier payment with this id can still go through until ${new Date(Math.min(seconds, 253_402_300_799) * 1000).toISOString()}. Nothing was charged for this one. Send the same request again after that; to buy it separately now, use a new payment id.`, code: "payment_open" }, { "retry-after": String(Math.min(30, Math.max(10, Math.ceil(seconds - now / 1000)))) }); // it may land any moment, and then the answer is there
-const landedAlone = (tx, why = "but its answer is not kept here") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Write to frits@fizzl.eu with that transaction.`, code: "payment_landed", transaction: tx });
-const landedShared = (tx) => landedAlone(tx, "but it was also sent for something else, or by someone else, so this service can't tell whether it already had an answer");
+const landedAlone = (tx, why = "but its answer is not kept here") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Write to frits@fizzl.eu with that transaction; to buy it again now, use a new payment id.`, code: "payment_landed", transaction: tx });
+const landedShared = (tx) => landedAlone(tx, "but it may also have been sent for something else, or by someone else, so this service can't tell whether it already had an answer");
 // Reasons of a facilitator that say it had trouble: the payment may be on its way. Any other says that it was not sent, or
 // failed.
 const TROUBLE = /^settle_failed$|unexpected|pending|time[_ ]?d?[_ ]?out|unavailable|internal|network_error|node|rpc|rate[_ ]?limit|congest/i;
@@ -92,11 +98,14 @@ const UNKNOWN_END = { state: "unknown" };
 // apart (buy-server.js), so an id used on one route isn't free on another; `service` keeps the ids of services that share a
 // store apart. attach() it to the resource server that settles the payments. Entries are small; over max the oldest go.
 // A store that doesn't answer never stops a purchase: this process's own memory then decides alone.
-function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 60_000, store = null, service = "", rail = null, now = () => Date.now(), log = console } = {}) {
-  const used = new Map(); // buyer → { request, state: "sent" | "paid", payment: its fingerprint, terms: what the rail needs, at, until }
+function createUsedIds({ holdMs = 7 * 86_400_000, shareAgainMs = [6_000, 30_000, 120_000], max = 20_000, stuckMs = 15 * 60_000, store = null, service = "", rail = null, now = () => Date.now(), log = console } = {}) {
+  const used = new Map(); // buyer → { run, request, state: "sent" | "paid" | "refunded", payment: its fingerprint, terms: what the rail needs, at, until }
   const running = new Map(); // buyer → the request running now, see start()
   const unsent = new Map(); // buyer → the payment of a request that failed before it was sent: { payment, terms, at, until }
-  const auths = new Map(); // authorization → { holder, until }: which purchase it was sent for, or SHARED
+  const auths = new Map(); // authorization → { holder, until }: the run it was sent for, or SHARED
+  // The run that the code running now belongs to. A payment sent outside a run's own request (an MCP tool, a call without an
+  // id) has none, also when it carries the same id and payment.
+  const context = new AsyncLocalStorage();
   const SHARED = "shared";
   const scope = service ? `${service} ` : "";
   const nameOf = (buyer) => `${scope}id-use ${buyer}`;
@@ -104,9 +113,8 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
   const authOf = (payment, option) => (rail ? authorizationOf(payment, option) : null);
   const authOfTerms = (terms) => authOf({ payload: { authorization: terms } }, terms);
   const authName = (auth) => `sent-payment ${auth}`;
-  const holderOf = (buyer, request) => sha(`${scope}${buyer} ${request}`);
   // The same use of an id: read again from the store it is another object.
-  const same = (a, b) => a.state === b.state && a.payment === b.payment && a.at === b.at;
+  const same = (a, b) => a.state === b.state && a.run === b.run && a.at === b.at;
   const live = (map, key) => { const e = map.get(key); return e && e.until > now() ? e : null; };
   const warn = (what) => (err) => { log.warn?.(`[retry] ${what}: ${err.message}`); return null; };
   function put(map, key, entry, limit = max) {
@@ -116,29 +124,45 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
   }
   setInterval(() => { const t = now(); for (const map of [used, running, unsent, auths]) for (const [key, e] of map) if (e.until <= t) map.delete(key); }, SWEEP_MS).unref();
 
-  const packed = ({ until, looked, ...entry }) => ({ status: 0, headers: {}, body: Buffer.from(JSON.stringify(entry)), until });
+  const packed = ({ until, looked, over, ...entry }) => ({ status: 0, headers: {}, body: Buffer.from(JSON.stringify(entry)), until });
   const unpacked = (found) => ({ ...JSON.parse(found.body.toString("utf8")), until: found.until });
 
-  // Writes down which purchase this authorization is sent for; "shared" when it was sent for another one too, or when the
-  // store can't say.
+  // Writes down in the store that the id is this run's; false when another run was first. One run may come after a use that is
+  // over: the first that says so.
+  async function first(buyer, entry, after) {
+    const name = nameOf(buyer);
+    const found = await store.claim(name, packed(entry));
+    if (!found) return true;
+    const there = unpacked(found);
+    if (!after || !same(there, after)) { put(used, buyer, there); return false; }
+    if (await store.claim(`${name} after ${after.run} ${after.at}`, { status: 0, headers: {}, body: Buffer.from(entry.run), until: now() + stuckMs })) return false;
+    await store.put(name, packed(entry), { kind: "small" });
+    return true;
+  }
+  // Writes down which run this authorization is sent for; "shared" when it was sent for something else too, or when the store
+  // can't say.
   async function hold(auth, holder, until) {
-    const mine = live(auths, auth);
-    let ok = !mine || mine.holder === holder;
+    let ok = !live(auths, auth);
     if (ok && store) {
       try {
         const there = await store.claim(authName(auth), { status: 0, headers: {}, body: Buffer.from(holder), until });
         // Shared meanwhile: the same payment came in by another way while the store was asked.
-        ok = (!there || there.body.toString("utf8") === holder) && live(auths, auth)?.holder !== SHARED;
+        ok = !there && !live(auths, auth);
       } catch (err) { warn("payment not stored")(err); ok = false; }
     }
     if (ok) put(auths, auth, { holder, until }); else share(auth);
   }
-  function share(auth) {
+  // Another process may hold this authorization, and must hear that it is shared: a store that can't be written to now is tried
+  // again later (shareAgainMs).
+  function share(auth, tried = 0) {
     const until = now() + holdMs;
     put(auths, auth, { holder: SHARED, until });
-    store?.put(authName(auth), { status: 0, headers: {}, body: Buffer.from(SHARED), until }, { kind: "small" }).catch(warn("payment not stored"));
+    store?.put(authName(auth), { status: 0, headers: {}, body: Buffer.from(SHARED), until }, { kind: "small" }).catch((err) => {
+      warn("payment not stored")(err);
+      if (tried < shareAgainMs.length) setTimeout(() => share(auth, tried + 1), shareAgainMs[tried]).unref();
+    });
   }
-  // Sent for this purchase alone? null: the store can't say now.
+  // Sent for this run alone? null: the store can't say now.
   async function held(auth, holder) {
     const mine = live(auths, auth);
     if (mine && mine.holder !== holder) return false;
@@ -172,31 +196,32 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
     // The facilitator's word on a payment that did not settle.
     async failed({ paymentPayload, requirements, result, error }) {
       const why = text((result ?? error)?.errorReason);
-      if (!why || TROUBLE.test(why)) return;
-      // Sent before for this same purchase, and nobody said how that ended: this word is about the second time only.
-      const id = extractPaymentIdentifier(paymentPayload);
-      if (id && live(running, buyerOf(paymentPayload, id))?.again) return;
-      api.noteSent(paymentPayload, requirements);
+      if (why && !TROUBLE.test(why)) api.noteSent(paymentPayload, requirements);
     },
     // What this process knows of the id: the request running with it, or what it was used for.
-    known(buyer) { return live(running, buyer) ?? live(used, buyer); },
-    // What it was used for before this request, also before this process started.
+    known(buyer) {
+      const last = live(used, buyer);
+      return live(running, buyer) ?? (last?.over ? null : last);
+    },
+    // What it was used for before this request, also before this process started. over: that use is over, the id is free.
     async before(buyer) {
       const mine = live(used, buyer);
-      if (mine || !store) return mine;
+      if ((mine && !mine.over) || !store) return mine;
       try {
         const found = await store.get(nameOf(buyer));
-        if (!found || found.until <= now()) return null;
-        const entry = unpacked(found);
+        const entry = found && found.until > now() ? unpacked(found) : null;
+        if (!entry || (mine && same(mine, entry))) return mine;
         put(used, buyer, entry);
         return entry;
-      } catch (err) { return warn("store")(err); }
+      } catch (err) { warn("store")(err); return mine; }
     },
-    // save(): keeps the answer as it is now, for when only the chain knows that it was paid.
+    // A run. save(): keeps the answer as it is now, for when only the chain knows that it was paid. go(next): the request's
+    // own work, and nothing else, belongs to it. after: the use of the id that it comes after.
     start(buyer, request, payment, { save = async () => {} } = {}) {
-      const mine = { request, state: "running", payment, save, sending: false, sent: false, again: false, stopped: false, until: now() + stuckMs };
+      const mine = { run: randomBytes(12).toString("hex"), buyer, request, state: "running", payment, save, after: null, sent: false, stopped: false, until: now() + stuckMs };
       put(running, buyer, mine);
       mine.end = () => { if (running.get(buyer) === mine) running.delete(buyer); };
+      mine.go = (next) => context.run(mine, next);
       return mine;
     },
     // The last moment before a payment is sent. Never throws: that would stop the settlement.
@@ -205,38 +230,32 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
       // Nobody signs like that, and it could not be told apart from the same payment sent elsewhere.
       if (auth === "unreadable") return { abort: true, reason: "invalid_payload", message: "This payment's authorization can't be read. It was not sent." };
       try {
-        const terms = rail?.describe(paymentPayload, requirements) ?? null;
-        const payment = fingerprint(paymentPayload);
+        const mine = context.getStore();
+        if (!mine || mine.sent || mine.payment !== fingerprint(paymentPayload)) { if (auth) share(auth); return undefined; }
+        mine.sent = true;
+        const { run, buyer, request, payment, after } = mine;
         const until = now() + holdMs;
-        const id = extractPaymentIdentifier(paymentPayload);
-        const buyer = id && buyerOf(paymentPayload, id);
-        const mine = buyer && live(running, buyer);
-        // No id, or the payment is (also) being sent for something else than this request, such as a paid MCP tool.
-        if (!mine || mine.payment !== payment || mine.sending) { if (auth) share(auth); return undefined; }
-        mine.sending = true; // before anything is waited for: the same payment may come in twice at the same moment
-        if (auth) await hold(auth, holderOf(buyer, mine.request), until);
-        const entry = { request: mine.request, state: "sent", payment, terms, at: now(), until };
-        const [there] = await Promise.all([store ? store.claim(nameOf(buyer), packed(entry)).then((e) => e && unpacked(e)).catch(warn("id not stored")) : null, mine.save()]);
-        // Another process sent a payment with this id since this request looked: one of the two is enough.
-        if (there && !(there.state === "sent" && there.payment === payment)) {
+        const entry = { run, request, state: "sent", payment, terms: rail?.describe(paymentPayload, requirements) ?? null, at: now(), until };
+        // The id first. When another process works for it too, one of the two payments is enough, and the first one there keeps
+        // its authorization and its answer.
+        if (store && !(await first(buyer, entry, after).catch((err) => { warn("id not stored")(err); return true; }))) {
+          mine.stopped = true;
           return { abort: true, reason: "payment_id_in_use", message: "Another request with this payment id is being paid. This payment was not sent." };
         }
-        const earlier = there ?? live(used, buyer);
-        mine.again = earlier?.payment === payment;
-        put(used, buyer, mine.again ? { ...entry, at: Math.min(entry.at, earlier.at) } : entry);
-        mine.sent = true;
+        put(used, buyer, entry);
+        await Promise.all([auth ? hold(auth, run, until) : null, mine.save()]);
       } catch (err) { if (auth) share(auth); warn("before settling")(err); }
       return undefined;
     },
     // state: "refunded" when the money went back.
-    paid(buyer, { request, payment }, state = "paid") {
-      const entry = { request, state, payment, at: now(), until: now() + holdMs };
+    paid(buyer, { run, request, payment }, state = "paid") {
+      const entry = { run, request, state, payment, at: now(), until: now() + holdMs };
       put(used, buyer, entry);
       store?.put(nameOf(buyer), packed(entry), { kind: "small" }).catch(warn("id not stored"));
     },
     // Sent, but by a way that doesn't call beforeSettle.
-    sent(buyer, { request, payment }) {
-      const entry = { request, state: "sent", payment, terms: null, at: now(), until: now() + holdMs };
+    sent(buyer, { run, request, payment }) {
+      const entry = { run, request, state: "sent", payment, terms: null, at: now(), until: now() + holdMs };
       put(used, buyer, entry);
       store?.put(nameOf(buyer), packed(entry), { kind: "small" }).catch(warn("id not stored"));
     },
@@ -245,18 +264,18 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
       const id = extractPaymentIdentifier(paymentPayload);
       if (!id) return;
       const buyer = buyerOf(paymentPayload, id), payment = fingerprint(paymentPayload);
-      const mine = live(running, buyer);
+      const mine = context.getStore();
       if (mine?.payment === payment && !mine.sent) mine.stopped = true;
       const terms = rail?.describe(paymentPayload, requirements);
       if (terms) put(unsent, buyer, { payment, terms, at: now(), until: now() + holdMs }, 2000);
     },
     // How the payment of an earlier use ended: { state: "landed", tx, shared } | { state: "never" } | { state: "open", until } |
     // { state: "unknown" }. shared: it was sent for something else too; null when that can't be looked up now.
-    async outcome(buyer, entry) {
+    async outcome(entry) {
       if (!rail || !entry.terms) return UNKNOWN_END;
       const is = await look(entry);
       if (is.state !== "landed") return is;
-      const alone = await held(authOfTerms(entry.terms), holderOf(buyer, entry.request));
+      const alone = await held(authOfTerms(entry.terms), entry.run);
       return { ...is, shared: alone === null ? null : !alone };
     },
     // A payment this service did not send, and all the same went through (whoever holds a signed authorization can send
@@ -273,17 +292,6 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
       if (unsent.get(buyer) === entry) unsent.delete(buyer);
       return null;
     },
-    // Only the use that was looked at: while the chain was asked, the id may have been freed and used again.
-    async free(buyer, entry) {
-      const mine = used.get(buyer);
-      if (mine && !same(mine, entry)) return;
-      used.delete(buyer);
-      if (!store) return;
-      try {
-        const there = await store.get(nameOf(buyer));
-        if (there && same(unpacked(there), entry)) await store.del(nameOf(buyer));
-      } catch (err) { warn("id not freed")(err); }
-    },
     size: () => used.size,
     forgetLooks() { for (const map of [used, unsent]) for (const e of map.values()) delete e.looked; }, // for tests
   };
@@ -295,9 +303,8 @@ function createUsedIds({ holdMs = 7 * 86_400_000, max = 20_000, stuckMs = 15 * 6
 // onLanded({ work, tx, payer }): what a route does once it is paid never ran for a payment that only the
 // chain knows of. Such a route sets res.locals.afterPaid to what it takes (plain JSON); that is kept with the answer and
 // comes back here as `work`, before the buyer gets the answer. When it throws, the buyer hears payment_landed.
-// resend: whether a payment that can still land may be sent again, which runs the route again. false for Fizzl Buy and Fizzl
-// Pay, where each run pays a seller: the buyer hears payment_open until the chain has decided.
-function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max = 2000, maxBytes = 256 * 1024, maxTotalBytes = 64 * 1024 * 1024, waitMs = 60_000, maxWaiting = 200, stuckMs = 15 * 60_000, store = null, service = "", rail = null, onLanded = null, resend = true, now = () => Date.now(), log = console, used = createUsedIds({ holdMs, stuckMs, store, service, rail, now, log }) } = {}) {
+// onUnpaid({ work }): the chain says that this payment can't land any more, so what the route did for it may go.
+function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max = 2000, maxBytes = 256 * 1024, maxTotalBytes = 64 * 1024 * 1024, waitMs = 60_000, maxWaiting = 200, stuckMs = 15 * 60_000, store = null, service = "", rail = null, onLanded = null, onUnpaid = null, shareAgainMs, now = () => Date.now(), log = console, used = createUsedIds({ holdMs, shareAgainMs, stuckMs, store, service, rail, now, log }) } = {}) {
   const scope = service ? `${service} ` : "";
   const answers = new Map(); // key → { status, headers, body, until }, oldest first
   const running = new Map(); // key → a promise of how that request ended: its answer when it failed, else true
@@ -353,31 +360,37 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     return a && a.until > now() ? a : null;
   };
   const toStore = (key, answer, options) => store?.put(`${scope}${key}`, answer, options).catch((err) => log.warn?.(`[retry] not stored: ${err.message}`));
-  // An answer whose payment went to settle and nobody said it settled. Under a name of its own, so it is never taken for a
-  // paid one: only the chain's word gives it to the buyer.
-  const waitingFor = (key) => `unpaid ${key}`;
+  // An answer whose payment went to settle and nobody said it settled, by the run that made it. A name of its own, so it is
+  // never taken for a paid one, nor for another run's: only the chain's word gives it to the buyer.
+  const waitingOf = (buyer, { run }) => `unpaid ${buyer} ${run}`;
+  // Its payment can't land any more.
+  async function discard(name) {
+    const work = onUnpaid && (kept(name) ?? await inStore(name))?.work;
+    forget(name);
+    await store?.del(`${scope}${name}`).catch(() => {});
+    if (work) try { await onUnpaid({ work }); } catch (err) { log.warn?.(`[retry] unpaid work not undone: ${err.message}`); }
+  }
 
   // What the id was used for before decides: null to go on with this request, else the answer it gets.
   async function decide(key, buyer, request, payment, before) {
-    if (!before) {
+    if (!before || before.over) {
       const tx = await used.sentByOthers(buyer, payment);
       return tx ? landedAlone(tx) : null;
     }
     const same = before.request === request;
     if (before.state === "paid") return same ? ALREADY_PAID : MISMATCH;
-    if (before.state === "refunded") { if (same) await used.free(buyer, before); return same ? null : MISMATCH; }
-    const is = await used.outcome(buyer, before);
+    if (before.state === "refunded") return same ? null : MISMATCH;
+    const is = await used.outcome(before);
     if (is.state === "never") {
-      // The answer made for that payment goes too: another payment gets its own.
-      forget(waitingFor(key));
-      await Promise.all([used.free(buyer, before), store?.del(`${scope}${waitingFor(key)}`).catch(() => {})]);
-      return null;
+      before.over = true;
+      await discard(waitingOf(buyer, before)); // the answer made for that payment goes too: another payment gets its own
+      return decide(key, buyer, request, payment, before);
     }
     if (!same) return MISMATCH;
     if (is.state === "landed") {
       if (is.shared) return landedShared(is.tx);
       if (is.shared === null) return landedAlone(is.tx, "but its answer can't be looked up just now; send the same request again in a minute");
-      const { work, ...a } = kept(waitingFor(key)) ?? await inStore(waitingFor(key)) ?? {};
+      const { work, ...a } = kept(waitingOf(buyer, before)) ?? await inStore(waitingOf(buyer, before)) ?? {};
       if (!a.body) { log.error?.(`[retry] paid (${is.tx}) and its answer is gone`); return landedAlone(is.tx); }
       if (work) {
         try { await onLanded({ work, tx: is.tx, payer: before.terms.from }); } catch (err) {
@@ -392,9 +405,9 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       used.paid(buyer, before);
       return answer;
     }
-    // The chain takes it only once. Where every run costs us money, an answer that is waiting for it isn't made again.
-    if (before.payment === payment && (resend || is.state !== "open" || !(kept(waitingFor(key)) ?? await inStore(waitingFor(key))))) return null;
-    return is.state === "open" ? openUntil(is.until, now()) : UNKNOWN;
+    if (is.state === "open") return openUntil(is.until, now());
+    if (before.terms) return NO_NODE;
+    return before.payment === payment ? null : UNKNOWN; // the chain takes it only once
   }
 
   // payment: its fingerprint.
@@ -434,8 +447,8 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
         if (sent === null) return;
         const answer = { ...answerOf(res, sent, KEPT_HEADERS), ...(res.locals.afterPaid && { work: res.locals.afterPaid }), until: now() + ttlMs };
         if (answer.body.length > maxBytes) return;
-        keep(waitingFor(key), answer);
-        await toStore(waitingFor(key), answer, { kind: "waiting" });
+        keep(waitingOf(buyer, mine), answer);
+        await toStore(waitingOf(buyer, mine), answer, { kind: "waiting" });
       },
     });
     const finish = (how = true) => { clearTimeout(stuck); if (running.get(key) === done) running.delete(key); ended(how); };
@@ -446,6 +459,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       const [found, before] = await Promise.all([inStore(key), used.before(buyer)]);
       if (found) keep(key, found);
       answer = found ?? await decide(key, buyer, request, payment, before);
+      mine.after = before;
     } catch (err) { mine.end(); finish(); throw err; }
     if (answer) { mine.end(); finish(answer); return give(res, answer); }
     // Hung up meanwhile: go on all the same. A CCD payment is on chain already, so stopping here would lose it.
@@ -465,18 +479,18 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
         if (settled || res.locals.keepForRetry) used.paid(buyer, mine, settled ? "paid" : "refunded");
         else if (settling && !mine.sent) used.sent(buyer, mine);
         if (settled || res.locals.keepForRetry) {
-          forget(waitingFor(key));
+          forget(waitingOf(buyer, mine));
           const answer = sent === null ? null : { ...answerOf(res, sent, KEPT_HEADERS), until: now() + ttlMs };
           if (answer && answer.body.length <= maxBytes) {
             keep(key, answer);
             toStore(key, answer);
           }
-          if (mine.sent) store?.del(`${scope}${waitingFor(key)}`).catch(() => {}); // it ends by itself within a day
+          if (mine.sent) store?.del(`${scope}${waitingOf(buyer, mine)}`).catch(() => {}); // it ends by itself within a day
         }
       } finally { finish(res.statusCode >= 400 ? answerOf(res, sent, FAILED_HEADERS) : true); }
       return end.apply(res, args);
     };
-    return next();
+    return mine.go(next);
   }
 
   function middleware(req, res, next) {

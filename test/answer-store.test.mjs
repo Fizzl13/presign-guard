@@ -37,7 +37,7 @@ test('the store: no URL is no store; a Redis that does not answer is given up on
   assert.equal(redisAnswerStore(''), null);
   const hangs = redisAnswerStore('redis://127.0.0.1:6379', { log: quiet, timeoutMs: 20, connect: () => { const on = {}; return { on: (e, f) => { on[e] = f; }, connect: async () => on.ready(), get: () => new Promise(() => {}), incrBy: () => new Promise(() => {}) }; } });
   await until(() => hangs.ready);
-  await assert.rejects(hangs.get('k'), /did not answer/);
+  await assert.rejects(hangs.get('k'), /did not answer$/);
   await assert.rejects(hangs.put('k', { status: 200, headers: {}, body: Buffer.from('x'), until: Date.now() + 1000 }), /did not answer/);
   const answer = { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from([0, 255, 10]), until: 5 };
   const sealed = seal('key-a', answer);

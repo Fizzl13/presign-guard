@@ -28,7 +28,9 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
   const mockUrl = `http://127.0.0.1:${mock.address().port}`;
   const redisPort = 20000 + Math.floor(Math.random() * 20000);
   const redis = spawn("redis-server", ["--port", String(redisPort), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
-  const port = 40000 + Math.floor(Math.random() * 20000);
+  // A port the system says is free: a random one can be in use by a connection of another test.
+  const free = http.createServer();
+  const port = await new Promise((ok) => free.listen(0, "127.0.0.1", () => { const n = free.address().port; free.close(() => ok(n)); }));
   const client = createClient({ url: `redis://127.0.0.1:${redisPort}` });
   client.on("error", () => {});
   await until(async () => { if (!client.isOpen) await client.connect(); return (await client.ping()) === "PONG"; });

@@ -1,6 +1,7 @@
 // src/payment-retry.js: x402's payment-identifier, end to end through @x402/express with a signed Base payment.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
 import express from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
@@ -20,6 +21,7 @@ const chain = (says = { state: "open", until: Math.floor(Date.now() / 1000) + 30
   const rail = { says, asked: [], describe: createRail().describe, outcome: async (terms) => { rail.asked.push(terms); return rail.says; } };
   return rail;
 };
+const outside = new AsyncResource("another request"); // code run in it belongs to no request here
 // Redis as src/answer-store.js offers it, shared by "processes".
 const shared = () => {
   const kept = new Map();
@@ -31,7 +33,7 @@ const shared = () => {
     del: async (k) => { kept.delete(k); },
   };
 };
-async function boot({ settleOk = () => true, onSettle = async () => {}, rail = chain(), store = null, service = "", hook = true, onLanded = null, reason = "insufficient_funds" } = {}) {
+async function boot({ settleOk = () => true, onSettle = async () => {}, rail = chain(), store = null, service = "", hook = true, onLanded = null, onUnpaid = null, reason = "insufficient_funds", onServe = async () => {}, shareAgainMs } = {}) {
   let settled = 0, served = 0;
   const facilitator = {
     getSupported: async () => ({ kinds: [{ x402Version: 2, scheme: "exact", network: BASE }], extensions: [], signers: {} }),
@@ -39,12 +41,12 @@ async function boot({ settleOk = () => true, onSettle = async () => {}, rail = c
     settle: async (payload) => (await onSettle(payload), settleOk(payload) ? (settled++, { success: true, transaction: `0x${String(settled).padStart(64, "0")}`, network: BASE, payer: payload.payload.authorization.from }) : { success: false, errorReason: reason, transaction: "", network: BASE }),
   };
   const server = new x402ResourceServer(facilitator).register(BASE, new ExactEvmScheme());
-  const retry = createPaymentRetry({ rail, store, service, onLanded, log: { warn() {}, error() {} } });
+  const retry = createPaymentRetry({ rail, store, service, onLanded, onUnpaid, shareAgainMs, log: { warn() {}, error() {} } });
   if (hook) retry.attach(server);
   const app = express();
   app.use(retry.middleware);
   app.use(paymentMiddleware({ "GET /signal/:pair": { accepts: [{ scheme: "exact", price: "$0.01", network: BASE, payTo: PAY_TO }], description: "test", mimeType: "application/json", extensions: { ...paymentIdentifierExtension } } }, server));
-  app.get("/signal/:pair", (req, res) => { if (req.params.pair === "FAIL") return res.status(502).json({ error: "no" }); served++; if (req.params.pair === "WORK") res.locals.afterPaid = { order: served }; res.json({ pair: req.params.pair, n: served }); });
+  app.get("/signal/:pair", async (req, res) => { if (await onServe() === "fail" || req.params.pair === "FAIL") return res.status(502).json({ error: "no" }); served++; if (req.params.pair === "WORK") res.locals.afterPaid = { order: served }; res.json({ pair: req.params.pair, n: served }); });
   const http = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
   return { base: `http://127.0.0.1:${http.address().port}`, close: () => http.close(), counts: () => ({ settled, served }), retry, rail, server };
 }
@@ -199,7 +201,17 @@ test("a settlement that failed, or whose outcome nobody knows, keeps the id for 
       assert.equal(again.status, 409, "another payment for the same request could pay twice");
       assert.equal((await again.json()).code, hook ? "payment_open" : "payment_unknown", "without the hook nothing says what to look for");
       assert.equal(s.counts().settled, 0);
-      assert.equal((await get(btc, first)).status, 200, "the same payment may try again: a chain takes it once");
+      if (hook) {
+        assert.equal((await (await get(btc, first)).json()).code, "payment_open", "nor is that payment sent again while it can land");
+        s.rail.says = { state: "unknown" };
+        s.retry.forgetLooks();
+        const no = await get(btc, first);
+        assert.deepEqual([no.status, no.headers.get("retry-after"), (await no.json()).code], [409, "30", "payment_unknown"], "no node answers now");
+        s.rail.says = { state: "never" };
+        s.retry.forgetLooks();
+      }
+      assert.equal(s.counts().settled, 0);
+      assert.equal((await get(btc, hook ? await pay(btc, buyer, id) : first)).status, 200, "where the chain can't be asked the same payment may try again: a chain takes it once");
       assert.equal(s.counts().settled, 1);
     } finally { s.close(); }
   }
@@ -317,7 +329,7 @@ test("one payment sent for two requests pays one of them: the other gets no answ
       assert.equal(again.status, 409, `${where}, ${paidFirst}`);
       const no = await again.json();
       assert.deepEqual([no.code, no.transaction], ["payment_landed", tx]);
-      assert.match(no.error, /also sent for something else/);
+      assert.match(no.error, /may also have been sent for something else/);
     } finally { s.close(); if (t !== s) t.close(); }
   }
 });
@@ -367,28 +379,182 @@ test("a payment that went out next to this service, or that the facilitator call
       t.rail.says = { state: "landed", tx };
       const again = await get(`${t.base}/signal/BTC-USDT`, header);
       assert.equal(again.status, 409, how);
-      assert.match((await again.json()).error, /also sent for something else/);
+      assert.match((await again.json()).error, /may also have been sent for something else/);
     } finally { s.close(); if (t !== s) t.close(); }
   }
 });
 
-test("the same payment sent again before the first one landed: whatever is said of the second, the answer is there", async () => {
-  for (const reason of ["invalid_exact_evm_nonce_already_used", "invalid_exact_evm_transaction_failed", null]) {
-    let round = 0;
-    const s = await boot({ reason, settleOk: () => false, onSettle: async () => { if (++round === 1) throw new Error("timed out"); } });
+test("the same payment again before the first one landed: it is not sent or worked for twice, and its answer is there once it lands", async () => {
+  let sent = 0;
+  const s = await boot({ onSettle: async () => { sent++; throw new Error("timed out"); } });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+    assert.equal((await get(url, header)).status, 402);
+    assert.equal((await (await get(url, header)).json()).code, "payment_open");
+    s.rail.says = { state: "landed", tx: "0xabc" };
+    s.retry.forgetLooks();
+    const again = await get(url, header);
+    assert.equal(again.status, 200);
+    assert.deepEqual(await again.json(), { pair: "BTC-USDT", n: 1 });
+    assert.deepEqual([sent, s.counts().served], [1, 1]);
+  } finally { s.close(); }
+});
+
+// Two processes next to each other, as while a new version goes live. Both have read the store before either writes.
+const twins = async (store, options = {}) => {
+  let reached = 0, go;
+  const both = new Promise((r) => { go = r; });
+  return Promise.all([1, 2].map(() => boot({ store, onServe: async () => { if (++reached >= 2) go(); await both; }, ...options })));
+};
+
+test("two processes at once, with one payment or two for the same id: one is sent, and only the run that sent it has an answer to give", async () => {
+  for (const payments of [1, 2]) {
+    const store = shared();
+    const s = await twins(store, { onSettle: async () => { throw new Error("timed out"); } });
+    try {
+      const url = (x) => `${x.base}/signal/BTC-USDT`;
+      const buyer = privateKeyToAccount(generatePrivateKey());
+      const one = await pay(url(s[0]), buyer, "pay_0123456789abcdef");
+      const two = payments === 1 ? one : await pay(url(s[1]), buyer, "pay_0123456789abcdef");
+      const got = await Promise.all([get(url(s[0]), one), get(url(s[1]), two)]);
+      assert.deepEqual(got.map((r) => r.status), [402, 402]);
+      const reasons = got.map((r) => r.headers.get("payment-response")).filter(Boolean).map((h) => JSON.parse(Buffer.from(h, "base64").toString()).errorReason);
+      assert.equal(reasons.filter((r) => r === "payment_id_in_use").length, 1, "one of the two was not sent");
+      assert.equal([...store.kept.keys()].filter((k) => k.startsWith("unpaid ")).length, 1, "and left no answer behind");
+      for (const x of s) { x.rail.says = { state: "landed", tx: "0xabc" }; x.retry.forgetLooks(); }
+      const answers = await Promise.all(s.map(async (x) => (await get(url(x), one)).json()));
+      assert.deepEqual(answers[0], { pair: "BTC-USDT", n: 1 });
+      assert.deepEqual(answers[1], answers[0]);
+    } finally { s.forEach((x) => x.close()); }
+  }
+});
+
+test("two processes at once after a payment that never landed: only one of them sends the next", async () => {
+  const store = shared();
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  const id = "pay_0123456789abcdef";
+  const first = await boot({ store, settleOk: () => false });
+  try { assert.equal((await get(`${first.base}/signal/BTC-USDT`, await pay(`${first.base}/signal/BTC-USDT`, buyer, id))).status, 402); } finally { first.close(); }
+  const s = await twins(store, { rail: chain({ state: "never" }) });
+  try {
+    const got = await Promise.all(s.map(async (x) => get(`${x.base}/signal/BTC-USDT`, await pay(`${x.base}/signal/BTC-USDT`, buyer, id))));
+    assert.deepEqual(got.map((r) => r.status).sort(), [200, 402]);
+    assert.equal(s[0].counts().settled + s[1].counts().settled, 1);
+    const paid = await got.find((r) => r.status === 200).json();
+    for (const x of s) assert.deepEqual(await (await get(`${x.base}/signal/BTC-USDT`, await pay(`${x.base}/signal/BTC-USDT`, buyer, id))).json(), paid);
+    assert.equal(s[0].counts().settled + s[1].counts().settled, 1);
+  } finally { s.forEach((x) => x.close()); }
+});
+
+test("the same payment and id used for a paid MCP tool while the HTTP request is still being worked on: one answer", async () => {
+  // As a request of its own, and from within this one.
+  for (const run of [(f) => outside.runInAsyncScope(f), (f) => f()]) {
+    const spent = new Set();
+    let tool = null, payment;
+    const s = await boot({
+      store: shared(), reason: "invalid_exact_evm_nonce_already_used", settleOk: (p) => { const { nonce } = p.payload.authorization; return !spent.has(nonce) && Boolean(spent.add(nonce)); },
+      onServe: async () => { tool = await run(() => s.server.settlePayment(payment, payment.accepted)); },
+    });
     try {
       const url = `${s.base}/signal/BTC-USDT`;
       const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+      payment = JSON.parse(Buffer.from(header, "base64").toString());
       assert.equal((await get(url, header)).status, 402);
-      assert.equal((await get(url, header)).status, 402);
+      assert.equal(tool.success, true);
       s.rail.says = { state: "landed", tx: "0xabc" };
-      s.retry.forgetLooks();
       const again = await get(url, header);
-      assert.equal(again.status, 200, reason);
-      assert.equal((await again.json()).pair, "BTC-USDT");
-      assert.deepEqual(s.counts(), { settled: 0, served: 2 });
+      assert.equal(again.status, 409);
+      assert.match((await again.json()).error, /may also have been sent for something else/);
     } finally { s.close(); }
   }
+});
+
+test("a payment sent for something else while this one is being written down: also shared when the store misses that", async () => {
+  const store = shared();
+  const { claim, put } = store;
+  const s = await boot({ store, reason: null, settleOk: () => false, rail: chain({ state: "landed", tx: "0xabc" }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+    const { payload, accepted } = JSON.parse(Buffer.from(header, "base64").toString());
+    store.claim = async (k, v) => { const was = await claim(k, v); if (k.startsWith("sent-payment")) s.retry.noteSent({ payload }, accepted); return was; };
+    store.put = async (k, v) => { if (k.startsWith("sent-payment")) throw new Error("down"); return put(k, v); };
+    assert.equal((await get(url, header)).status, 402);
+    assert.match((await (await get(url, header)).json()).error, /may also have been sent for something else/);
+  } finally { s.close(); }
+});
+
+test("two processes, and the second can't write down that it sends the same payment too: it does so later, and there is one answer", async () => {
+  const store = shared();
+  const s = await boot({ store, onSettle: async () => { throw new Error("timed out"); }, rail: chain({ state: "landed", tx: "0xabc" }) });
+  let down = 2;
+  const t = await boot({ store: { ...store, put: async (k, v) => { if (k.startsWith("sent-payment") && down-- > 0) throw new Error("down"); return store.put(k, v); } }, shareAgainMs: [5, 10] });
+  try {
+    const header = await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+    assert.equal((await get(`${s.base}/signal/BTC-USDT`, header)).status, 402);
+    const { payload, accepted, x402Version } = JSON.parse(Buffer.from(header, "base64").toString());
+    assert.equal((await t.server.settlePayment({ x402Version, payload, accepted }, accepted)).success, true, "a paid MCP tool there");
+    while (down > -1) await new Promise((r) => setTimeout(r, 2));
+    assert.match((await (await get(`${s.base}/signal/BTC-USDT`, header)).json()).error, /may also have been sent for something else/);
+  } finally { s.close(); t.close(); }
+});
+
+test("an id that another process used meanwhile: this one hears it from the store, and sends nothing for it", async () => {
+  // failsFirst: this process already knows that its own earlier use is over.
+  for (const failsFirst of [true, false]) {
+    const store = shared();
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const id = "pay_0123456789abcdef";
+    let ok = false, broken = false;
+    const s = await boot({ store, settleOk: () => ok, rail: chain({ state: "never" }), onServe: async () => broken && "fail" });
+    const t = await boot({ store, rail: chain({ state: "never" }) });
+    try {
+      const buy = async (x) => get(`${x.base}/signal/BTC-USDT`, await pay(`${x.base}/signal/BTC-USDT`, buyer, id));
+      assert.equal((await buy(s)).status, 402);
+      ok = true;
+      if (failsFirst) { broken = true; assert.equal((await buy(s)).status, 502); broken = false; }
+      assert.equal((await buy(t)).status, 200);
+      for (const k of store.kept.keys()) if (k.startsWith("GET ")) store.kept.delete(k); // the answer is gone after a day
+      if (!failsFirst) assert.equal((await buy(s)).status, 402, "found out right before sending");
+      const no = await buy(s);
+      assert.deepEqual([no.status, (await no.json()).code], [409, "already_paid"]);
+      assert.deepEqual([s.counts().settled, t.counts().settled], [0, 1]);
+    } finally { s.close(); t.close(); }
+  }
+});
+
+test("the same where the chain can't be asked (not an EVM network): the payment was sent again by another process, and settled", async () => {
+  const store = shared();
+  const rail = { describe: () => null, outcome: async () => ({ state: "unknown" }) };
+  const s = await boot({ store, rail, settleOk: () => false });
+  const t = await boot({ store, rail });
+  try {
+    const header = await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+    const send = (x) => get(`${x.base}/signal/BTC-USDT`, header);
+    assert.equal((await send(s)).status, 402);
+    assert.equal((await send(t)).status, 200);
+    for (const k of store.kept.keys()) if (k.startsWith("GET ")) store.kept.delete(k);
+    assert.equal((await send(s)).status, 402);
+    assert.equal((await (await send(s)).json()).code, "already_paid");
+  } finally { s.close(); t.close(); }
+});
+
+test("a payment that can't land any more: what the route did for it is handed back once, before the next purchase", async () => {
+  const store = shared();
+  const undone = [];
+  const first = await boot({ store, settleOk: () => false });
+  const buyer = privateKeyToAccount(generatePrivateKey());
+  const id = "pay_0123456789abcdef";
+  try { assert.equal((await get(`${first.base}/signal/WORK`, await pay(`${first.base}/signal/WORK`, buyer, id))).status, 402); } finally { first.close(); }
+  const s = await boot({ store, rail: chain({ state: "never" }), onUnpaid: async ({ work }) => { undone.push(work); throw new Error("down"); } });
+  try {
+    const url = `${s.base}/signal/WORK`;
+    assert.equal((await get(url, await pay(url, buyer, id))).status, 200, "also when that fails");
+    assert.equal((await get(url, await pay(url, buyer, id))).status, 200);
+    assert.deepEqual(undone, [{ order: 1 }]);
+    assert.deepEqual([...store.kept.keys()].filter((k) => k.startsWith("unpaid ")), []);
+  } finally { s.close(); }
 });
 
 test("a facilitator that says no without a reason leaves it to the chain; a store that is down just then: try again", async () => {
@@ -540,6 +706,23 @@ test("a request that failed before its payment was sent frees the id, unless tha
       assert.equal((await get(url, await sign())).status, 502, `${says.state}: never sent by this server`);
     }
     assert.equal(s.counts().settled, 0);
+  } finally { s.close(); }
+});
+
+test("the same after an earlier payment that never landed", async () => {
+  let broken = false;
+  const s = await boot({ settleOk: () => false, rail: chain({ state: "never" }), onServe: async () => broken && "fail" });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const sign = () => pay(url, buyer, "pay_0123456789abcdef");
+    assert.equal((await get(url, await sign())).status, 402);
+    broken = true;
+    assert.equal((await get(url, await sign())).status, 502);
+    s.rail.says = { state: "landed", tx: "0xabc" };
+    s.retry.forgetLooks();
+    const other = await get(url, await sign());
+    assert.deepEqual([other.status, (await other.json()).code], [409, "payment_landed"], "that second payment went through");
   } finally { s.close(); }
 });
 

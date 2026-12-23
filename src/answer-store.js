@@ -41,12 +41,14 @@ function open(key, sealed) {
 // { get(key) -> answer | null, put(key, answer, { kind }), claim(key, answer) -> what was there already (then nothing is
 // written) | null, always small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
+// After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each.
 // null without a usable URL: the answers are then kept in memory only.
-function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2000, startMs = 30_000, maxDayBytes = 10 * 1024 * 1024, maxDayWaitingBytes = 5 * 1024 * 1024, maxDaySmallBytes = 2 * 1024 * 1024, now = () => Date.now() } = {}) {
+function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2000, pauseMs = 5000, startMs = 30_000, maxDayBytes = 10 * 1024 * 1024, maxDayWaitingBytes = 5 * 1024 * 1024, maxDaySmallBytes = 2 * 1024 * 1024, now = () => Date.now() } = {}) {
   const url = normalizeRedisUrl(rawUrl);
   if (!url) return null;
   let client = null;
   let ready = false;
+  let pausedUntil = 0;
   let connected;
   const first = new Promise((resolve) => { connected = resolve; });
   const started = now();
@@ -54,15 +56,16 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     const { createClient } = connect ? { createClient: connect } : await import("redis");
     client = createClient({ url, socket: { reconnectStrategy: (tries) => Math.min(tries * 200, 5000) } });
     client.on('error', (err) => log.warn(`[answers] redis: ${err.message}`));
-    client.on('ready', () => { ready = true; connected(); });
+    client.on('ready', () => { ready = true; pausedUntil = 0; connected(); });
     client.on('end', () => { ready = false; });
     await client.connect();
     client.unref?.();
   })().catch((err) => log.warn(`[answers] redis connect: ${err.message}`));
   const ask = async (call) => {
     if (!ready && now() - started >= startMs) throw new Error('answer store not connected');
+    if (now() < pausedUntil) throw new Error('answer store did not answer a moment ago');
     let timer;
-    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('answer store did not answer')), timeoutMs); });
+    const late = new Promise((_, reject) => { timer = setTimeout(() => { pausedUntil = now() + pauseMs; reject(new Error('answer store did not answer')); }, timeoutMs); });
     try { return await Promise.race([first.then(() => call(client)), late]); } finally { clearTimeout(timer); }
   };
   const limits = { answer: maxDayBytes, waiting: maxDayWaitingBytes, small: maxDaySmallBytes };
