@@ -5,7 +5,8 @@
 //
 // The answer is a buyer's, so Redis only gets it encrypted (AES-256-GCM). Both the entry's name and the encryption key
 // are hashes of the retry's own key, which holds the payment-identifier the buyer's client chose. That id is not
-// stored, so what is in Redis can only be read by someone who also has the id (a client should pick a random one).
+// stored, so what is in Redis can only be read by someone who also has the id (a client should pick a random one). What is
+// kept about a payment itself is named after that payment, which is public on chain: only a random number or "shared".
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { normalizeRedisUrl } from "./fizzl-vault.js";
@@ -38,8 +39,9 @@ function open(key, sealed) {
 //   small    what each payment id and payment was used for (maxDaySmallBytes), kept up to a week. Redis needs about 2.5 times
 //            as much for entries this small: at most 37 MB, with every day of the week full.
 //
-// { get(key) -> answer | null, put(key, answer, { kind }), claim(key, answer) -> what was there already (then nothing is
-// written) | null, always small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
+// { get(key) -> answer | null, put(key, answer, { kind, always }) (always: counted, but never over the limit; for a few words
+// about a payment that was really made), claim(key, answer) -> what was there already (then nothing is written) | null, always
+// small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
 // After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each.
 // null without a usable URL: the answers are then kept in memory only.
@@ -75,8 +77,9 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     const was = written.get(name);
     if (!written.delete(name)) return;
     await c.incrBy(was.day, -was.size);
+    await c.expire(was.day, 2 * 86_400); // the count of an earlier day may be gone already, and this made a new one
   };
-  async function write(key, answer, { kind = 'answer', ifNew = false } = {}) {
+  async function write(key, answer, { kind = 'answer', ifNew = false, always = false } = {}) {
     const seconds = Math.ceil((answer.until - now()) / 1000);
     if (seconds <= 0) return true;
     const sealed = seal(key, answer);
@@ -87,7 +90,7 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
       const used = await c.incrBy(day, sealed.length);
       await c.expire(day, 2 * 86_400);
       const undo = () => c.incrBy(day, -sealed.length); // not stored, so it doesn't count: a smaller one may still fit
-      if (used > limit) { await undo(); throw new Error(`today's ${limit} bytes for ${WHAT[kind]} are used up`); }
+      if (used > limit && !always) { await undo(); throw new Error(`today's ${limit} bytes for ${WHAT[kind]} are used up`); }
       const set = await c.set(name, sealed, ifNew ? { EX: seconds, NX: true } : { EX: seconds });
       if (ifNew && set === null) { await undo(); return false; }
       await giveBack(c, name);

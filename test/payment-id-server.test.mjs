@@ -19,7 +19,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = "eip155:8453", TX = `0x${"ab".repeat(32)}`;
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25", USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const until = async (what) => { for (let i = 0; i < 1500 && !(await what()); i++) await wait(10); };
+const until = async (what) => { for (let i = 0; i < 1500; i++) { if (await what()) return; await wait(10); } throw new Error(`timed out: ${what}`); };
 
 // Loaded into the server before anything else: the facilitator, the chain, Redis are this test's own server, and
 // nothing else outside can be reached.
@@ -44,10 +44,16 @@ const createClient = () => {
   return new Proxy(client, { get: (c, k) => (k in c || typeof k !== "string" || k === "then" ? c[k] : (...args) => ask(k, args)) });
 };
 require.cache[p] = { id: p, filename: p, loaded: true, exports: { createClient } };
+// Any free port of the system's choice; the test hears which.
+const net = require("node:net"), { listen } = net.Server.prototype;
+net.Server.prototype.listen = function (...args) {
+  this.once("listening", () => real(M + "/port", { method: "POST", body: String(this.address().port) }));
+  return listen.call(this, 0, "127.0.0.1", args.find((a) => typeof a === "function"));
+};
 `;
 
 async function world(t) {
-  const w = { mode: "ok", landed: null, settles: 0, kept: new Map() };
+  const w = { mode: "ok", booting: null, answer: null, landed: null, settles: 0, kept: new Map() };
   const hex = (n) => `0x${n.toString(16)}`, word = (h) => `0x${h.slice(2).toLowerCase().padStart(64, "0")}`;
   const chain = ({ id, method, params }) => {
     const latest = 5_000_000, a = w.landed, ok = (result) => ({ jsonrpc: "2.0", id, result });
@@ -78,6 +84,7 @@ async function world(t) {
     const json = (is, status = 200) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(is)); };
     if (req.url === "/supported") return json({ kinds: [{ x402Version: 2, scheme: "exact", network: BASE }], extensions: [], signers: {} });
     if (req.url === "/redis") return json({ is: redis(...b) });
+    if (req.url === "/port") { w.booting(b); return json({}); }
     if (req.url === "/rpc") return json(Array.isArray(b) ? b.map(chain) : chain(b));
     const a = b.paymentPayload?.payload?.authorization;
     if (req.url === "/verify") return json({ isValid: true, payer: a.from });
@@ -85,7 +92,8 @@ async function world(t) {
       w.settles++;
       if (w.mode === "ok") { w.landed = a; return json({ success: true, transaction: TX, network: BASE, payer: a.from }); }
       if (w.mode === "lost") { w.landed = a; return json({}, 504); }
-      w.landed = a; // "silent": the money moves, and no answer comes
+      w.landed = a; // "silent": the money moves, and no answer comes, or only when the test gives it
+      w.answer = json;
       return undefined;
     }
     return json({}, 404);
@@ -93,18 +101,20 @@ async function world(t) {
   await new Promise((r) => outside.listen(0, "127.0.0.1", r));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "payment-id-"));
   fs.writeFileSync(path.join(dir, "preload.cjs"), PRELOAD);
-  let child = null;
-  w.stop = async () => { if (!child) return; const c = child; child = null; await new Promise((r) => { c.once("exit", r); c.kill("SIGKILL"); }); };
+  const running = [];
+  w.stop = async () => { for (const c of running.splice(0)) await new Promise((r) => { c.once("exit", r); c.kill("SIGKILL"); }); };
+  // One more server, which the requests go to from now on. The one before it goes on, as around a deploy, unless it was stopped.
   w.start = async () => {
-    const free = http.createServer();
-    const port = await new Promise((r) => free.listen(0, "127.0.0.1", () => { const n = free.address().port; free.close(() => r(n)); }));
-    w.base = `http://127.0.0.1:${port}`;
+    let port = null;
+    w.booting = (n) => { port = n; };
     const keys = crypto.generateKeyPairSync("ed25519");
     const secret = Buffer.concat([keys.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32), keys.publicKey.export({ format: "der", type: "spki" }).subarray(-32)]).toString("base64");
-    child = spawn(process.execPath, ["server.js"], {
+    running.push(spawn(process.execPath, ["server.js"], {
       cwd: ROOT, stdio: "ignore",
-      env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: `--require ${path.join(dir, "preload.cjs")}`, TEST_OUTSIDE: `http://127.0.0.1:${outside.address().port}`, CREDITS_REDIS_URL: "redis://127.0.0.1:1", CDP_API_KEY_ID: crypto.randomUUID(), CDP_API_KEY_SECRET: secret, MPP_SECRET: "only-for-this-test-".repeat(2), XRPL_PAY_TO: "off", PUBLIC_URL: w.base, PORT: String(port), PAY_TO, NETWORK: BASE, X402_NETWORK: BASE, OFAC_SDN: "off", PHISHING_LIST: "off" },
-    });
+      env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: `--require ${path.join(dir, "preload.cjs")}`, TEST_OUTSIDE: `http://127.0.0.1:${outside.address().port}`, CREDITS_REDIS_URL: "redis://127.0.0.1:1", CDP_API_KEY_ID: crypto.randomUUID(), CDP_API_KEY_SECRET: secret, MPP_SECRET: "only-for-this-test-".repeat(2), XRPL_PAY_TO: "off", PUBLIC_URL: "https://service.test", PAY_TO, NETWORK: BASE, X402_NETWORK: BASE, OFAC_SDN: "off", PHISHING_LIST: "off" },
+    }));
+    await until(() => port);
+    w.base = `http://127.0.0.1:${port}`;
     await until(() => fetch(`${w.base}${CHECK.path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(CHECK.body) }).then((r) => r.status === 402, () => false));
   };
   t.after(async () => { await w.stop(); outside.closeAllConnections(); outside.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -144,9 +154,8 @@ test("the server stops while a payment settles, and it landed: the next one give
   assert.ok(![...w.kept].flat().join().includes("pay_0123456789abcdef"), "the id is not in Redis in the clear");
 });
 
-test("one payment over x402 and over MPP: its answer over MPP is the only one", async (t) => {
-  const w = await world(t);
-  const buyer = privateKeyToAccount(generatePrivateKey());
+// One authorization, as a payment over x402 with an id and as one over MPP.
+async function signBoth(w, buyer) {
   const first = (await send(w, CHECK)).headers.get("www-authenticate");
   const part = (name) => new RegExp(`${name}="([^"]*)"`).exec(first)[1];
   const challenge = Object.fromEntries(["id", "realm", "method", "intent", "request", "expires", "opaque"].map((n) => [n, part(n)]));
@@ -158,13 +167,34 @@ test("one payment over x402 and over MPP: its answer over MPP is the only one", 
     primaryType: "TransferWithAuthorization",
     message: { ...signed, value: BigInt(signed.value), validAfter: 0n, validBefore: BigInt(signed.validBefore) },
   });
-  const payment = { ...await sign(w, CHECK, buyer, "pay_0123456789abcdef"), payload: { authorization: signed, signature } };
+  const wire = { challenge, payload: { type: "authorization", ...signed, signature } };
+  return {
+    payment: { ...await sign(w, CHECK, buyer, "pay_0123456789abcdef"), payload: { authorization: signed, signature } },
+    overMpp: () => send(w, CHECK, { authorization: `Payment ${Buffer.from(JSON.stringify(wire)).toString("base64url")}` }),
+  };
+}
+
+test("one payment over x402 and over MPP: its answer over MPP is the only one", async (t) => {
+  const w = await world(t);
+  const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "lost";
   assert.equal((await send(w, CHECK, encode(payment))).status, 402);
   w.mode = "ok";
-  const wire = { challenge, payload: { type: "authorization", ...signed, signature } };
-  assert.equal((await send(w, CHECK, { authorization: `Payment ${Buffer.from(JSON.stringify(wire)).toString("base64url")}` })).status, 200);
+  assert.equal((await overMpp()).status, 200);
   const again = await send(w, CHECK, encode(payment));
   assert.equal(again.status, 409);
   assert.equal((await again.json()).code, "payment_landed");
+});
+
+test("the other way round: its answer over x402 came first, on the chain's word, so it is not sent over MPP any more", async (t) => {
+  const w = await world(t);
+  const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
+  w.mode = "lost";
+  assert.equal((await send(w, CHECK, encode(payment))).status, 402);
+  w.mode = "ok"; // the facilitator would say "settled" now
+  assert.equal((await send(w, CHECK, encode(payment))).status, 200);
+  const no = await overMpp();
+  assert.equal(no.status, 402);
+  assert.match((await no.json()).detail, /already paid for an answer/);
+  assert.equal(w.settles, 1);
 });
