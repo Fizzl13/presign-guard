@@ -68,7 +68,7 @@ async function world(t) {
     return { jsonrpc: "2.0", id, error: { message: `no ${method}` } };
   };
   const redis = (cmd, [key, value, options]) => {
-    if (cmd === "set") { if (options?.NX && w.kept.has(key)) return null; w.kept.set(key, value); return "OK"; }
+    if (cmd === "set") { if ((options?.NX && w.kept.has(key)) || (options?.XX && !w.kept.has(key))) return null; w.kept.set(key, value); return "OK"; }
     if (cmd === "get") return w.kept.get(key) ?? null;
     if (cmd === "del") return Number(w.kept.delete(key));
     if (cmd === "incrBy") { const n = Number(w.kept.get(key) ?? 0) + value; w.kept.set(key, String(n)); return n; }
@@ -195,6 +195,6 @@ test("the other way round: its answer over x402 came first, on the chain's word,
   assert.equal((await send(w, CHECK, encode(payment))).status, 200);
   const no = await overMpp();
   assert.equal(no.status, 402);
-  assert.match((await no.json()).detail, /already paid for an answer/);
+  assert.match((await no.json()).detail, /already went through for another request/);
   assert.equal(w.settles, 1);
 });

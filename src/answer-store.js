@@ -37,11 +37,11 @@ function open(key, sealed) {
 //   waiting  an answer whose payment was sent and not yet settled (maxDayWaitingBytes): gone as soon as it settles, but a
 //            buyer whose payments all fail leaves them behind for a day
 //   small    what each payment id and payment was used for (maxDaySmallBytes), kept up to a week. Redis needs about 2.5 times
-//            as much for entries this small: at most 37 MB, with every day of the week full.
+//            as much for entries this small: 37 MB, with every day of the week full, and what was written with `always` on top.
 //
-// { get(key) -> answer | null, put(key, answer, { kind, always }) (always: counted, but never over the limit; for a few words
-// about a payment that was really made), claim(key, answer) -> what was there already (then nothing is written) | null, always
-// small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
+// { get(key) -> answer | null, put(key, answer, { kind, always }) (always: also when the day's limit is reached; for a few
+// words about a payment that was really made), claim(key, answer, { always }) -> what was there already (then nothing is
+// written) | null, always small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
 // After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each.
 // null without a usable URL: the answers are then kept in memory only.
@@ -87,8 +87,7 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     const limit = limits[kind];
     const name = nameOf(key);
     return ask(async (c) => {
-      const used = await c.incrBy(day, sealed.length);
-      await c.expire(day, 2 * 86_400);
+      const [used] = await Promise.all([c.incrBy(day, sealed.length), c.expire(day, 2 * 86_400)]);
       const undo = () => c.incrBy(day, -sealed.length); // not stored, so it doesn't count: a smaller one may still fit
       if (used > limit && !always) { await undo(); throw new Error(`today's ${limit} bytes for ${WHAT[kind]} are used up`); }
       const set = await c.set(name, sealed, ifNew ? { EX: seconds, NX: true } : { EX: seconds });
@@ -107,7 +106,7 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     get ready() { return ready; },
     get,
     async put(key, answer, options) { await write(key, answer, options); },
-    async claim(key, answer) { return (await write(key, answer, { kind: 'small', ifNew: true })) ? null : get(key); },
+    async claim(key, answer, { always = false } = {}) { return (await write(key, answer, { kind: 'small', ifNew: true, always })) ? null : get(key); },
     async del(key) { await ask(async (c) => { if (await c.del(nameOf(key))) await giveBack(c, nameOf(key)); }); },
   };
 }
