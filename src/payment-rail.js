@@ -13,7 +13,8 @@
 // A chain can take back its last blocks. What says "never" must therefore have happened more than MARGIN seconds before the
 // block it is read at: validBefore passed, or the block with the cancellation or the other transfer. Before that it is "open".
 // Both times are the chain's own (block timestamps, what the token compares validBefore with too). This service's own clock
-// only decides which nodes are asked: one that is more than MAX_OFF seconds behind or ahead of it is not believed.
+// only decides which nodes are believed, not one that is more than MAX_OFF seconds behind or ahead of it, and where the
+// search for a used authorization starts.
 // "landed" doesn't wait: if that is taken back this service gave an answer away, and nobody is charged twice.
 //
 // check says how the answer was found, so that the buyer, or anyone else, can read it again:
@@ -78,7 +79,7 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
   async function block(url, at) {
     const b = await ask(url, 'eth_getBlockByNumber', [at, false]);
     const found = { number: Number(b.number), time: Number(b.timestamp) };
-    if (!Number.isSafeInteger(found.number) || !Number.isSafeInteger(found.time) || found.number < 0) throw new Error('eth_getBlockByNumber: no block number or time');
+    if (![found.number, found.time].every((n) => Number.isSafeInteger(n) && n > 0)) throw new Error('eth_getBlockByNumber: no block number or time');
     return found;
   }
 
@@ -131,11 +132,11 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     };
     if (state.endsWith('0')) return checked(latest.time < p.validBefore ? 'unused' : 'expired', p.validBefore);
     // Used, but for what? The payer can also cancel a nonce, or sign another transfer with it. A payment that landed did so
-    // between the request and validBefore.
-    const [first, last] = await Promise.all([blockAt(url, latest, since - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
+    // between the request and validBefore. since is by this service's own clock: when that runs ahead, look further back.
+    const [first, last] = await Promise.all([blockAt(url, latest, since + Math.min(off, 0) - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
     let logs = await events(url, p, first, last);
     // A payer can still cancel one that expired unused.
-    if (!logs.length && latest.number > last) logs = await events(url, p, last + 1, latest.number).catch(() => []);
+    if (!logs.length && latest.number > last) logs = await events(url, p, last + 1, latest.number).catch((err) => { log.warn?.(`[rail] ${p.network} ${new URL(url).host}: later blocks: ${err.message}`); return []; });
     if (logs.length !== 1) return { state: 'unknown' };
     const used = await block(url, logs[0].blockNumber);
     if (logs[0].topics[0].toLowerCase() === CANCELED) return checked('cancelled', used.time);

@@ -19,7 +19,7 @@ const transfer = (to, value, address = USDC, from = BUYER) => ({ address, topics
 
 // A chain with a block every 2 s, the latest one `age` seconds after the payment was sent. tx: the logs of the one
 // transaction that used the nonce, 10 s after the payment was sent. off: how far this service's own clock is ahead.
-function node({ age = 60, used = false, tx = null, usedAt = 10, status = 1, range = Infinity, fail = {}, off = 0, times = {} } = {}) {
+function node({ age = 60, used = false, tx = null, usedAt = 10, status = 1, range = Infinity, fail = {}, off = 0, times = {}, eventTime } = {}) {
   const latest = 5_000_000, latestTime = SENT + age;
   const numberAt = (time) => latest - Math.floor((latestTime - time) / 2);
   const logs = (tx ?? []).map((l, i) => ({ ...l, logIndex: hex(40 + i), transactionHash: TX, blockNumber: hex(numberAt(SENT + usedAt)) }));
@@ -32,7 +32,7 @@ function node({ age = 60, used = false, tx = null, usedAt = 10, status = 1, rang
       const answer = (result) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
       const error = (message) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message } }));
       if (fail[new URL(url).hostname]) throw new Error("down");
-      if (method === "eth_getBlockByNumber") { const n = params[0] === "latest" ? latest : Number(params[0]); return answer({ number: hex(n), timestamp: times[new URL(url).hostname] ?? hex(latestTime - (latest - n) * 2) }); }
+      if (method === "eth_getBlockByNumber") { const n = params[0] === "latest" ? latest : Number(params[0]); return answer({ number: hex(n), timestamp: n === numberAt(SENT + usedAt) && eventTime !== undefined ? eventTime : times[new URL(url).hostname] ?? hex(latestTime - (latest - n) * 2) }); }
       if (method === "eth_call") return used === "garbage" ? answer("0x") : answer(word(used ? "0x1" : "0x0"));
       if (method === "eth_getLogs") {
         const [{ address, topics, fromBlock, toBlock }] = params;
@@ -43,7 +43,7 @@ function node({ age = 60, used = false, tx = null, usedAt = 10, status = 1, rang
       return error("no such method");
     },
   });
-  return { rail, seen, ask: (t = terms) => rail.outcome(t, SENT * 1000) };
+  return { rail, seen, ask: (t = terms) => rail.outcome(t, (SENT + off) * 1000) };
 }
 const paidTx = [event(USED), transfer(SELLER, 10000)];
 // What the rail says besides `check`, and the part of `check` that differs.
@@ -88,6 +88,14 @@ test("open too: expired, cancelled or spent on another transfer, but inside the 
     assert.deepEqual(said(await node({ age: 50, off: 200, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 40` }, "by the chain's own clock");
     assert.equal((await node({ age: 72, used: true, tx }).ask()).state, "never");
   }
+});
+
+test("a node that gives the block of the cancellation without a time frees nothing", async () => {
+  for (const eventTime of [null, "", "0x0", "-0x1", -5, "soon"]) assert.deepEqual(await node({ age: 20, used: true, tx: [event(CANCELED)], eventTime }).ask(), { state: "unknown" }, String(eventTime));
+});
+
+test("this service's clock runs ahead of the chain: a payment that landed right after it was sent is still found", async () => {
+  for (const off of [90, 200, 299]) assert.deepEqual(said(await node({ age: 100, off, usedAt: 2, used: true, tx: paidTx }).ask()), { state: "landed", tx: TX, is: "this_payment paid 98" }, `${off} s`);
 });
 
 test("cancelled after it had expired: found too, and free once that is a minute old", async () => {
