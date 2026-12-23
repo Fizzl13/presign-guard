@@ -307,7 +307,8 @@ app.get("/openapi.json", (_req, res) => {
 });
 // Where to report a security problem (RFC 9116).
 for (const p of ["/.well-known/security.txt", "/security.txt"]) app.get(p, securityTxtRoute(PUBLIC_URL));
-app.get("/.well-known/x402", (_req, res) => res.json(wellKnown(PUBLIC_URL, { credits: Boolean(creditStore) })));
+// The same list under both names: many directories ask for x402.json.
+app.get(["/.well-known/x402", "/.well-known/x402.json"], (_req, res) => res.json(wellKnown(PUBLIC_URL, { credits: Boolean(creditStore) })));
 app.get("/.well-known/x402-trust.txt", x402TrustTxtRoute());
 
 // Who signs the verdicts, and how to check one (free).
