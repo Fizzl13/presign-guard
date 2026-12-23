@@ -34,6 +34,8 @@ import { createCheckRouter, x402Routes } from "./src/presign-guard.js";
 import { createAfuel } from "./src/afuel.js";
 import { createHolders } from "./src/afuel-holders.js";
 import { createPaymentRetry } from "./src/payment-retry.js";
+import { createRail } from "./src/payment-rail.js";
+import { redisAnswerStore } from "./src/answer-store.js";
 import { owsPaymentRequired } from "./src/ows.js";
 import { agentCard, agentRegistration, CONTACT, ICON_URL, mirrorChallengeIntoBody, openApi, wellKnown } from "./src/discovery.js";
 import { createUsageLog, agentOf, describePresignCall, setTokenPrice } from "./src/usage.js";
@@ -196,6 +198,7 @@ const MPP = MAINNET && process.env.MPP_SECRET
     routes: Object.fromEntries(Object.entries(ROUTES).map(([route, r]) => [route, r.accepts.find((a) => a.network === NETWORK).price])),
     // CDP settles the Base payment (not whichever facilitator happens to be last in the list).
     facilitator: cdp,
+    noteSent: (payment, requirements) => paymentRetry.noteSent(payment, requirements),
     // MPP_TEMPO_RECIPIENT adds the tempo method (USDC.e on Tempo, push mode; MPP_TEMPO_CHAIN 42431 = testnet).
     tempo: process.env.MPP_TEMPO_RECIPIENT ? { recipient: process.env.MPP_TEMPO_RECIPIENT, chainId: Number(process.env.MPP_TEMPO_CHAIN || 4217), rpc: process.env.MPP_TEMPO_RPC || undefined } : null,
     // The xrpl method of Ripple's xrpl-mpp-sdk (RLUSD, pull mode) to the same account as x402's xrpl:0; MPP_XRPL=off turns it off.
@@ -438,7 +441,10 @@ app.use(partnerKeys({ priceOf: routeUsd }));
 // again, without a second charge (src/payment-retry.js). /v1/check's body is parsed above; /v1/injection's here.
 const injectionJson = express.json({ limit: "160kb" });
 app.post("/v1/injection", (req, res, next) => injectionJson(req, res, () => next())); // a bad body still gets its 402 first, then 400 once paid
-const paymentRetry = createPaymentRetry();
+// Kept (encrypted) in the credits' Redis too, so a restart loses neither the answers nor what an id was used for. An id
+// whose payment went out without word of its end is given free only when the chain says so (src/payment-rail.js).
+const paymentRetry = createPaymentRetry({ store: process.env.CREDITS_REDIS_URL ? redisAnswerStore(process.env.CREDITS_REDIS_URL) : null, service: "presign-guard", rail: createRail() });
+paymentRetry.attach(resourceServer);
 // Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again.
 app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal || isPackRoute(req) ? next() : paymentRetry.middleware(req, res, next)));
 // Challenges (and so the Bazaar listing) name presign-guard.fizzl.eu, also when called on the Render address.

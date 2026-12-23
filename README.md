@@ -97,6 +97,12 @@ A call that fails (400 or 5xx) gives its credits back. With no key, a malformed 
 
 Packs are only offered when balances persist: set `CREDITS_REDIS_URL` (a persistent Redis, for example a free Upstash database; Render only). Without it the credit routes don't exist.
 
+## A lost answer, without paying twice
+
+A paid answer that got lost can be fetched again: put a random id of your own in the payment (x402's `payment-identifier`) and repeat the same request with the same id. For a day you get the same answer, not charged again (not for a credit pack, whose answer is a key). The same id with another request gets a 409 `request_mismatch`.
+
+An id is free for a new payment only when the earlier one can't have moved money. Just before a payment is sent to settle, the id is written down; if nobody then said how it ended (a crash, a restart, a facilitator that timed out), the service looks on chain, read-only (`src/payment-rail.js`). If the payment landed you get the answer that was made for it; if it still can land, a 409 `payment_open` with `Retry-After`; if the chain can't be read (every network but the EVM ones), a 409 `payment_unknown`, and a new id always works. One payment pays one answer: when the same payment was also sent for something else, or the facilitator had refused it, a 409 `payment_landed` names the transaction. An id stays with its request for a week. With `CREDITS_REDIS_URL` the answers and the ids are also kept there, encrypted with a key made from the id, which itself is not stored (`src/answer-store.js`).
+
 ## Open Wallet Standard (OWS) policy
 
 [OWS](https://github.com/open-wallet-standard/core) (MoonPay's wallet standard for agents, used by Ripple's XRPL AI Starter Kit) checks policies before it decrypts a key for an agent token (`ows_key_…`). Its built-in rules cover chains and expiry; anything that looks inside the transaction needs a custom executable, and OWS ships none. presign-guard is one: `POST /v1/check` also takes the **PolicyContext** OWS writes to the policy's stdin, and answers with the **PolicyResult** OWS reads from stdout, `{ "allow": …, "reason": … }`, next to the usual verdict and reasons.

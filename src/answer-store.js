@@ -1,0 +1,109 @@
+// Where the answers of src/payment-retry.js are kept outside the process, so a buyer whose answer got lost can still
+// fetch it after a restart: the same Redis as the vault and the delivery records (CREDITS_REDIS_URL), one entry per
+// answer, gone after a day. That Redis also holds credits and vault balances, so the answers of one day may take at most
+// maxDayBytes there (so twice that at once, around midnight UTC); past it they are kept in memory only.
+//
+// The answer is a buyer's, so Redis only gets it encrypted (AES-256-GCM). Both the entry's name and the encryption key
+// are hashes of the retry's own key, which holds the payment-identifier the buyer's client chose. That id is not
+// stored, so what is in Redis can only be read by someone who also has the id (a client should pick a random one).
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { normalizeRedisUrl } from "./fizzl-vault.js";
+
+const hash = (label, key) => crypto.createHash('sha256').update(`${label}\n${key}`).digest();
+const WHAT = { answer: 'answers', waiting: 'answers that wait for their payment', small: 'payment ids' };
+const nameOf = (key) => `fizzl-answers:${hash('fizzl-answer-name', key).toString('hex')}`;
+
+function seal(key, answer) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', hash('fizzl-answer-key', key), iv);
+  const { body, ...rest } = answer;
+  // One line of JSON (status, headers, until), then the body as it is.
+  const plain = zlib.gzipSync(Buffer.concat([Buffer.from(`${JSON.stringify(rest)}\n`), body]));
+  return Buffer.concat([iv, c.update(plain), c.final(), c.getAuthTag()]).toString('base64');
+}
+function open(key, sealed) {
+  const b = Buffer.from(sealed, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', hash('fizzl-answer-key', key), b.subarray(0, 12));
+  d.setAuthTag(b.subarray(-16));
+  const plain = zlib.gunzipSync(Buffer.concat([d.update(b.subarray(12, -16)), d.final()]));
+  const line = plain.indexOf(10);
+  return { ...JSON.parse(plain.subarray(0, line).toString('utf8')), body: plain.subarray(line + 1) };
+}
+
+// Three kinds of entries, each with a day's limit of its own, so one can't push out the others:
+//   answer   what a buyer paid for (maxDayBytes)
+//   waiting  an answer whose payment was sent and not yet settled (maxDayWaitingBytes): gone as soon as it settles, but a
+//            buyer whose payments all fail leaves them behind for a day
+//   small    what each payment id and payment was used for (maxDaySmallBytes), kept up to a week. Redis needs about 2.5 times
+//            as much for entries this small: at most 37 MB, with every day of the week full.
+//
+// { get(key) -> answer | null, put(key, answer, { kind }), claim(key, answer) -> what was there already (then nothing is
+// written) | null, always small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
+// (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
+// null without a usable URL: the answers are then kept in memory only.
+function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2000, startMs = 30_000, maxDayBytes = 10 * 1024 * 1024, maxDayWaitingBytes = 5 * 1024 * 1024, maxDaySmallBytes = 2 * 1024 * 1024, now = () => Date.now() } = {}) {
+  const url = normalizeRedisUrl(rawUrl);
+  if (!url) return null;
+  let client = null;
+  let ready = false;
+  let connected;
+  const first = new Promise((resolve) => { connected = resolve; });
+  const started = now();
+  (async () => {
+    const { createClient } = connect ? { createClient: connect } : await import("redis");
+    client = createClient({ url, socket: { reconnectStrategy: (tries) => Math.min(tries * 200, 5000) } });
+    client.on('error', (err) => log.warn(`[answers] redis: ${err.message}`));
+    client.on('ready', () => { ready = true; connected(); });
+    client.on('end', () => { ready = false; });
+    await client.connect();
+    client.unref?.();
+  })().catch((err) => log.warn(`[answers] redis connect: ${err.message}`));
+  const ask = async (call) => {
+    if (!ready && now() - started >= startMs) throw new Error('answer store not connected');
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('answer store did not answer')), timeoutMs); });
+    try { return await Promise.race([first.then(() => call(client)), late]); } finally { clearTimeout(timer); }
+  };
+  const limits = { answer: maxDayBytes, waiting: maxDayWaitingBytes, small: maxDaySmallBytes };
+  // What this process wrote, to take it off that day's count again when it is removed or written over: name -> { day, size }.
+  const written = new Map();
+  const giveBack = async (c, name) => {
+    const was = written.get(name);
+    if (!written.delete(name)) return;
+    await c.incrBy(was.day, -was.size);
+  };
+  async function write(key, answer, { kind = 'answer', ifNew = false } = {}) {
+    const seconds = Math.ceil((answer.until - now()) / 1000);
+    if (seconds <= 0) return true;
+    const sealed = seal(key, answer);
+    const day = `fizzl-answers:${kind === 'answer' ? '' : `${kind}-`}bytes:${new Date(now()).toISOString().slice(0, 10)}`;
+    const limit = limits[kind];
+    const name = nameOf(key);
+    return ask(async (c) => {
+      const used = await c.incrBy(day, sealed.length);
+      await c.expire(day, 2 * 86_400);
+      const undo = () => c.incrBy(day, -sealed.length); // not stored, so it doesn't count: a smaller one may still fit
+      if (used > limit) { await undo(); throw new Error(`today's ${limit} bytes for ${WHAT[kind]} are used up`); }
+      const set = await c.set(name, sealed, ifNew ? { EX: seconds, NX: true } : { EX: seconds });
+      if (ifNew && set === null) { await undo(); return false; }
+      await giveBack(c, name);
+      written.set(name, { day, size: sealed.length });
+      if (written.size > 5000) written.delete(written.keys().next().value);
+      return true;
+    });
+  }
+  const get = async (key) => {
+    const v = await ask((c) => c.get(nameOf(key)));
+    return v ? open(key, v) : null;
+  };
+  return {
+    get ready() { return ready; },
+    get,
+    async put(key, answer, options) { await write(key, answer, options); },
+    async claim(key, answer) { return (await write(key, answer, { kind: 'small', ifNew: true })) ? null : get(key); },
+    async del(key) { await ask(async (c) => { if (await c.del(nameOf(key))) await giveBack(c, nameOf(key)); }); },
+  };
+}
+
+export { redisAnswerStore, seal, open, nameOf };

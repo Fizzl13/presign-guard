@@ -1,0 +1,147 @@
+// Did this payment go through? src/payment-retry.js asks it before a payment id is used for something new: whether the
+// money moved is on chain, and only there.
+//
+// Readable is the EVM "exact" payment with an EIP-3009 authorization, what every EVM option here asks for. Its nonce
+// works once and only before validBefore, so there are four answers:
+//   landed   the authorization was used, and that moved this amount from the payer to the seller (tx)
+//   never    it can't land any more: past validBefore without being used, or its nonce went to something else
+//   open     not used yet, but still valid (until, in seconds)
+//   unknown  not readable: another network, a node that doesn't answer, a token that logs it in another way
+// Only "landed" gives an answer away and only "never" frees an id, so both need proof; what is in doubt is "unknown".
+const RPCS = {
+  'eip155:8453': ['https://base-rpc.publicnode.com', 'https://base.drpc.org', 'https://mainnet.base.org'],
+  'eip155:137': ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
+  'eip155:42161': ['https://arb1.arbitrum.io/rpc', 'https://arbitrum.drpc.org'],
+  'eip155:43114': ['https://api.avax.network/ext/bc/C/rpc', 'https://avalanche-c-chain-rpc.publicnode.com'],
+  'eip155:196': ['https://rpc.xlayer.tech', 'https://xlayerrpc.okx.com'],
+  'eip155:143': ['https://rpc.monad.xyz', 'https://rpc1.monad.xyz'],
+  'eip155:42220': ['https://forno.celo.org', 'https://celo-rpc.publicnode.com'],
+};
+const AUTHORIZATION_STATE = '0xe94a0102'; // authorizationState(address,bytes32)
+const USED = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5'; // AuthorizationUsed(address,bytes32)
+const CANCELED = '0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81'; // AuthorizationCanceled(address,bytes32)
+const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'; // Transfer(address,address,uint256)
+const MARGIN = 60; // seconds past validBefore, for a chain that takes back its last blocks
+const ADDRESS = /^0x[0-9a-f]{40}$/i;
+const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
+const hex = (n) => `0x${Math.max(0, Math.floor(n)).toString(16)}`;
+
+// Which authorization a payment carries, by what is signed and by the server's own option, never by what the buyer's payload
+// says around it: the same one has the same name here, however it was written. null: it carries none, as on every network but
+// the EVM ones, whatever a buyer adds. "unreadable": it does, but not as the two hex strings everybody reads the same way.
+function authorizationOf(payment, option) {
+  const a = payment?.payload?.authorization;
+  if (a === undefined || a === null || !/^eip155:/.test(option?.network)) return null;
+  const from = typeof a.from === 'string' && /^(?:0x)?([0-9a-f]{40})$/i.exec(a.from);
+  const nonce = typeof a.nonce === 'string' && /^(?:0x)?([0-9a-f]{64})$/i.exec(a.nonce);
+  if (!from || !nonce) return 'unreadable';
+  return `${option.network} ${String(option.asset).toLowerCase()} 0x${from[1].toLowerCase()} 0x${nonce[1].toLowerCase()}`;
+}
+
+// What to look for on chain, from the payment and the option it pays (the server's own, not the buyer's copy); null when
+// it can't be read there.
+function describePayment(payment, option) {
+  const a = payment?.payload?.authorization;
+  if (!a || payment.payload.permit2Authorization || !option || !RPCS[option.network]) return null;
+  if (![a.from, a.to, option.asset].every((v) => typeof v === 'string' && ADDRESS.test(v)) || typeof a.nonce !== 'string' || !/^0x[0-9a-f]{64}$/i.test(a.nonce)) return null;
+  try {
+    return { network: option.network, asset: option.asset.toLowerCase(), from: a.from.toLowerCase(), to: a.to.toLowerCase(), value: BigInt(a.value).toString(), nonce: a.nonce.toLowerCase(), validBefore: Number(BigInt(a.validBefore)) };
+  } catch { return null; }
+}
+
+// maxPerMinute: look-ups over all buyers, maxPerPayer: for one of them, so that one can't use up the rest; the nodes are free
+// ones that other checks here use too. Past it: "unknown". maxMs: how long one look-up may take over all nodes together.
+function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...args), timeoutMs = 3000, maxMs = 12_000, maxPerMinute = 60, maxPerPayer = 12, now = () => Date.now(), log = console } = {}) {
+  let minute = 0, asked = 0;
+  const byPayer = new Map();
+
+  async function ask(url, method, params) {
+    const res = await fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(timeoutMs) });
+    const body = await res.json();
+    if (body.error || body.result === undefined || body.result === null) throw new Error(`${method}: ${body.error?.message ?? `no result (HTTP ${res.status})`}`);
+    return body.result;
+  }
+  const block = async (url, at) => { const b = await ask(url, 'eth_getBlockByNumber', [at, false]); return { number: Number(b.number), time: Number(b.timestamp) }; };
+
+  // The number of a block at most 30 s before or after `time`, from the latest one backwards.
+  async function blockAt(url, latest, time) {
+    if (latest.time <= time) return latest.number;
+    let at = latest, step = 1000;
+    for (let i = 0; i < 8; i++) {
+      const next = await block(url, hex(at.number - step));
+      const pace = Math.max((at.time - next.time) / (at.number - next.number), 0.01); // seconds a block
+      at = next;
+      if (Math.abs(at.time - time) <= 30) return at.number;
+      step = Math.round((at.time - time) / pace);
+      if (at.number - step > latest.number) step = at.number - latest.number;
+      if (!step) return at.number;
+    }
+    throw new Error('block of that time not found');
+  }
+
+  // The authorization's own events between two blocks. Some free nodes read at most 100 blocks at once; a payment lands
+  // soon after it was sent, so those are read from the first block on, four parts at a time.
+  async function events(url, p, first, last) {
+    const read = (from, to) => ask(url, 'eth_getLogs', [{ address: p.asset, topics: [[USED, CANCELED], `0x${word(p.from)}`, p.nonce], fromBlock: hex(from), toBlock: hex(to) }]);
+    try { return await read(first, last); } catch (err) { if (last - first < 100) throw err; }
+    const parts = [];
+    for (let from = first; from <= last; from += 100) parts.push([from, Math.min(from + 99, last)]);
+    if (parts.length > 24) throw new Error(`eth_getLogs: ${last - first} blocks is too many`);
+    while (parts.length) {
+      const found = (await Promise.all(parts.splice(0, 4).map(([from, to]) => read(from, to)))).flat();
+      if (found.length) return found;
+    }
+    return [];
+  }
+
+  async function look(url, p, since) {
+    const latest = await block(url, 'latest');
+    // At that same block, so its time and the nonce's state belong together.
+    const state = await ask(url, 'eth_call', [{ to: p.asset, data: AUTHORIZATION_STATE + word(p.from) + word(p.nonce) }, hex(latest.number)]);
+    if (!/^0x0{63}[01]$/.test(state)) return { state: 'unknown' };
+    if (state.endsWith('0')) return latest.time > p.validBefore + MARGIN ? { state: 'never' } : { state: 'open', until: p.validBefore + MARGIN };
+    // Used, but for what? The payer can also cancel a nonce, or sign another transfer with it. A payment that landed did so
+    // between the request and validBefore.
+    const [first, last] = await Promise.all([blockAt(url, latest, since - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
+    const logs = await events(url, p, first, last);
+    if (logs.length !== 1) return { state: 'unknown' };
+    if (logs[0].topics[0].toLowerCase() === CANCELED) return { state: 'never' };
+    const receipt = await ask(url, 'eth_getTransactionReceipt', [logs[0].transactionHash]);
+    // Circle's and Tether's tokens log the transfer right after the authorization it used. Only that one counts: the
+    // payer can put several transfers in one transaction.
+    const next = receipt.logs.find((l) => Number(l.logIndex) === Number(logs[0].logIndex) + 1);
+    if (Number(receipt.status) !== 1 || !next || next.address.toLowerCase() !== p.asset || next.topics[0].toLowerCase() !== TRANSFER) return { state: 'unknown' };
+    const paid = word(next.topics[1]) === word(p.from) && word(next.topics[2]) === word(p.to) && BigInt(next.data) === BigInt(p.value);
+    return paid ? { state: 'landed', tx: logs[0].transactionHash } : { state: 'never' };
+  }
+
+  return {
+    describe: describePayment,
+    // since: when the payment was sent, in ms.
+    async outcome(p, since) {
+      if (!p || !rpcs[p.network]) return { state: 'unknown' };
+      const m = Math.floor(now() / 60_000);
+      if (m !== minute) { minute = m; asked = 0; byPayer.clear(); }
+      const his = (byPayer.get(p.from) ?? 0) + 1;
+      if (his > maxPerPayer || asked >= maxPerMinute) return { state: 'unknown' };
+      byPayer.set(p.from, his);
+      asked += 1;
+      let timer, late = false;
+      const walk = async () => {
+        for (const url of rpcs[p.network]) {
+          if (late) break;
+          try {
+            const found = await look(url, p, Math.floor(since / 1000));
+            if (found.state !== 'unknown') return found;
+          } catch (err) { log.warn?.(`[rail] ${p.network} ${new URL(url).host}: ${err.message}`); }
+        }
+        return { state: 'unknown' };
+      };
+      try {
+        return await Promise.race([walk(), new Promise((resolve) => { timer = setTimeout(() => { late = true; resolve({ state: 'unknown' }); }, maxMs); })]);
+      } finally { clearTimeout(timer); }
+    },
+  };
+}
+
+export { createRail, describePayment, authorizationOf, RPCS };

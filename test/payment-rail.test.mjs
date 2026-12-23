@@ -1,0 +1,132 @@
+// src/payment-rail.js: what the chain says of one payment, against a node made of plain objects.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createRail, describePayment, authorizationOf } from "../src/payment-rail.js";
+
+const NET = "eip155:8453";
+const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const BUYER = `0x${"a1".repeat(20)}`, SELLER = `0x${"b2".repeat(20)}`, OTHER = `0x${"c3".repeat(20)}`;
+const NONCE = `0x${"07".repeat(32)}`, TX = `0x${"ee".repeat(32)}`;
+const USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+const CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81";
+const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const word = (h) => `0x${h.slice(2).padStart(64, "0")}`;
+const hex = (n) => `0x${n.toString(16)}`;
+const SENT = 1_800_000_000; // seconds
+const terms = { network: NET, asset: USDC, from: BUYER, to: SELLER, value: "10000", nonce: NONCE, validBefore: SENT + 300 };
+const event = (topic, nonce = NONCE, address = USDC) => ({ address, topics: [topic, word(BUYER), nonce], data: "0x" });
+const transfer = (to, value, address = USDC, from = BUYER) => ({ address, topics: [TRANSFER, word(from), word(to)], data: word(hex(value)) });
+
+// A chain with a block every 2 s, the latest one `age` seconds after the payment was sent. tx: the logs of the one
+// transaction that used the nonce, 10 s after the payment was sent.
+function node({ age = 60, used = false, tx = null, status = 1, range = Infinity, fail = {}, stale = 0 } = {}) {
+  const latest = 5_000_000, latestTime = SENT + age - stale;
+  const numberAt = (time) => latest - Math.floor((SENT + age - time) / 2);
+  const logs = (tx ?? []).map((l, i) => ({ ...l, logIndex: hex(40 + i), transactionHash: TX, blockNumber: hex(numberAt(SENT + 10)) }));
+  const seen = [];
+  const rail = createRail({
+    rpcs: { [NET]: ["https://one.test", "https://two.test"] }, log: { warn() {} },
+    fetchImpl: async (url, { body }) => {
+      const { method, params } = JSON.parse(body);
+      seen.push([new URL(url).hostname, method, params]);
+      const answer = (result) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }));
+      const error = (message) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message } }));
+      if (fail[new URL(url).hostname]) throw new Error("down");
+      if (method === "eth_getBlockByNumber") { const n = params[0] === "latest" ? latest : Number(params[0]); return answer({ number: hex(n), timestamp: hex(latestTime - (latest - n) * 2) }); }
+      if (method === "eth_call") return used === "garbage" ? answer("0x") : answer(word(used ? "0x1" : "0x0"));
+      if (method === "eth_getLogs") {
+        const [{ address, topics, fromBlock, toBlock }] = params;
+        if (Number(toBlock) - Number(fromBlock) >= range) return error("block range too large");
+        return answer(logs.filter((l) => l.address === address && topics[0].includes(l.topics[0]) && l.topics[1] === topics[1] && l.topics[2] === topics[2] && Number(l.blockNumber) >= Number(fromBlock) && Number(l.blockNumber) <= Number(toBlock)));
+      }
+      if (method === "eth_getTransactionReceipt") return answer({ status: hex(status), logs });
+      return error("no such method");
+    },
+  });
+  return { rail, seen, ask: (t = terms) => rail.outcome(t, SENT * 1000) };
+}
+const paidTx = [event(USED), transfer(SELLER, 10000)];
+
+test("landed: the authorization was used and the transfer right after it paid the seller this amount", async () => {
+  assert.deepEqual(await node({ used: true, tx: paidTx }).ask(), { state: "landed", tx: TX });
+  assert.deepEqual(await node({ used: true, tx: paidTx, age: 86_000 }).ask(), { state: "landed", tx: TX }, "also found a day later");
+  const small = node({ used: true, tx: paidTx, age: 4000, range: 100 });
+  assert.deepEqual(await small.ask(), { state: "landed", tx: TX }, "with a node that reads 100 blocks at a time");
+  // Searched by payer and nonce, never by amount: two unrelated payments can have the same payer, seller and amount.
+  const logs = small.seen.filter(([, m]) => m === "eth_getLogs");
+  assert.ok(logs.every(([, , [f]]) => f.address === USDC && f.topics[1] === word(BUYER) && f.topics[2] === NONCE));
+});
+
+test("never: past validBefore unused, cancelled, or its nonce spent on another transfer", async () => {
+  assert.deepEqual(await node({ age: 361 }).ask(), { state: "never" });
+  assert.deepEqual(await node({ used: true, tx: [event(CANCELED)] }).ask(), { state: "never" });
+  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0)] }).ask(), { state: "never" }, "to the payer itself");
+  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(SELLER, 9999)] }).ask(), { state: "never" }, "another amount");
+  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask(), { state: "never" }, "to someone else");
+  // The seller paid in the same transaction, but by another authorization: this one paid nobody.
+  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0), event(USED, `0x${"08".repeat(32)}`), transfer(SELLER, 10000)] }).ask(), { state: "never" });
+});
+
+test("open: unused and still valid, by the chain's own clock", async () => {
+  assert.deepEqual(await node({ age: 60 }).ask(), { state: "open", until: SENT + 360 });
+  assert.deepEqual(await node({ age: 360 }).ask(), { state: "open", until: SENT + 360 }, "a minute more, for blocks taken back");
+  assert.deepEqual(await node({ age: 4000, stale: 3900 }).ask(), { state: "open", until: SENT + 360 }, "a node that is behind frees nothing");
+});
+
+test("unknown: whatever leaves doubt", async () => {
+  const token = `0x${"d4".repeat(20)}`;
+  for (const [why, n] of Object.entries({
+    "used, no event found": node({ used: true }),
+    "the event, but no transfer after it": node({ used: true, tx: [event(USED)] }),
+    "the transfer before the event": node({ used: true, tx: [transfer(SELLER, 10000), event(USED)] }),
+    "a transfer of another token": node({ used: true, tx: [event(USED), transfer(SELLER, 10000, token)] }),
+    "a failed transaction": node({ used: true, tx: paidTx, status: 0 }),
+    "no authorizationState": node({ used: "garbage" }),
+    "no node answers": node({ age: 361, fail: { "one.test": true, "two.test": true } }),
+  })) assert.deepEqual(await n.ask(), { state: "unknown" }, why);
+  assert.deepEqual(await node({ age: 361 }).ask({ ...terms, network: "solana:x" }), { state: "unknown" });
+  assert.deepEqual(await node({ age: 361 }).ask(null), { state: "unknown" });
+  const second = node({ age: 361, fail: { "one.test": true } });
+  assert.deepEqual(await second.ask(), { state: "never" }, "one node down: the next is asked");
+});
+
+test("at most so many look-ups a minute", async () => {
+  let clock = 0;
+  const rail = createRail({ maxPerMinute: 2, now: () => clock, rpcs: { [NET]: ["https://one.test"] }, log: { warn() {} }, fetchImpl: async (_u, { body }) => new Response(JSON.stringify({ result: JSON.parse(body).method === "eth_call" ? word("0x0") : { number: "0x64", timestamp: hex(SENT + 999) } })) });
+  const ask = async () => (await rail.outcome(terms, SENT * 1000)).state;
+  assert.deepEqual([await ask(), await ask(), await ask()], ["never", "never", "unknown"]);
+  clock = 60_000;
+  assert.equal(await ask(), "never");
+});
+
+test("one payer gets a part of that, and a look-up ends in time", async () => {
+  let clock = 0, hang = false;
+  const rail = createRail({ maxPerPayer: 2, maxMs: 40, now: () => clock, rpcs: { [NET]: ["https://one.test", "https://two.test"] }, log: { warn() {} }, fetchImpl: async (_u, { body }) => (hang ? new Promise(() => {}) : new Response(JSON.stringify({ result: JSON.parse(body).method === "eth_call" ? word("0x0") : { number: "0x64", timestamp: hex(SENT + 999) } }))) });
+  const ask = async (from) => (await rail.outcome({ ...terms, from }, SENT * 1000)).state;
+  assert.deepEqual([await ask(BUYER), await ask(BUYER), await ask(BUYER), await ask(OTHER)], ["never", "never", "unknown", "never"]);
+  clock = 60_000;
+  hang = true;
+  const from = Date.now();
+  assert.equal(await ask(BUYER), "unknown");
+  assert.ok(Date.now() - from < 2000);
+});
+
+test("the name of an authorization: the same however it is written, null without one, unreadable when it isn't two hex strings", () => {
+  const option = { network: NET, asset: USDC.toUpperCase().replace("0X", "0x") };
+  const name = (authorization) => authorizationOf({ payload: { authorization } }, option);
+  const one = name({ from: BUYER, nonce: NONCE });
+  assert.equal(one, `${NET} ${USDC} ${BUYER} ${NONCE}`);
+  assert.equal(name({ from: BUYER.toUpperCase(), nonce: NONCE.slice(2).toUpperCase() }), one);
+  for (const none of [{ payload: { transaction: "AA==" } }, { payload: null }, {}, null, 5]) assert.equal(authorizationOf(none, option), null);
+  assert.equal(authorizationOf({ payload: { authorization: { from: BUYER, nonce: NONCE } } }, undefined), null);
+  // Something a buyer added on a network that knows no authorizations.
+  for (const network of ["solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", "xrpl:0", undefined]) for (const authorization of [{}, { from: BUYER, nonce: NONCE }]) assert.equal(authorizationOf({ payload: { transaction: "AA==", authorization } }, { ...option, network }), null);
+  for (const odd of [{}, 5, "x", { from: BUYER }, { from: BUYER, nonce: [NONCE] }, { from: BUYER, nonce: "0x7" }, { from: { toString: 1 }, nonce: NONCE }, { from: BUYER, nonce: 7 }]) assert.equal(name(odd), "unreadable", JSON.stringify(odd));
+});
+
+test("described from the server's own option; anything else than an EIP-3009 payment is not readable", () => {
+  const payload = { authorization: { from: BUYER.toUpperCase().replace("0X", "0x"), to: SELLER, value: "10000", nonce: NONCE, validAfter: "0", validBefore: String(SENT + 300) }, signature: "0x" };
+  const option = { network: NET, asset: USDC };
+  assert.deepEqual(describePayment({ payload, accepted: { asset: OTHER } }, option), terms);
+  for (const [p, o] of [[{ payload: { transaction: "AA==" } }, option], [{ payload }, { network: "eip155:1", asset: USDC }], [{ payload }, undefined], [{ payload: { authorization: { ...payload.authorization, nonce: "1" } } }, option], [{ payload: { authorization: { ...payload.authorization, value: "x" } } }, option], [{ payload: { ...payload, permit2Authorization: {} } }, option], [null, option]]) assert.equal(describePayment(p, o), null);
+});
