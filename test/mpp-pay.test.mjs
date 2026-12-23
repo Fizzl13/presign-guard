@@ -13,12 +13,12 @@ const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 const agent = privateKeyToAccount(generatePrivateKey());
 
 async function serve({ status = 200 } = {}) {
-  const calls = { verify: 0, settle: 0 };
+  const calls = { verify: 0, settle: 0, noted: [] };
   const facilitator = {
     async verify() { calls.verify++; return { isValid: true }; },
     async settle() { calls.settle++; return { success: true, transaction: "0xabc" }; },
   };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, noteSent: (payment, option) => calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]), log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -61,6 +61,7 @@ test("POST /v1/check: 402 with an MPP evm challenge; a signed credential is serv
   assert.equal(res.status, 200);
   assert.deepEqual((await res.json()).got, { to: "0x1" });
   assert.equal(s.calls.settle, 1);
+  assert.deepEqual(s.calls.noted, [[agent.address, "eip155:8453", 0]], "noted before it was sent (src/payment-retry.js)");
   assert.equal(JSON.parse(Buffer.from(res.headers.get("payment-receipt"), "base64url").toString()).reference, "0xabc");
 });
 

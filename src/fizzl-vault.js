@@ -125,7 +125,7 @@ elseif ttl > 0 then redis.call('EXPIRE', KEYS[1], ttl)
 else redis.call('PERSIST', KEYS[1]) end
 return v`;
 
-function normalizeRedisUrl(raw) {
+export function normalizeRedisUrl(raw) {
   const m = /rediss?:\/\/[^\s"'`)]+/.exec(String(raw ?? '').trim());
   if (!m) return null;
   try {

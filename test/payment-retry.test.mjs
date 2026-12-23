@@ -1,4 +1,4 @@
-// src/payment-retry.js: x402's payment-identifier, end to end through @x402/express with a signed Base payment.
+// src/payment-retry.js: what is this service's own around x402's payment-identifier; the rule itself is in payment-id.test.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
@@ -6,7 +6,6 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactEvmScheme as ExactEvmClient } from "@x402/evm/exact/client";
 import { x402Client } from "@x402/core/client";
-import { FacilitatorResponseError } from "@x402/core/server";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, paymentIdentifierExtension } from "../src/payment-retry.js";
@@ -90,22 +89,6 @@ test("the same id from another payer, or for another input, is not answered from
   } finally { s.close(); }
 });
 
-test("an answer whose settlement failed is not kept: the retry is a new attempt", async () => {
-  let ok = false;
-  const s = await boot({ settleOk: () => ok });
-  try {
-    const url = `${s.base}/signal/BTC-USDT`;
-    const buyer = privateKeyToAccount(generatePrivateKey());
-    const failed = await get(url, await pay(url, buyer, "pay_0123456789abcdef"));
-    assert.equal(failed.status, 402);
-    assert.equal(s.retry.size(), 0);
-    ok = true;
-    const retried = await get(url, await pay(url, buyer, "pay_0123456789abcdef"));
-    assert.equal(retried.status, 200);
-    assert.equal(s.counts().settled, 1);
-  } finally { s.close(); }
-});
-
 test("a stored answer earns no Fizzl Pass credit, whatever its header says", async () => {
   const buyer = privateKeyToAccount(generatePrivateKey());
   const wallet = buyer.address.toLowerCase();
@@ -175,25 +158,6 @@ test("the same id and payer with another request: 409, nothing served or settled
   } finally { s.close(); }
 });
 
-test("a settlement that failed, or whose outcome nobody knows, keeps the id for its own request", async () => {
-  // The last one: a facilitator whose answer can't be read. The paywall then says 502, without PAYMENT-RESPONSE.
-  for (const [status, fails] of [[402, () => false], [402, () => { throw new Error("facilitator timed out"); }], [502, () => { throw new FacilitatorResponseError("not JSON"); }]]) {
-    let ok = fails;
-    const s = await boot({ settleOk: () => ok() });
-    try {
-      const btc = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
-      const buyer = privateKeyToAccount(generatePrivateKey());
-      const id = "pay_0123456789abcdef";
-      assert.equal((await get(btc, await pay(btc, buyer, id))).status, status);
-      ok = () => true;
-      assert.equal((await get(eth, await pay(eth, buyer, id))).status, 409, "the money may have moved");
-      assert.equal(s.counts().settled, 0);
-      assert.equal((await get(btc, await pay(btc, buyer, id))).status, 200, "the same request may try again");
-      assert.equal(s.counts().settled, 1);
-    } finally { s.close(); }
-  }
-});
-
 // The middleware alone, with a stub behind it that "settles".
 async function stub(options = {}, hold = null) {
   const seen = [];
@@ -242,38 +206,20 @@ test("a Concordium transfer already on chain is a purchase of its own under a us
   } finally { s.close(); }
 });
 
-test("an id is free again after the answers' day, and memory keeps a limited number of them", async () => {
-  let clock = 0;
-  const s = await stub({ ttlMs: 1000, maxUsed: 2, now: () => clock });
-  try {
-    for (const from of ["0xA", "0xB", "0xC"]) assert.equal((await s.buy({ q: "a" }, { payload: { authorization: { from } } })).status, 200);
-    assert.equal((await s.buy({ q: "b" }, { payload: { authorization: { from: "0xC" } } })).status, 409);
-    assert.equal((await s.buy({ q: "b" })).status, 200, "the oldest was forgotten");
-    clock = 1001;
-    assert.equal((await s.buy({ q: "b" }, { payload: { authorization: { from: "0xC" } } })).status, 200);
-  } finally { s.close(); }
-});
-
-test("a copy of the same request that fails doesn't free the id while the other copy still runs", async () => {
-  const go = [];
-  const app = express();
-  app.use(express.json(), createPaymentRetry().middleware);
-  let settled = 0;
-  app.post("/buy", async (req, res) => { const ok = await new Promise((r) => { go.push(r); }); if (!ok) return res.status(502).json({ error: "no" }); settled++; res.set("payment-response", "x"); res.json({ q: req.body.q }); });
-  const http = await new Promise((resolve) => { const h = app.listen(0, "127.0.0.1", () => resolve(h)); });
-  const payment = Buffer.from(JSON.stringify({ x402Version: 2, payload: { authorization: { from: "0xA" } }, extensions: { "payment-identifier": { info: { required: false, id: "pay_0123456789abcdef" } } } })).toString("base64");
-  const buy = (q) => fetch(`http://127.0.0.1:${http.address().port}/buy`, { method: "POST", headers: { "content-type": "application/json", "payment-signature": payment }, body: JSON.stringify({ q }) });
-  try {
-    const one = buy("a"), two = buy("a");
-    while (go.length < 2) await tick();
-    go[0](false);
-    await Promise.race([one, two]);
-    assert.equal((await buy("b")).status, 409);
-    go[1](true);
-    await Promise.all([one, two]);
-    assert.equal((await buy("b")).status, 409);
-    assert.equal(settled, 1);
-  } finally { http.close(); }
+test("two copies of a request at once are one purchase, and both hear how it ended", async () => {
+  for (const fail of [false, true]) {
+    let go;
+    const s = await stub({}, new Promise((r) => { go = r; }));
+    try {
+      const both = [s.buy({ q: "a", fail }), s.buy({ q: "a", fail })];
+      while (!s.seen.length) await tick();
+      await tick();
+      go();
+      assert.deepEqual((await Promise.all(both)).map((r) => r.status), fail ? [502, 502] : [200, 200]);
+      assert.deepEqual(s.seen, ["a"]);
+      assert.equal((await s.buy({ q: "b" })).status, fail ? 200 : 409);
+    } finally { s.close(); }
+  }
 });
 
 test("a buyer that hung up still earns Fizzl Pass credit for its purchase", async () => {
