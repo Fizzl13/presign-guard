@@ -59,12 +59,13 @@ import { authorizationOf } from "./payment-rail.js";
 import { PAYMENT_IDENTIFIER, declarePaymentIdentifierExtension, extractPaymentIdentifier } from "@x402/extensions/payment-identifier";
 
 const paymentIdentifierExtension = { [PAYMENT_IDENTIFIER]: declarePaymentIdentifierExtension() };
-const KEPT_HEADERS = ["content-type", "payment-response", "cache-control"];
-// What a retry hears that waited for a request that failed: that same answer.
-const FAILED_HEADERS = [...KEPT_HEADERS, "payment-required", "retry-after"];
-// How the chain was read, on every answer that depended on it: a structured field, `verdict=free, branch=expired, …`.
+// How the chain was read, on every answer that depended on it: a structured field, `branch=expired, verdict=free, …`. On a
+// purchase it says on what the id was freed.
 const CHECK_HEADER = "x-payment-id-check";
 const checkField = (check) => Object.entries(check).map(([k, v]) => `${k.replace(/_/g, "-")}=${v}`).join(", ");
+const KEPT_HEADERS = ["content-type", "payment-response", "cache-control", CHECK_HEADER];
+// What a retry hears that waited for a request that failed: that same answer.
+const FAILED_HEADERS = [...KEPT_HEADERS, "payment-required", "retry-after"];
 const SWEEP_MS = 10 * 60_000; // expired answers leave memory within this, also when nobody comes by
 
 function decodePayment(header) {
@@ -88,11 +89,14 @@ function fingerprint(payment) {
 }
 const buyerOf = (payment, id) => `${id} ${payerOf(payment)}`;
 
-const refusal = (body, headers = {}) => ({ status: 409, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers }, body: Buffer.from(JSON.stringify(body)) });
-const MISMATCH = refusal({ error: "This payment id was already used for another request. Nothing was charged for this one. Send it again with a new payment id.", code: "request_mismatch" });
+// check: what src/payment-rail.js says about how it read the chain, when it did.
+const refusal = (body, headers = {}) => ({ status: 409, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(body.check && { [CHECK_HEADER]: checkField(body.check) }), ...headers }, body: Buffer.from(JSON.stringify(body)) });
+const mismatch = (check) => refusal({ error: "This payment id was already used for another request. Nothing was charged for this one. Send it again with a new payment id.", code: "request_mismatch", check });
+const MISMATCH = mismatch();
 const ALREADY_PAID = refusal({ error: "This payment id already paid for this request, and its answer is no longer kept. Nothing was charged for this one. To buy it again, send it with a new payment id.", code: "already_paid" });
 const iso = (ms) => new Date(Math.min(ms, 253_402_300_799_000)).toISOString(); // up to the year 9999
 const unreadable = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and this service can't tell whether it went through. Nothing was charged for this one. Look that payment up in your wallet: if it did not go through, send this request with a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "not_readable", held_until: iso(heldUntil) });
+const unclear = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and what the chain shows doesn't tell whether it went through. Nothing was charged for this one. Send the same request again in a minute. If this stays, look that payment up in your wallet: if it did not go through, use a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "chain_unclear", held_until: iso(heldUntil) }, { "retry-after": "30" });
 const NO_NODE = refusal({ error: "An earlier payment with this id was sent, and this service can't look up right now whether it went through. Nothing was charged for this one. Send the same request again in a minute; to buy it separately now, use a new payment id.", code: "payment_unknown", reason: "chain_not_read" }, { "retry-after": "30" });
 const NO_STORE = refusal({ error: "This service can't look up right now what this payment id was used for, or its answer. Nothing was charged for this one. Send the same request again in a few seconds.", code: "payment_unknown", reason: "no_store" }, { "retry-after": "10" });
 const SETTLING = refusal({ error: "An earlier request with this payment id may still be settling its payment. Nothing was charged for this one. Send the same request again in a few seconds.", code: "payment_open", reason: "still_settling" }, { "retry-after": "10" });
@@ -101,10 +105,10 @@ const openUntil = (seconds, now, check) => {
   const pending = check?.verdict === "pending_finality";
   const what = pending ? `The chain says that an earlier payment with this id did not go through, but its last blocks can still change; that is settled at ${iso(seconds * 1000)}` : `An earlier payment with this id can still go through until ${iso(seconds * 1000)}`;
   // It may land any moment, and then the answer is there.
-  return refusal({ error: `${what}. Nothing was charged for this one. Send the same request again after that; to buy it separately now, use a new payment id.`, code: "payment_open", reason: pending ? "pending_finality" : "still_valid", ...(check && { check }) }, { "retry-after": String(Math.min(30, Math.max(10, Math.ceil(seconds - now / 1000)))) });
+  return refusal({ error: `${what}. Nothing was charged for this one. Send the same request again after that; to buy it separately now, use a new payment id.`, code: "payment_open", reason: pending ? "pending_finality" : "still_valid", check }, { "retry-after": String(Math.min(30, Math.max(10, Math.ceil(seconds - now / 1000)))) });
 };
-const landedAlone = ({ tx, check }, why = "but its answer is not kept here") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Write to frits@fizzl.eu with that transaction; to buy it again now, use a new payment id.`, code: "payment_landed", transaction: tx, ...(check && { check }) });
-const landedLater = ({ tx, check }, why = "but its answer can't be looked up just now") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Send the same request again in a minute.`, code: "payment_landed", transaction: tx, ...(check && { check }) }, { "retry-after": "30" });
+const landedAlone = ({ tx, check }, why = "but its answer is not kept here") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Write to frits@fizzl.eu with that transaction; to buy it again now, use a new payment id.`, code: "payment_landed", transaction: tx, check });
+const landedLater = ({ tx, check }, why = "but its answer can't be looked up just now") => refusal({ error: `Your earlier payment with this id went through (${tx}), ${why}. Nothing was charged for this request. Send the same request again in a minute.`, code: "payment_landed", transaction: tx, check }, { "retry-after": "30" });
 const landedShared = (is) => landedAlone(is, "but it may also have been sent for something else, or by someone else, so this service can't tell whether it already had an answer");
 // Reasons of a facilitator that say it had trouble: the payment may be on its way. Any other says that it was not sent, or
 // failed.
@@ -271,7 +275,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
     // A run. save(): keeps the answer as it is now, for when only the chain knows that it was paid. go(next): the request's
     // own work, and nothing else, belongs to it. after: the use of the id that it comes after.
     start(buyer, request, payment, { save = async () => {} } = {}) {
-      const mine = { run: randomBytes(12).toString("hex"), buyer, request, state: "running", payment, save, after: null, sent: false, stopped: false, until: now() + stuckMs };
+      const mine = { run: randomBytes(12).toString("hex"), buyer, request, state: "running", payment, save, after: null, sent: false, stopped: false, lost: false, until: now() + stuckMs };
       put(running, buyer, mine);
       mine.end = () => { if (running.get(buyer) === mine) running.delete(buyer); };
       mine.go = (next) => context.run(mine, next);
@@ -295,7 +299,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
         // The id first. When another process works for it too, one of the two payments is enough, and the first one there keeps
         // its authorization and its answer.
         if (store && !(await first(buyer, entry, after).catch((err) => { warn("id not stored")(err); return true; }))) {
-          mine.stopped = true;
+          mine.stopped = mine.lost = true;
           return { abort: true, reason: "payment_id_in_use", message: "Another request with this payment id is being paid. This payment was not sent." };
         }
         put(used, buyer, entry);
@@ -455,17 +459,14 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     if (work) try { await onUnpaid({ work }); } catch (err) { log.warn?.(`[retry] unpaid work not undone: ${err.message}`); }
   }
 
-  // What the id was used for before decides: null to go on with this request, else the answer it gets. What the chain said goes
-  // with either.
-  async function decide(res, key, buyer, request, payment, before) {
-    const tell = (check) => { if (check) res.set(CHECK_HEADER, checkField(check)); };
+  // What the id was used for before decides: null to go on with this request (before.check: what the chain said then), else the
+  // answer it gets.
+  async function decide(key, buyer, request, payment, before) {
     // Another process may have ended the purchase since this one looked for its answer.
     const own = async () => { const a = await inStore(key); if (a) keep(key, a); return a; };
     if (before === UNREAD) return NO_STORE;
     if (!before || before.over) {
-      tell(before?.check);
       const is = await used.sentByOthers(buyer, payment);
-      if (is) tell(is.check);
       return is ? landedAlone(is) : null;
     }
     const same = before.request === request;
@@ -479,13 +480,12 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     }
     if (before.state === "refunded") return same ? null : MISMATCH;
     const is = await used.outcome(before);
-    tell(is.check);
     if (is.state === "never") {
       Object.assign(before, { over: true, check: is.check });
       await discard(waitingOf(buyer, before)); // the answer made for that payment goes too: another payment gets its own
-      return decide(res, key, buyer, request, payment, before);
+      return decide(key, buyer, request, payment, before);
     }
-    if (!same) return MISMATCH;
+    if (!same) return mismatch(is.check);
     if (is.state === "landed") {
       const alone = await used.answering(before);
       if (alone === null) return landedLater(is);
@@ -514,7 +514,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       return answer;
     }
     if (is.state === "open") return openUntil(is.until, now(), is.check);
-    if (before.terms) return NO_NODE;
+    if (before.terms) return is.unclear ? unclear(before.until) : NO_NODE;
     if (before.payment !== payment) return unreadable(before.until);
     // The chain takes it only once. But not while another process may still be settling it: then both could hear "settled". One
     // that stopped meanwhile never says so.
@@ -534,7 +534,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
         // Its own answer may be in the store all the same: bought before a restart, or before ids were remembered.
         const own = await inStore(key).catch(none);
         if (own) { keep(key, own); return give(res, own); }
-        const no = busy.state === "running" ? MISMATCH : await decide(res, key, buyer, request, payment, busy);
+        const no = busy.state === "running" ? MISMATCH : await decide(key, buyer, request, payment, busy);
         if (no) return give(res, no);
         continue;
       }
@@ -569,10 +569,11 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     try {
       const [found, before] = await Promise.all([inStore(key).catch(none), used.before(buyer)]);
       if (found) keep(key, found);
-      answer = found ?? await decide(res, key, buyer, request, payment, before);
+      answer = found ?? await decide(key, buyer, request, payment, before);
       mine.after = before;
     } catch (err) { mine.end(); finish(); throw err; }
     if (answer) { mine.end(); finish(answer); return give(res, answer); }
+    if (mine.after?.check) res.set(CHECK_HEADER, checkField(mine.after.check));
     // Hung up meanwhile: go on all the same. A CCD payment is on chain already, so stopping here would lose it.
     const send = res.send.bind(res);
     res.send = (body) => { sent = body; if (res.statusCode < 400) worked = true; return send(body); };
@@ -586,6 +587,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
         // whose answer can't be read gives an error without it, after the handler's own answer was fine.
         const settling = !mine.stopped && (mine.sent || res.getHeader("payment-response") || (worked && res.statusCode >= 400));
         const settled = res.statusCode < 400 && Boolean(res.getHeader("payment-response"));
+        if (mine.lost && !res.headersSent) res.removeHeader(CHECK_HEADER); // the id was free, but another payment has it now
         mine.end();
         if (settled || res.locals.keepForRetry) {
           forget(waitingOf(buyer, mine));

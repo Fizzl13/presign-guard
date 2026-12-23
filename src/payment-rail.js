@@ -6,12 +6,14 @@
 //   landed   the authorization was used, and that moved this amount from the payer to the seller (tx)
 //   never    it can't land any more: past validBefore without being used, or its nonce went to something else
 //   open     it still can (until, in seconds): not used and still valid, or not settled yet, see below
-//   unknown  not readable: another network, a node that doesn't answer, a token that logs it in another way
+//   unknown  not readable: another network, a node that doesn't answer; with `unclear` when a node was read, but what it
+//            shows leaves doubt (a token that logs it in another way, or an event that is not found)
 // Only "landed" gives an answer away and only "never" frees an id, so both need proof; what is in doubt is "unknown".
 //
 // A chain can take back its last blocks. What says "never" must therefore have happened more than MARGIN seconds before the
 // block it is read at: validBefore passed, or the block with the cancellation or the other transfer. Before that it is "open".
-// Both times are the chain's own (block timestamps, what the token compares validBefore with too), so no other clock comes in.
+// Both times are the chain's own (block timestamps, what the token compares validBefore with too). This service's own clock
+// only decides which nodes are asked: one that is more than MAX_OFF seconds behind or ahead of it is not believed.
 // "landed" doesn't wait: if that is taken back this service gave an answer away, and nobody is charged twice.
 //
 // check says how the answer was found, so that the buyer, or anyone else, can read it again:
@@ -33,7 +35,7 @@ const AUTHORIZATION_STATE = '0xe94a0102'; // authorizationState(address,bytes32)
 const USED = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5'; // AuthorizationUsed(address,bytes32)
 const CANCELED = '0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81'; // AuthorizationCanceled(address,bytes32)
 const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'; // Transfer(address,address,uint256)
-const MARGIN = 60;
+const MARGIN = 60, MAX_OFF = 300;
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
 const hex = (n) => `0x${Math.max(0, Math.floor(n)).toString(16)}`;
@@ -76,7 +78,7 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
   async function block(url, at) {
     const b = await ask(url, 'eth_getBlockByNumber', [at, false]);
     const found = { number: Number(b.number), time: Number(b.timestamp) };
-    if (!(found.number > 0 && found.time > 0)) throw new Error('eth_getBlockByNumber: no block number or time');
+    if (!Number.isSafeInteger(found.number) || !Number.isSafeInteger(found.time) || found.number < 0) throw new Error('eth_getBlockByNumber: no block number or time');
     return found;
   }
 
@@ -113,6 +115,8 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
 
   async function look(url, p, since) {
     const latest = await block(url, 'latest');
+    const off = Math.round(latest.time - now() / 1000);
+    if (Math.abs(off) > MAX_OFF) throw new Error(`its last block is ${Math.abs(off)} s ${off < 0 ? 'old' : 'ahead'}`);
     // At that same block, so its time and the nonce's state belong together.
     const state = await ask(url, 'eth_call', [{ to: p.asset, data: AUTHORIZATION_STATE + word(p.from) + word(p.nonce) }, hex(latest.number)]);
     if (!/^0x0{63}[01]$/.test(state)) return { state: 'unknown' };
@@ -129,7 +133,9 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     // Used, but for what? The payer can also cancel a nonce, or sign another transfer with it. A payment that landed did so
     // between the request and validBefore.
     const [first, last] = await Promise.all([blockAt(url, latest, since - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
-    const logs = await events(url, p, first, last);
+    let logs = await events(url, p, first, last);
+    // A payer can still cancel one that expired unused.
+    if (!logs.length && latest.number > last) logs = await events(url, p, last + 1, latest.number).catch(() => []);
     if (logs.length !== 1) return { state: 'unknown' };
     const used = await block(url, logs[0].blockNumber);
     if (logs[0].topics[0].toLowerCase() === CANCELED) return checked('cancelled', used.time);
@@ -153,19 +159,21 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
       if (his > maxPerPayer || asked >= maxPerMinute) return { state: 'unknown' };
       byPayer.set(p.from, his);
       asked += 1;
-      let timer, late = false;
+      let timer, late = false, unclear = false;
+      const unknown = () => ({ state: 'unknown', ...(unclear && { unclear }) });
       const walk = async () => {
         for (const url of rpcs[p.network]) {
           if (late) break;
           try {
             const found = await look(url, p, Math.floor(since / 1000));
             if (found.state !== 'unknown') return found;
+            unclear = true;
           } catch (err) { log.warn?.(`[rail] ${p.network} ${new URL(url).host}: ${err.message}`); }
         }
-        return { state: 'unknown' };
+        return unknown();
       };
       try {
-        return await Promise.race([walk(), new Promise((resolve) => { timer = setTimeout(() => { late = true; resolve({ state: 'unknown' }); }, maxMs); })]);
+        return await Promise.race([walk(), new Promise((resolve) => { timer = setTimeout(() => { late = true; resolve(unknown()); }, maxMs); })]);
       } finally { clearTimeout(timer); }
     },
   };
