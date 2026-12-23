@@ -144,9 +144,9 @@
 
   .family { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 8px 20px; }
   .family a { display: flex; align-items: center; gap: 14px; color: var(--text); text-decoration: none; padding: 10px 12px 10px 0; border-radius: 16px; }
-  .family img { width: 84px; height: 84px; flex: none; transition: transform .25s; }
+  .family img { width: 72px; height: 72px; flex: none; transition: transform .25s; }
   .family a:hover img { transform: translateY(-4px); }
-  @media (max-width: 640px) { .family { grid-template-columns: 1fr 1fr; gap: 20px; } .family a { flex-direction: column; align-items: flex-start; gap: 4px; padding: 0; } .family img { width: 108px; height: 108px; margin-left: -10px; } }
+  @media (max-width: 640px) { .family { grid-template-columns: 1fr 1fr; gap: 20px; } .family a { flex-direction: column; align-items: flex-start; gap: 4px; padding: 0; } .family img { width: 92px; height: 92px; margin: 0 0 6px -2px; } }
   .family b { display: block; font: 600 19px/1.2 var(--head); }
   .family span span { color: var(--soft); font-size: 15px; line-height: 1.4; display: block; }
 
@@ -171,7 +171,7 @@
   /* The signing desk: what the agent is about to sign, and the light that comes on. */
   .desk { --lamp: transparent; position: relative; background: var(--ink-2); border: 1px solid var(--line); border-radius: 24px; padding: 28px; transition: border-color .3s; }
   .desk[data-v=red] { --lamp: var(--coral); border-color: rgba(255,114,97,.6); } .desk[data-v=orange] { --lamp: var(--orange); border-color: rgba(253,186,116,.6); } .desk[data-v=green] { --lamp: var(--mint); border-color: rgba(97,245,195,.6); }
-  .desk-icon { position: absolute; top: -52px; right: 0; width: 164px; height: 164px; filter: drop-shadow(0 18px 26px rgba(0,0,0,.6)); }
+  .desk-icon { position: absolute; top: -52px; right: 14px; width: 130px; height: 130px; filter: drop-shadow(0 18px 26px rgba(0,0,0,.6)); }
   .desk h2 { font-size: 24px; padding-right: 130px; margin: 0 0 18px; min-height: 2.2em; }
   .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .presets button { font: 500 16px/1.25 var(--body); border-radius: 12px; padding: 13px 14px; border: 1px solid var(--line); background: var(--ink-3); color: var(--soft); text-align: left; }
@@ -197,7 +197,7 @@
   .edit select { font-size: 15px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--ink-3); margin-top: 8px; max-width: 100%; }
   .edit p { margin: 12px 0 0; }
   @media (max-width: 900px) { .desk { margin-top: 44px; } }
-  @media (max-width: 480px) { .desk { padding: 22px 18px; } .desk-icon { width: 130px; height: 130px; top: -44px; right: -4px; } .desk h2 { padding-right: 100px; } .presets button { padding: 12px; font-size: 15px; } }
+  @media (max-width: 480px) { .desk { padding: 22px 18px; } .desk-icon { width: 104px; height: 104px; top: -34px; right: 8px; } .desk h2 { padding-right: 100px; } .presets button { padding: 12px; font-size: 15px; } }
 
   .chain { border-bottom: 1px solid var(--line); } .chains { border-top: 1px solid var(--line); }
   .chain summary { cursor: pointer; display: grid; grid-template-columns: 220px minmax(0, 1fr) 20px; gap: 4px 32px; padding: 18px 0; list-style: none; align-items: baseline; }
@@ -333,7 +333,7 @@
       <p class="under"><b>$0.01</b> a check in USDC via x402, no account and no API key. Works on EVM chains, Solana, the XRP Ledger, Algorand, Stellar and NEAR.</p>
     </div>
     <div class="desk" id="desk" data-v="">
-      <img class="desk-icon" src="/media/hero.webp" width="320" height="320" alt="" decoding="async">
+      <img class="desk-icon" src="/media/hero.webp?v=2" width="320" height="320" alt="" decoding="async">
       <h2>What is your agent about to do?</h2>
       <div class="presets" id="presets">
         <button type="button" data-preset="payment">Pay $0.02 for an API</button>
@@ -450,10 +450,10 @@
   <section aria-labelledby="famTitle">
     <h2 id="famTitle">More from Fizzl</h2>
     <div class="family">
-      <a href="https://x402-doctor.fizzl.eu"><img src="/media/fizzl-doctor.webp" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>x402 Doctor</b><span>Can this endpoint be paid?</span></span></a>
-      <a href="https://buy.fizzl.eu"><img src="/media/fizzl-buy.webp" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Fizzl Buy</b><span>One call buys the right paid API</span></span></a>
-      <a href="https://ichimoku-signal.fizzl.eu"><img src="/media/fizzl-ichimoku.webp" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Ichimoku Signal</b><span>Crypto trend signals per call</span></span></a>
-      <a href="https://wallet.fizzl.eu"><img src="/media/fizzl-wallet.webp" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Agent Wallet</b><span>Spending limits for your agents</span></span></a>
+      <a href="https://x402-doctor.fizzl.eu"><img src="/media/fizzl-doctor.webp?v=2" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>x402 Doctor</b><span>Can this endpoint be paid?</span></span></a>
+      <a href="https://buy.fizzl.eu"><img src="/media/fizzl-buy.webp?v=2" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Fizzl Buy</b><span>One call buys the right paid API</span></span></a>
+      <a href="https://ichimoku-signal.fizzl.eu"><img src="/media/fizzl-ichimoku.webp?v=2" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Ichimoku Signal</b><span>Crypto trend signals per call</span></span></a>
+      <a href="https://wallet.fizzl.eu"><img src="/media/fizzl-wallet.webp?v=2" width="320" height="320" alt="" loading="lazy" decoding="async"><span><b>Agent Wallet</b><span>Spending limits for your agents</span></span></a>
     </div>
   </section>
   </main>
