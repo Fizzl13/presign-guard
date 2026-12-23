@@ -77,15 +77,17 @@ export function createPaymentRetry({ ttlMs = 86_400_000, max = 2000, maxBytes = 
     // Used while this request, or a copy of it, runs; a request that never ends lets go of it after stuckMs.
     const mine = before ?? use(buyer, { request: mark, until: now() + stuckMs, running: 0 });
     mine.running += 1;
-    let sent = null;
+    let sent = null, worked = false;
     const send = res.send.bind(res);
-    res.send = (body) => { sent = body; return send(body); };
+    res.send = (body) => { sent = body; if (res.statusCode < 400) worked = true; return send(body); };
     // The paywall holds the response back until the payment has settled, and calls this end then, also when the buyer
     // is gone ("finish" never comes in that case).
     const end = res.end;
     res.end = function (...args) {
       res.end = end;
-      const settling = res.getHeader("payment-response"); // also on a settlement that failed
+      // Sent to settle: PAYMENT-RESPONSE says so, also when it failed. A facilitator whose answer can't be read gives an
+      // error without it, after the handler's own answer was fine.
+      const settling = res.getHeader("payment-response") || (worked && res.statusCode >= 400);
       const settled = res.statusCode < 400 && settling;
       // running: 1 stands for the purchase itself, so a copy that fails later doesn't free the id.
       if (settling) use(buyer, { request: mark, until: now() + ttlMs, running: 1 });

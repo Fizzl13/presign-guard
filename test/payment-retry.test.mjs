@@ -6,6 +6,7 @@ import { paymentMiddleware, x402ResourceServer } from "@x402/express";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactEvmScheme as ExactEvmClient } from "@x402/evm/exact/client";
 import { x402Client } from "@x402/core/client";
+import { FacilitatorResponseError } from "@x402/core/server";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, paymentIdentifierExtension } from "../src/payment-retry.js";
@@ -175,14 +176,15 @@ test("the same id and payer with another request: 409, nothing served or settled
 });
 
 test("a settlement that failed, or whose outcome nobody knows, keeps the id for its own request", async () => {
-  for (const fails of [() => false, () => { throw new Error("facilitator timed out"); }]) {
+  // The last one: a facilitator whose answer can't be read. The paywall then says 502, without PAYMENT-RESPONSE.
+  for (const [status, fails] of [[402, () => false], [402, () => { throw new Error("facilitator timed out"); }], [502, () => { throw new FacilitatorResponseError("not JSON"); }]]) {
     let ok = fails;
     const s = await boot({ settleOk: () => ok() });
     try {
       const btc = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
       const buyer = privateKeyToAccount(generatePrivateKey());
       const id = "pay_0123456789abcdef";
-      assert.equal((await get(btc, await pay(btc, buyer, id))).status, 402);
+      assert.equal((await get(btc, await pay(btc, buyer, id))).status, status);
       ok = () => true;
       assert.equal((await get(eth, await pay(eth, buyer, id))).status, 409, "the money may have moved");
       assert.equal(s.counts().settled, 0);
