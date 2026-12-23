@@ -149,3 +149,102 @@ test("an expired answer leaves memory by itself, also when nobody comes by with 
     assert.equal(retry.size(), 0);
   } finally { http.close(); }
 });
+
+test("the same id and payer with another request: 409, nothing served or settled; the first answer stays", async () => {
+  const s = await boot();
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const id = "pay_0123456789abcdef";
+    const header = await pay(url, buyer, id);
+    assert.equal((await get(url, header)).status, 200);
+    for (const other of [`${s.base}/signal/ETH-USDT`, `${url}?tf=4h`]) {
+      const refused = await get(other, await pay(other, buyer, id));
+      assert.equal(refused.status, 409, other);
+      assert.equal(refused.headers.get("cache-control"), "no-store");
+      assert.equal(refused.headers.get("payment-response"), null);
+      const body = await refused.json();
+      assert.equal(body.code, "request_mismatch");
+      assert.match(body.error, /Nothing was charged.*new payment id/);
+    }
+    assert.deepEqual(s.counts(), { settled: 1, served: 1 });
+    assert.deepEqual(await (await get(url, header)).json(), { pair: "BTC-USDT", n: 1 });
+    const eth = `${s.base}/signal/ETH-USDT`;
+    assert.deepEqual(await (await get(eth, await pay(eth, buyer, "pay_fedcba9876543210"))).json(), { pair: "ETH-USDT", n: 2 }, "a new id buys it");
+  } finally { s.close(); }
+});
+
+test("an id is free again when its request failed without a charge", async () => {
+  let ok = false;
+  const s = await boot({ settleOk: () => ok });
+  try {
+    const btc = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const id = "pay_0123456789abcdef";
+    assert.equal((await get(btc, await pay(btc, buyer, id))).status, 402);
+    ok = true;
+    assert.equal((await get(eth, await pay(eth, buyer, id))).status, 200);
+    assert.equal((await get(btc, await pay(btc, buyer, id))).status, 409, "now it belongs to the other request");
+    assert.equal(s.counts().settled, 1);
+  } finally { s.close(); }
+});
+
+// The middleware alone, with a stub behind it that "settles".
+async function stub(options = {}, hold = null) {
+  const seen = [];
+  const retry = createPaymentRetry(options);
+  const app = express();
+  app.use(express.json(), retry.middleware);
+  app.post("/buy", async (req, res) => { seen.push(req.body.q); if (hold) await hold; if (req.body.fail) return res.status(502).json({ error: "no" }); res.set("payment-response", "x"); res.json({ q: req.body.q }); });
+  const http = await new Promise((resolve) => { const h = app.listen(0, "127.0.0.1", () => resolve(h)); });
+  const header = (payload, id) => Buffer.from(JSON.stringify({ x402Version: 2, payload, extensions: { "payment-identifier": { info: { required: false, id } } } })).toString("base64");
+  const buy = (body, { payload = { authorization: { from: "0xA" } }, id = "pay_0123456789abcdef", signal } = {}) => fetch(`http://127.0.0.1:${http.address().port}/buy`, { method: "POST", signal, headers: { "content-type": "application/json", "payment-signature": header(payload, id) }, body: JSON.stringify(body) });
+  return { seen, buy, close: () => http.close() };
+}
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+test("another body is another request, also while the first still runs or its buyer hung up; a failed one frees the id", async () => {
+  let go;
+  const s = await stub({}, new Promise((r) => { go = r; }));
+  try {
+    const gone = new AbortController();
+    const first = s.buy({ q: "a" }, { signal: gone.signal }).catch(() => null);
+    while (!s.seen.length) await tick();
+    assert.equal((await s.buy({ q: "b" })).status, 409);
+    gone.abort();
+    await first;
+    assert.equal((await s.buy({ q: "b" })).status, 409, "the work goes on without its buyer");
+    go();
+    await tick();
+    assert.equal((await s.buy({ q: "b" })).status, 409);
+    assert.deepEqual(await (await s.buy({ q: "a" })).json(), { q: "a" }, "and the buyer that hung up gets its answer");
+    assert.deepEqual(s.seen, ["a"]);
+    const id = "pay_fedcba9876543210";
+    assert.equal((await s.buy({ q: "c", fail: true }, { id })).status, 502);
+    assert.equal((await s.buy({ q: "d" }, { id })).status, 200);
+  } finally { s.close(); }
+});
+
+test("a Concordium transfer already on chain is a purchase of its own under a used id, for one request", async () => {
+  const s = await stub();
+  try {
+    const sent = (hash) => ({ payload: { submittedTransaction: { hash, ticket: "t" } } });
+    assert.equal((await s.buy({ q: "a" }, sent("aa"))).status, 200);
+    assert.deepEqual(await (await s.buy({ q: "b" }, sent("bb"))).json(), { q: "b" }, "its money has moved: not refused");
+    assert.deepEqual(await (await s.buy({ q: "a" }, sent("aa"))).json(), { q: "a" }, "the first purchase keeps its answer");
+    assert.equal((await s.buy({ q: "c" }, sent("bb"))).status, 409, "one transfer doesn't buy two things");
+    assert.deepEqual(s.seen, ["a", "b"]);
+  } finally { s.close(); }
+});
+
+test("an id is free again after the answers' day, and memory keeps a limited number of them", async () => {
+  let clock = 0;
+  const s = await stub({ ttlMs: 1000, maxUsed: 2, now: () => clock });
+  try {
+    for (const from of ["0xA", "0xB", "0xC"]) assert.equal((await s.buy({ q: "a" }, { payload: { authorization: { from } } })).status, 200);
+    assert.equal((await s.buy({ q: "b" }, { payload: { authorization: { from: "0xC" } } })).status, 409);
+    assert.equal((await s.buy({ q: "b" })).status, 200, "the oldest was forgotten");
+    clock = 1001;
+    assert.equal((await s.buy({ q: "b" }, { payload: { authorization: { from: "0xC" } } })).status, 200);
+  } finally { s.close(); }
+});
