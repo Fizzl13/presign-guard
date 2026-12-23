@@ -21,7 +21,7 @@ const transfer = (to, value, address = USDC, from = BUYER) => ({ address, topics
 // transaction that used the nonce, 10 s after the payment was sent.
 function node({ age = 60, used = false, tx = null, status = 1, range = Infinity, fail = {}, stale = 0 } = {}) {
   const latest = 5_000_000, latestTime = SENT + age - stale;
-  const numberAt = (time) => latest - Math.floor((SENT + age - time) / 2);
+  const numberAt = (time) => latest - Math.floor((latestTime - time) / 2);
   const logs = (tx ?? []).map((l, i) => ({ ...l, logIndex: hex(40 + i), transactionHash: TX, blockNumber: hex(numberAt(SENT + 10)) }));
   const seen = [];
   const rail = createRail({
@@ -46,31 +46,54 @@ function node({ age = 60, used = false, tx = null, status = 1, range = Infinity,
   return { rail, seen, ask: (t = terms) => rail.outcome(t, SENT * 1000) };
 }
 const paidTx = [event(USED), transfer(SELLER, 10000)];
+// What the rail says besides `check`, and the part of `check` that differs.
+const said = ({ check, ...rest }) => (check ? { ...rest, is: `${check.branch} ${check.verdict} ${check.observed_seconds}` } : rest);
 
 test("landed: the authorization was used and the transfer right after it paid the seller this amount", async () => {
-  assert.deepEqual(await node({ used: true, tx: paidTx }).ask(), { state: "landed", tx: TX });
-  assert.deepEqual(await node({ used: true, tx: paidTx, age: 86_000 }).ask(), { state: "landed", tx: TX }, "also found a day later");
+  // Used 10 s after it was sent. Within the margin it is given all the same, and called provisional.
+  assert.deepEqual(said(await node({ used: true, tx: paidTx }).ask()), { state: "landed", tx: TX, is: "this_payment paid_provisional 50" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 70 }).ask()), { state: "landed", tx: TX, is: "this_payment paid_provisional 60" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 72 }).ask()), { state: "landed", tx: TX, is: "this_payment paid 62" });
+  assert.deepEqual(said(await node({ used: true, tx: paidTx, age: 86_000 }).ask()), { state: "landed", tx: TX, is: "this_payment paid 85990" }, "also found a day later");
   const small = node({ used: true, tx: paidTx, age: 4000, range: 100 });
-  assert.deepEqual(await small.ask(), { state: "landed", tx: TX }, "with a node that reads 100 blocks at a time");
+  assert.deepEqual(said(await small.ask()), { state: "landed", tx: TX, is: "this_payment paid 3990" }, "with a node that reads 100 blocks at a time");
   // Searched by payer and nonce, never by amount: two unrelated payments can have the same payer, seller and amount.
   const logs = small.seen.filter(([, m]) => m === "eth_getLogs");
   assert.ok(logs.every(([, , [f]]) => f.address === USDC && f.topics[1] === word(BUYER) && f.topics[2] === NONCE));
 });
 
-test("never: past validBefore unused, cancelled, or its nonce spent on another transfer", async () => {
-  assert.deepEqual(await node({ age: 361 }).ask(), { state: "never" });
-  assert.deepEqual(await node({ used: true, tx: [event(CANCELED)] }).ask(), { state: "never" });
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0)] }).ask(), { state: "never" }, "to the payer itself");
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(SELLER, 9999)] }).ask(), { state: "never" }, "another amount");
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask(), { state: "never" }, "to someone else");
+test("never: past validBefore unused, cancelled, or its nonce spent on another transfer, each more than a minute ago", async () => {
+  assert.deepEqual(said(await node({ age: 361 }).ask()), { state: "never", is: "expired free 61" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(CANCELED)] }).ask()), { state: "never", is: "cancelled free 62" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(BUYER, 0)] }).ask()), { state: "never", is: "other_transfer free 62" }, "to the payer itself");
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(SELLER, 9999)] }).ask()), { state: "never", is: "other_transfer free 62" }, "another amount");
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask()), { state: "never", is: "other_transfer free 62" }, "to someone else");
   // The seller paid in the same transaction, but by another authorization: this one paid nobody.
-  assert.deepEqual(await node({ used: true, tx: [event(USED), transfer(BUYER, 0), event(USED, `0x${"08".repeat(32)}`), transfer(SELLER, 10000)] }).ask(), { state: "never" });
+  assert.deepEqual(said(await node({ age: 72, used: true, tx: [event(USED), transfer(BUYER, 0), event(USED, `0x${"08".repeat(32)}`), transfer(SELLER, 10000)] }).ask()), { state: "never", is: "other_transfer free 62" });
 });
 
 test("open: unused and still valid, by the chain's own clock", async () => {
-  assert.deepEqual(await node({ age: 60 }).ask(), { state: "open", until: SENT + 360 });
-  assert.deepEqual(await node({ age: 360 }).ask(), { state: "open", until: SENT + 360 }, "a minute more, for blocks taken back");
-  assert.deepEqual(await node({ age: 4000, stale: 3900 }).ask(), { state: "open", until: SENT + 360 }, "a node that is behind frees nothing");
+  assert.deepEqual(said(await node({ age: 60 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" });
+  assert.deepEqual(said(await node({ age: 299 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" });
+  assert.deepEqual(said(await node({ age: 4000, stale: 3900 }).ask()), { state: "open", until: SENT + 360, is: "unused held 0" }, "a node that is behind frees nothing");
+});
+
+// A chain can take back its last blocks: then the payment that was cancelled there can still land.
+test("open too: expired, cancelled or spent on another transfer, but inside the margin", async () => {
+  assert.deepEqual(said(await node({ age: 300 }).ask()), { state: "open", until: SENT + 360, is: "expired pending_finality 0" });
+  assert.deepEqual(said(await node({ age: 360 }).ask()), { state: "open", until: SENT + 360, is: "expired pending_finality 60" });
+  for (const [branch, tx] of [["cancelled", [event(CANCELED)]], ["other_transfer", [event(USED), transfer(OTHER, 10000)]]]) {
+    assert.deepEqual(said(await node({ age: 10, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 0` });
+    assert.deepEqual(said(await node({ age: 70, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 60` });
+    assert.deepEqual(said(await node({ age: 4000, stale: 3950, used: true, tx }).ask()), { state: "open", until: SENT + 70, is: `${branch} pending_finality 40` }, "by the chain's own clock");
+    assert.equal((await node({ age: 72, used: true, tx }).ask()).state, "never");
+  }
+});
+
+test("check: where it was read, in the chain's own time", async () => {
+  const at = { network: NET, block: 5_000_000, margin_seconds: 60 };
+  assert.deepEqual((await node({ age: 361 }).ask()).check, { branch: "expired", verdict: "free", ...at, block_time: SENT + 361, observed_seconds: 61 });
+  assert.deepEqual((await node({ age: 60, used: true, tx: paidTx }).ask()).check, { branch: "this_payment", verdict: "paid_provisional", ...at, block_time: SENT + 60, observed_seconds: 50 });
 });
 
 test("unknown: whatever leaves doubt", async () => {
@@ -82,12 +105,13 @@ test("unknown: whatever leaves doubt", async () => {
     "a transfer of another token": node({ used: true, tx: [event(USED), transfer(SELLER, 10000, token)] }),
     "a failed transaction": node({ used: true, tx: paidTx, status: 0 }),
     "no authorizationState": node({ used: "garbage" }),
+    "a block without a time": node({ age: NaN }),
     "no node answers": node({ age: 361, fail: { "one.test": true, "two.test": true } }),
   })) assert.deepEqual(await n.ask(), { state: "unknown" }, why);
   assert.deepEqual(await node({ age: 361 }).ask({ ...terms, network: "solana:x" }), { state: "unknown" });
   assert.deepEqual(await node({ age: 361 }).ask(null), { state: "unknown" });
   const second = node({ age: 361, fail: { "one.test": true } });
-  assert.deepEqual(await second.ask(), { state: "never" }, "one node down: the next is asked");
+  assert.equal((await second.ask()).state, "never", "one node down: the next is asked");
 });
 
 test("at most so many look-ups a minute", async () => {

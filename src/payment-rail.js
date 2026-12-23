@@ -5,9 +5,21 @@
 // works once and only before validBefore, so there are four answers:
 //   landed   the authorization was used, and that moved this amount from the payer to the seller (tx)
 //   never    it can't land any more: past validBefore without being used, or its nonce went to something else
-//   open     not used yet, but still valid (until, in seconds)
+//   open     it still can (until, in seconds): not used and still valid, or not settled yet, see below
 //   unknown  not readable: another network, a node that doesn't answer, a token that logs it in another way
 // Only "landed" gives an answer away and only "never" frees an id, so both need proof; what is in doubt is "unknown".
+//
+// A chain can take back its last blocks. What says "never" must therefore have happened more than MARGIN seconds before the
+// block it is read at: validBefore passed, or the block with the cancellation or the other transfer. Before that it is "open".
+// Both times are the chain's own (block timestamps, what the token compares validBefore with too), so no other clock comes in.
+// "landed" doesn't wait: if that is taken back this service gave an answer away, and nobody is charged twice.
+//
+// check says how the answer was found, so that the buyer, or anyone else, can read it again:
+//   branch            unused, expired, cancelled, other_transfer or this_payment
+//   verdict           held (unused and still valid), pending_finality (no payment, but inside the margin), free, paid, or
+//                     paid_provisional (paid, inside the margin)
+//   network, block, block_time     where it was read; block_time in seconds
+//   margin_seconds, observed_seconds   what "free" and "paid" need, and what there was at that block
 const RPCS = {
   'eip155:8453': ['https://base-rpc.publicnode.com', 'https://base.drpc.org', 'https://mainnet.base.org'],
   'eip155:137': ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
@@ -21,7 +33,7 @@ const AUTHORIZATION_STATE = '0xe94a0102'; // authorizationState(address,bytes32)
 const USED = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5'; // AuthorizationUsed(address,bytes32)
 const CANCELED = '0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81'; // AuthorizationCanceled(address,bytes32)
 const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'; // Transfer(address,address,uint256)
-const MARGIN = 60; // seconds past validBefore, for a chain that takes back its last blocks
+const MARGIN = 60;
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
 const hex = (n) => `0x${Math.max(0, Math.floor(n)).toString(16)}`;
@@ -61,7 +73,12 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     if (body.error || body.result === undefined || body.result === null) throw new Error(`${method}: ${body.error?.message ?? `no result (HTTP ${res.status})`}`);
     return body.result;
   }
-  const block = async (url, at) => { const b = await ask(url, 'eth_getBlockByNumber', [at, false]); return { number: Number(b.number), time: Number(b.timestamp) }; };
+  async function block(url, at) {
+    const b = await ask(url, 'eth_getBlockByNumber', [at, false]);
+    const found = { number: Number(b.number), time: Number(b.timestamp) };
+    if (!(found.number > 0 && found.time > 0)) throw new Error('eth_getBlockByNumber: no block number or time');
+    return found;
+  }
 
   // The number of a block at most 30 s before or after `time`, from the latest one backwards.
   async function blockAt(url, latest, time) {
@@ -99,20 +116,30 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     // At that same block, so its time and the nonce's state belong together.
     const state = await ask(url, 'eth_call', [{ to: p.asset, data: AUTHORIZATION_STATE + word(p.from) + word(p.nonce) }, hex(latest.number)]);
     if (!/^0x0{63}[01]$/.test(state)) return { state: 'unknown' };
-    if (state.endsWith('0')) return latest.time > p.validBefore + MARGIN ? { state: 'never' } : { state: 'open', until: p.validBefore + MARGIN };
+    // from: the time of what the answer rests on.
+    const checked = (branch, from, end) => {
+      const observed = latest.time - from;
+      const settled = observed > MARGIN;
+      const at = { network: p.network, block: latest.number, block_time: latest.time, margin_seconds: MARGIN, observed_seconds: Math.max(observed, 0) };
+      if (end) return { ...end, check: { branch, verdict: settled ? 'paid' : 'paid_provisional', ...at } };
+      if (settled) return { state: 'never', check: { branch, verdict: 'free', ...at } };
+      return { state: 'open', until: from + MARGIN, check: { branch, verdict: branch === 'unused' ? 'held' : 'pending_finality', ...at } };
+    };
+    if (state.endsWith('0')) return checked(latest.time < p.validBefore ? 'unused' : 'expired', p.validBefore);
     // Used, but for what? The payer can also cancel a nonce, or sign another transfer with it. A payment that landed did so
     // between the request and validBefore.
     const [first, last] = await Promise.all([blockAt(url, latest, since - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
     const logs = await events(url, p, first, last);
     if (logs.length !== 1) return { state: 'unknown' };
-    if (logs[0].topics[0].toLowerCase() === CANCELED) return { state: 'never' };
+    const used = await block(url, logs[0].blockNumber);
+    if (logs[0].topics[0].toLowerCase() === CANCELED) return checked('cancelled', used.time);
     const receipt = await ask(url, 'eth_getTransactionReceipt', [logs[0].transactionHash]);
     // Circle's and Tether's tokens log the transfer right after the authorization it used. Only that one counts: the
     // payer can put several transfers in one transaction.
     const next = receipt.logs.find((l) => Number(l.logIndex) === Number(logs[0].logIndex) + 1);
     if (Number(receipt.status) !== 1 || !next || next.address.toLowerCase() !== p.asset || next.topics[0].toLowerCase() !== TRANSFER) return { state: 'unknown' };
     const paid = word(next.topics[1]) === word(p.from) && word(next.topics[2]) === word(p.to) && BigInt(next.data) === BigInt(p.value);
-    return paid ? { state: 'landed', tx: logs[0].transactionHash } : { state: 'never' };
+    return paid ? checked('this_payment', used.time, { state: 'landed', tx: logs[0].transactionHash }) : checked('other_transfer', used.time);
   }
 
   return {
