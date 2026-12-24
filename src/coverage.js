@@ -64,6 +64,7 @@ function unavailableFrom(reasons) {
   for (const r of reasons) {
     const u = UNAVAILABLE[r.code];
     if (u) out.push({ check: u[0], because: "unavailable", why: u[1], ...(r.subject && { subject: r.subject }) });
+    if (r.code === "SANCTIONS_SCREENED" && r.details?.stale) out.push({ check: "sanctions", because: "unavailable", why: `The sanctions list couldn't be refreshed for days: the last good one was used (published ${r.details.listSynced}).` });
     if (r.code === "PARTIAL_SOURCE_DATA") out.push({ check: "reputation", because: "unavailable", why: "GoPlus returned partial data: some flags may be missing.", subject: r.subject });
     if (r.code === "SITE_REPUTATION_UNAVAILABLE") out.push({ check: "site", because: "unavailable", why: `Not every phishing list answered (${(r.details?.sources ?? []).join(", ") || "unknown"}).`, subject: r.subject });
   }

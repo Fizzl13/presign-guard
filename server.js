@@ -64,7 +64,7 @@ import { internalAccess, unlessInternal } from "./src/internal.js";
 import { createSigner, signPaidResponses, verifyReceipt, ALGORITHM, AUTHORITY, SERVICE } from "./src/receipt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { signPageRouter } from "./src/sign-page.js";
-import { creditCosts, creditsRouter, isPackRoute, packRoutes, payWithCredits, redisStore, withCreditsHint, CREDIT_HEADER } from "./src/credits.js";
+import { creditCosts, creditsRouter, isPackRoute, packGate, packRoutes, payWithCredits, redisStore, withCreditsHint, CREDIT_HEADER } from "./src/credits.js";
 import { trustProxyHops } from "./src/proxy.js";
 import { jevStatus, jevSelfTest } from "./src/jev.js";
 import { simulationStatus, simulationSelfTest } from "./src/simulate.js";
@@ -432,6 +432,7 @@ app.use((req, _res, next) => { if (isInternal(req)) req.fizzlInternal = true; ne
 const routeUsd = (req) => (CREDIT_COSTS[`${req.method} ${req.path}`] ? CREDIT_COSTS[`${req.method} ${req.path}`] / 100 : null);
 app.use(holders.payWithHolding(routeUsd));
 // A valid credit key with enough credits pays the call instead (src/credits.js).
+if (creditStore) app.use(packGate(creditStore));
 if (creditStore) app.use(payWithCredits({ store: creditStore, costs: CREDIT_COSTS }));
 // A Fizzl Pass proof (X-Fizzl-Pass) with enough credit in its vault pays the call too (CREDIT_COSTS are cents).
 app.use(vault.payFromVault(routeUsd));
@@ -461,7 +462,7 @@ app.use(createScreenRouter());
 app.use(createInjectionRouter());
 if (creditStore) app.use(creditsRouter(express, { store: creditStore, costs: CREDIT_COSTS, publicUrl: PUBLIC_URL }));
 
-// The OFAC SDN list for GET /v1/screen: loaded now, re-checked every few hours (OFAC_SDN=off skips it, e.g. locally).
+// The OFAC SDN list for GET /v1/screen: loaded now, re-checked every hour (OFAC_SDN=off skips it, e.g. locally).
 if (process.env.OFAC_SDN !== "off") startOfacSync();
 if (process.env.PHISHING_LIST !== "off") startPhishingListSync();
 

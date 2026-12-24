@@ -63,7 +63,7 @@ await wallet.writeContract({ address: token, abi, functionName: "approve", args:
 | `POST /v1/injection` | $0.01 USDC | Prompt-injection check: is a text your agent received (page, email, tool result, API answer, another agent's message) a trap? (see below) |
 | `POST /v1/injection/quick` | free, shares the 10 calls/hour | The prompt-injection verdict only, for texts up to 8,000 characters |
 | `POST /v1/check/quick` | free, shares the 10 calls/hour | The pre-sign verdict only, for the same body as `POST /v1/check` (as the MCP tool `presign_quick_check`) |
-| `GET /v1/sanctions` | free | Open data: every digital currency address on the OFAC SDN list with its entry (name, programs, currency), the list's publish date; refreshed every 6 hours. Solana addresses also carry their USDC and USDT token accounts, because a token transfer names that account and not the owner (ready for a denylist such as a Privy condition set). For screening locally, e.g. with [`presign-guard-payer-screen`](https://www.npmjs.com/package/presign-guard-payer-screen) |
+| `GET /v1/sanctions` | free | Open data: every digital currency address on the OFAC SDN list with its entry (name, programs, currency), the list's publish date; refreshed every hour. Solana addresses also carry their USDC and USDT token accounts, because a token transfer names that account and not the owner (ready for a denylist such as a Privy condition set). For screening locally, e.g. with [`presign-guard-payer-screen`](https://www.npmjs.com/package/presign-guard-payer-screen) |
 | `GET /v1/credits/100`, `/v1/credits/1000` | $0.80 / $7.00 USDC | A pack of prepaid credits (20% / 30% off): see [Credit packs](#credit-packs) |
 | `GET /v1/credits` | free | Pack prices, credit cost per call, and your balance (with the `x-credit-key` header) |
 | `POST /mcp` | free / paid | MCP server (Streamable HTTP): see below |
@@ -93,7 +93,7 @@ curl -X POST https://presign-guard.fizzl.eu/v1/check -H 'x-credit-key: pgc_…' 
 curl https://presign-guard.fizzl.eu/v1/credits -H 'x-credit-key: pgc_…'
 ```
 
-A call that fails (400 or 5xx) gives its credits back. With no key, a malformed or unknown key, or too few credits, the call gets the normal 402 (`x-credit-status` says why), so a client can always fall back to paying per call. Keep the key secret: anyone who has it can spend the credits, and it cannot be recovered (only a SHA-256 of it is stored). Credits work over MCP too: send the key as `x-credit-key` or as `Authorization: Bearer pgc_…` on the request to https://presign-guard.fizzl.eu/mcp, and a paid tool call without an x402 payment is paid from the credits (result `_meta["fizzl/credits"]` with `credits_remaining`). The Bearer form is what an MCP client that only sends a bearer token can use, such as a Claude Managed Agents vault credential (`static_bearer` for this URL). Over MCP a key that can't pay is refused with the reason (nothing charged) instead of answering with the payment request.
+A call that fails (400 or 5xx) gives its credits back. With no key, a malformed or unknown key, or too few credits, the call gets the normal 402 (`x-credit-status` says why), so a client can always fall back to paying per call. While the balances can't be read or written, no pack is sold (503, nothing charged). Keep the key secret: anyone who has it can spend the credits, and it cannot be recovered (only a SHA-256 of it is stored). Credits work over MCP too: send the key as `x-credit-key` or as `Authorization: Bearer pgc_…` on the request to https://presign-guard.fizzl.eu/mcp, and a paid tool call without an x402 payment is paid from the credits (result `_meta["fizzl/credits"]` with `credits_remaining`). The Bearer form is what an MCP client that only sends a bearer token can use, such as a Claude Managed Agents vault credential (`static_bearer` for this URL). Over MCP a key that can't pay is refused with the reason (nothing charged) instead of answering with the payment request.
 
 Packs are only offered when balances persist: set `CREDITS_REDIS_URL` (a persistent Redis, for example a free Upstash database; Render only). Without it the credit routes don't exist.
 
@@ -349,7 +349,7 @@ There is no revoke.cash for Solana: `revokeUrl` is null and `revokeHint` says ho
 
 `GET /v1/screen?address=<address>` answers "may I pay this address, or accept money from it?". One address, any chain: the format tells which (EVM `0x…`, Solana, Tron, Bitcoin, XRP Ledger, Algorand, or another currency OFAC lists). For sellers screening who pays them, and for agents checking who they are about to pay.
 
-The address is matched exactly against every digital currency address in the **OFAC SDN list**, which presign-guard downloads from the US Treasury itself (`SDN.XML`) and re-checks every 6 hours. That matters beyond EVM: GoPlus answers `sanctioned: 0` for OFAC-listed Tron, Solana and XRPL addresses. EVM addresses also get the GoPlus address reports (theft, phishing, laundering, mixers).
+The address is matched exactly against every digital currency address in the **OFAC SDN list**, which presign-guard downloads from the US Treasury itself (`SDN.XML`) and re-checks every hour. That matters beyond EVM: GoPlus answers `sanctioned: 0` for OFAC-listed Tron, Solana and XRPL addresses. EVM addresses also get the GoPlus address reports (theft, phishing, laundering, mixers).
 
 ```json
 {

@@ -58,6 +58,28 @@ test("an unchanged list costs a 304; a broken or short file never replaces the l
   assert.equal(warnings.length, 5);
 });
 
+test("a much shorter list doesn't replace the one we have, until it has been that short for a day", async () => {
+  const hosts = (n) => async () => Response.json({ blacklist: Array.from({ length: n }, (_, i) => `drainer${i}.xyz`) });
+  let t = 1_000_000_000;
+  const read = (n) => loadPhishingList({ fetchImpl: hosts(n), minHosts: 3, now: () => t });
+  await read(10);
+  await read(8);
+  assert.equal(phishingListStatus().hosts, 8);
+  await read(10);
+  await read(7);
+  assert.deepEqual([phishingListStatus().hosts, phishingListStatus().lastError], [10, "only 7 hosts in the file, 10 in our list"]);
+  t += 23 * 3600_000;
+  await read(10); // whole again: counting starts over
+  t += 2 * 3600_000;
+  await read(7);
+  t += 23 * 3600_000;
+  await read(7);
+  assert.equal(phishingListStatus().hosts, 10);
+  t += 3600_000;
+  await read(7);
+  assert.deepEqual([phishingListStatus().hosts, phishingListStatus().lastError], [7, undefined]);
+});
+
 test("no list: says so, still judges the name, and asks again at most once a minute", async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Response("down", { status: 503 }); };

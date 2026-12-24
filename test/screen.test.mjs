@@ -183,6 +183,31 @@ test("refresh: a 304 keeps the list, a failed refresh keeps the last good list, 
   assert.equal(ofacStatus().addresses, 100, "a broken file doesn't replace the list that was there");
 });
 
+test("a file that is cut off or much shorter doesn't replace the list; one that stays that short for a day does", async () => {
+  let t = Date.UTC(2026, 9, 10);
+  const more = (n) => SDN_XML.replace("</sdnList>", `${Array.from({ length: n }, (_, i) => `<sdnEntry><uid>${i}</uid><lastName>MORE</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList><idList><id><uid>1</uid><idType>Digital Currency Address - ETH</idType><idNumber>0x${String(i).padStart(40, "0")}</idNumber></id></idList></sdnEntry>`).join("\n")}\n</sdnList>`);
+  const load = (xml) => loadSdn({ now: () => t, fetchImpl: async () => new Response(xml) });
+  await load(more(33));
+  assert.equal(ofacStatus().addresses, 150);
+  await load(more(60).slice(0, -60));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [150, "the file is cut off"]);
+  await load(more(3)); // 120 of 150: eighty percent
+  assert.equal(ofacStatus().addresses, 120);
+  await load(more(33));
+  await load(more(2));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [150, "only 119 addresses in the file, 150 in our list"]);
+  t += 23 * 3600_000;
+  await load(more(33)); // whole again: counting starts over
+  t += 2 * 3600_000;
+  await load(more(2));
+  t += 23 * 3600_000;
+  await load(more(2));
+  assert.equal(ofacStatus().addresses, 150);
+  t += 3600_000;
+  await load(more(2));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [119, undefined]);
+});
+
 test("the open list (GET /v1/sanctions): every address with its entries, sorted; null before the first load", async () => {
   assert.equal(sanctionsList(), null);
   await loadSdn();
