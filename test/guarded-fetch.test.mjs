@@ -76,7 +76,7 @@ test("guarded fetch: 256 kB at most, 8 seconds in all, a redirect is an answer a
 });
 
 // Node's own HTTP client against a server here (the address check is in the tests above).
-test("guarded fetch: every way a server ends it is an answer or an error, and leaves no timer behind", async (t) => {
+test("guarded fetch: every way a server ends it is an answer or an error, and leaves no timer behind", { timeout: 10_000 }, async (t) => {
   const says = {
     "/ok": (sock) => sock.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi"),
     "/other-protocol": (sock) => sock.write("HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: other\r\n\r\n"),

@@ -369,6 +369,7 @@ test("an intent isn't compared with an XRP Ledger transaction, and the answer sa
   const sent = withCoverage(await run(pay, {}, { intent: "pay 5 XRP for a report" }));
   assert.deepEqual(sent.not_checked.filter((n) => n.check === "intent").map((n) => n.because), ["out_of_scope"]);
   for (const none of [undefined, "", "  "]) assert.ok(!withCoverage(await run(pay, {}, { intent: none })).not_checked.some((n) => n.check === "intent"));
+  for (const odd of [5, true, {}, ["pay"]]) assert.ok(withCoverage(await run(pay, {}, { intent: odd })).not_checked.some((n) => n.check === "intent"), "one that isn't text is said to be left out too");
   assert.equal(sent.verdict, (await run(pay)).verdict);
 });
 

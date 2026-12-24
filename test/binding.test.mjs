@@ -64,6 +64,9 @@ test("checkBinding: MATCH for the same tx (wallet fields ignored), CHANGED names
   const two = await checkBinding({ ...input, input: approve(FROM, 2n ** 256n - 1n) }, signed, { signers: pinned });
   assert.deepEqual([two.result, two.changed, two.sign_ok], ["CHANGED", ["data"], false]);
   assert.equal((await checkBinding({ ...input, input: input.data.toUpperCase().replace("0X", "0x") }, signed, { signers: pinned })).result, "MATCH");
+  // An empty text beside the calldata says nothing, for the check and here.
+  for (const same of [{ ...input, input: "" }, { ...input, data: "", input: input.data }]) assert.equal((await checkBinding(same, signed, { signers: pinned })).result, "MATCH");
+  for (const other of [{ ...input, input: "0x" }, { ...input, data: "0x", input: input.data }]) assert.deepEqual((await checkBinding(other, signed, { signers: pinned })).changed, ["data"]);
 
   const swapIn = request(ROUTER, swap(FROM, 2_000_000n));
   const swapSigned = await checked(swapIn);

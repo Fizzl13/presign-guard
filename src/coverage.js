@@ -67,6 +67,8 @@ function unavailableFrom(reasons) {
     const u = UNAVAILABLE[r.code];
     if (u) out.push({ check: u[0], because: "unavailable", why: u[1], ...(r.subject && { subject: r.subject }) });
     if (["SANCTIONS_SCREENED", "SANCTIONED_ADDRESS"].includes(r.code) && r.details?.stale) out.push({ check: "sanctions", because: "unavailable", why: `The sanctions list couldn't be refreshed for days: the last good one was used (published ${r.details.listSynced}).` });
+    // A name that was read and settles nothing (not an .eth name, no records, in its grace period) stays that way when asked again.
+    if (r.code === "X402_PAYEE_NAME_INCONCLUSIVE") out.push({ check: "payee_name", because: ["unsupported-name", "no-records", "name-in-grace"].includes(r.details?.reason) ? "out_of_scope" : "unavailable", why: "Whether the seller's ENS name lists this site and this account couldn't be settled.", ...(r.subject && { subject: r.subject }) });
     if (r.code === "PARTIAL_SOURCE_DATA") out.push({ check: "reputation", because: "unavailable", why: "GoPlus returned partial data: some flags may be missing.", subject: r.subject });
     if (r.code === "SITE_REPUTATION_UNAVAILABLE") out.push({ check: "site", because: "unavailable", why: `Not every phishing list answered (${(r.details?.sources ?? []).join(", ") || "unknown"}).`, subject: r.subject });
   }
@@ -151,7 +153,7 @@ export function genericCoverage(result) {
   const not = unavailableFrom(result.reasons ?? []);
   for (const r of result.reasons ?? []) {
     if (r.code === "SOLANA_LOOKUP_TABLES" && r.details?.read === false) not.push({ check: "lookup_tables", because: "unavailable", why: "The address lookup tables couldn't be read: what happens to the accounts they bring in is unknown." });
-    if (r.code === "INTENT_NOT_COMPARED") not.push({ check: "intent", because: "out_of_scope", why: "The intent isn't compared with an XRP Ledger transaction: read `subject` to see what signing does." });
+    if (r.code === "INTENT_NOT_COMPARED") not.push({ check: "intent", because: "out_of_scope", why: "The intent isn't compared with an XRP Ledger transaction: compare the transaction itself with what you meant to do." });
     if (r.code === "SOLANA_SIMULATION_PARTIAL") not.push({ check: "simulation", because: "unavailable", why: "Not every account the transaction writes to could be read back." });
   }
   return finish(checked, not);

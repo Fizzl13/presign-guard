@@ -1292,6 +1292,8 @@ test("Jev second opinion: adds orange for a brand-imitating site name the lists 
     const missed = async (origin, spender = GOOD) => (await check({ type: "approval", chainId: 8453, token: TOKEN, spender, amount: "1000000", origin })).body.reasons.find((x) => x.code === "SECOND_OPINION_UNAVAILABLE")?.details.not_judged;
     assert.equal(await missed("metamask-login2.com"), undefined);
     assert.deepEqual(await missed("a-new-app.example.com"), ["AI_LOOKALIKE_SITE", "AI_LURE_SITE"]);
+    jevAnswers = { site_imitates_brand: "?" }; // one of the two
+    assert.deepEqual(await missed("another-new-app.example.com"), ["AI_LOOKALIKE_SITE"]);
   } finally { delete process.env.TYPESAFE_API_KEY; jevAnswers = {}; }
 });
 
@@ -1374,6 +1376,11 @@ test("x402 with an ENS payee-name: bound is info; a name that doesn't list the s
     setPayeeNameReader(ensFake({ fail: true }));
     r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "https://weather.example.com" });
     assert.deepEqual([payeeName(r).code, payeeName(r).severity], ["X402_PAYEE_NAME_INCONCLUSIVE", "info"]);
+    assert.ok(r.body.not_checked.some((n) => n.check === "payee_name" && n.because === "unavailable"));
+    assert.equal(r.body.checks_complete, false);
+    r = await check({ ...payment(EOA, "20000"), x402: named("weather.example"), origin: "https://weather.example.com" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).details.reason], ["X402_PAYEE_NAME_INCONCLUSIVE", "unsupported-name"]);
+    assert.deepEqual(r.body.not_checked.filter((n) => n.check === "payee_name").map((n) => n.because), ["out_of_scope"]);
     r = await check({ ...payment(EOA, "20000"), x402: named() });
     assert.equal(payeeName(r).code, "X402_PAYEE_NAME_NO_ORIGIN", "without the site there is nothing to compare");
     r = await check({ ...payment(EOA, "20000"), x402: accepted(), origin: "https://weather.example.com" });

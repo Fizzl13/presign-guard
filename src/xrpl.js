@@ -269,7 +269,7 @@ export async function parseXrplRequest(body) {
     if (!readable) throw new XrplValidationError("origin must be a URL or hostname");
     origin = originHost(body.origin); // none for a local, IP or single-label origin: nothing to look up
   }
-  return { network, tx, ...(origin && { origin }), ...(typeof body.intent === "string" && body.intent.trim() && { intent: true }) };
+  return { network, tx, ...(origin && { origin }), ...((body.intent ?? "") !== "" && !(typeof body.intent === "string" && !body.intent.trim()) && { intent: true }) };
 }
 
 // Amount helpers: XRP is a string of drops; an issued token is { currency, issuer, value }.
