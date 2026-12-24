@@ -4,21 +4,22 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createRequire } from "node:module";
 import express from "express";
-import { keccak256, stringToHex } from "viem";
+import { getAddress, keccak256, stringToHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { createPaymentLock } from "../src/payment-lock.js";
 
 const require = createRequire(import.meta.url);
 const { createMppPay, unlessMppPaid } = require("../src/mpp-pay.cjs");
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 const agent = privateKeyToAccount(generatePrivateKey());
 
-async function serve({ status = 200, settle = () => ({ success: true, transaction: "0xabc" }) } = {}) {
-  const calls = { verify: 0, settle: 0, noted: [] };
+async function serve({ status = 200, settle = () => ({ success: true, transaction: "0xabc" }), refused = () => null } = {}) {
+  const calls = { verify: 0, settle: 0, noted: [], ended: [] };
   const facilitator = {
     async verify() { calls.verify++; return { isValid: true }; },
     async settle() { calls.settle++; return settle(); },
   };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, noteSent: (payment, option) => calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]), log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, noteSent: (payment, option) => { calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]); return { refused: refused(), done: (settled) => calls.ended.push(settled) }; }, log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -193,4 +194,118 @@ test("a settlement that fails, stays pending or can't be reached: a 402 without 
     assert.doesNotMatch(body, /verdict|green/);
     assert.equal(res.headers.get("payment-receipt"), null);
   }
+});
+
+test("noteSent says that a payment already gave its answer: it is not sent; a settlement nobody confirms is not called free", async (t) => {
+  let refused = "used", settle = () => ({ success: true, transaction: "0xabc" });
+  const s = await serve({ refused: () => refused, settle: () => settle() }); t.after(s.close);
+  const send = async () => { const res = await post(s.base, { authorization: await credential(challengeOf(await post(s.base))) }); return { status: res.status, ...(await res.json()) }; };
+  const no = await send();
+  assert.equal(no.status, 402);
+  assert.match(no.detail, /already went through for another request/);
+  refused = "in_use";
+  assert.match((await send()).detail, /already being used/);
+  assert.equal(s.calls.settle, 0);
+  refused = null;
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(s.calls.ended, [true], "it hears that the payment settled");
+  settle = () => { throw new Error("timed out"); };
+  const lost = await send();
+  assert.equal(lost.status, 402);
+  assert.match(lost.detail, /did not confirm this payment/);
+  assert.doesNotMatch(lost.detail, /Nothing was charged/);
+  settle = () => ({ success: false, errorReason: "settlement_pending", transaction: "0x1" });
+  assert.match((await send()).detail, /did not confirm this payment/, "sent, and not yet in a block");
+  assert.deepEqual(s.calls.ended, [true, false, false], "or that it did not");
+});
+
+// Tempo (push mode): the agent pays on Tempo itself and sends the hash; a stand-in RPC holds the receipts. What src/payment-lock.js
+// itself does is tested in payment-lock.test.mjs; here: that this service's MPP code asks it.
+const TEMPO_PAY_TO = "0x1111111111111111111111111111111111111111";
+const TEMPO_USDC = getAddress("0x20c000000000000000000000b9537d11c60e8b50");
+const HASH = `0x${"ab".repeat(32)}`;
+const pad = (addr) => `0x${addr.slice(2).toLowerCase().padStart(64, "0")}`;
+// The mppx memo: keccak("mpp")[0:4], 01, keccak(realm)[0:10], client [10], keccak(id)[0:7].
+const memoFor = (id) => `0x${keccak256(stringToHex("mpp")).slice(2, 10)}01${keccak256(stringToHex("presign.test")).slice(2, 22)}${"0".repeat(20)}${keccak256(stringToHex(id)).slice(2, 16)}`;
+const paidBy = (c) => ({ status: "0x1", from: agent.address, logs: [{ address: TEMPO_USDC.toLowerCase(), topics: [keccak256(stringToHex("TransferWithMemo(address,address,uint256,bytes32)")), pad(agent.address), pad(TEMPO_PAY_TO), memoFor(c.id)], data: `0x${(5000n).toString(16).padStart(64, "0")}` }] });
+
+async function serveTempo({ lock = createPaymentLock(), receipts = new Map(), status = () => 200, work = async () => {} } = {}) {
+  const calls = { handler: 0 };
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, tempo: { recipient: TEMPO_PAY_TO, getReceipt: async (hash) => receipts.get(hash) || null }, lock, log: { warn() {} } });
+  const app = express();
+  app.use(express.json());
+  app.use(mpp.middleware);
+  app.use(unlessMppPaid((req, res, next) => (req.path === "/v1/check" ? res.status(402).json({}) : next())));
+  app.post("/v1/check", async (req, res) => { calls.handler++; await work(); res.status(status()).json({ verdict: "green" }); });
+  const server = await new Promise((r) => { const s = http.createServer(app).listen(0, () => r(s)); });
+  return { base: `http://127.0.0.1:${server.address().port}`, calls, mpp, receipts, close: () => server.close() };
+}
+const tempoSend = async (s, c) => {
+  const res = await post(s.base, { authorization: `Payment ${Buffer.from(JSON.stringify({ challenge: c, payload: { hash: HASH, type: "hash" }, source: `did:pkh:eip155:4217:${agent.address}` })).toString("base64url")}` });
+  return { status: res.status, detail: (await res.json()).detail };
+};
+// Redis as src/answer-store.js offers it, for more than one process. away: it doesn't answer.
+const sharedStore = () => {
+  const kept = new Map(), s = { ready: true, away: false };
+  const ask = (f) => async (...args) => { if (s.away) throw new Error("down"); return f(...args); };
+  const get = (k) => (kept.get(k)?.until > Date.now() ? kept.get(k) : null);
+  return Object.assign(s, { kept, get: ask(get), put: ask((k, v) => { kept.set(k, v); }), claim: ask((k, v) => { const was = get(k); if (!was) kept.set(k, v); return was; }), replace: ask((k, is, v) => { const was = get(k); if (!was || !is(was)) return false; if (v) kept.set(k, v); else kept.delete(k); return true; }), del: ask((k) => { kept.delete(k); }) });
+};
+const twoProcesses = async (t, options = {}) => {
+  const store = sharedStore(), receipts = new Map();
+  const [a, b] = await Promise.all([1, 2].map(() => serveTempo({ receipts, lock: createPaymentLock({ store, log: { warn() {} } }), ...options })));
+  t.after(() => { a.close(); b.close(); });
+  const { c } = challengeOf(await post(a.base));
+  receipts.set(HASH, paidBy(c));
+  return { store, a, b, c };
+};
+
+test("one Tempo transaction pays one answer, over all processes on one store and after a restart", async (t) => {
+  let go;
+  const wait = new Promise((resolve) => { go = resolve; });
+  const { store, a, b, c } = await twoProcesses(t, { work: () => wait });
+  const first = tempoSend(a, c);
+  while (!a.calls.handler) await new Promise((r) => setTimeout(r, 5));
+  assert.match((await tempoSend(b, c)).detail, /paying for another request right now/);
+  go();
+  assert.equal((await first).status, 200);
+  const restarted = await serveTempo({ receipts: a.receipts, lock: createPaymentLock({ store, log: { warn() {} } }) });
+  t.after(restarted.close);
+  for (const s of [a, b, restarted]) assert.match((await tempoSend(s, c)).detail, /already paid/);
+  assert.equal(a.calls.handler + b.calls.handler + restarted.calls.handler, 1);
+});
+
+test("the store is away: tempo is not offered, and a payment that was made waits for it", async (t) => {
+  const { store, a, b, c } = await twoProcesses(t);
+  Object.assign(store, { away: true, ready: false });
+  assert.match((await tempoSend(a, c)).detail, /could not be checked right now/);
+  assert.equal(a.calls.handler, 0);
+  assert.doesNotMatch((await post(a.base)).headers.get("www-authenticate") || "", /method="tempo"/);
+  Object.assign(store, { away: false, ready: true });
+  assert.equal((await tempoSend(a, c)).status, 200);
+  assert.match((await tempoSend(b, c)).detail, /already paid/);
+});
+
+test("an answer only goes out once it is written down that its Tempo payment is used", async (t) => {
+  const { store, a, b, c } = await twoProcesses(t);
+  const { replace } = store;
+  store.replace = async () => { store.replace = replace; throw new Error("down"); };
+  assert.match((await tempoSend(a, c)).detail, /could not be checked right now/);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await tempoSend(b, c)).status, 200, "let go: the same credential pays, at any process");
+  assert.match((await tempoSend(a, c)).detail, /already paid/);
+});
+
+test("a failed answer frees a Tempo hash; no two 402s have the same challenge; tempo without a lock is a mistake in the set-up", async (t) => {
+  let status = 500;
+  const s = await serveTempo({ status: () => status }); t.after(s.close);
+  const { c } = challengeOf(await post(s.base));
+  s.receipts.set(HASH, paidBy(c));
+  assert.equal((await tempoSend(s, c)).status, 500);
+  status = 200;
+  assert.equal((await tempoSend(s, c)).status, 200);
+  const options = { secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator: {}, tempo: { recipient: TEMPO_PAY_TO }, now: () => 1_000_000 };
+  const mpp = createMppPay({ ...options, lock: createPaymentLock() });
+  for (const method of ["evm", "tempo"]) assert.equal(new Set(Array.from({ length: 50 }, () => mpp.challengeFor("POST /v1/check", method).id)).size, 50, method);
+  assert.throws(() => createMppPay(options), /needs a payment lock/);
 });

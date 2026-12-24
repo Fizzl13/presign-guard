@@ -53,7 +53,7 @@ net.Server.prototype.listen = function (...args) {
 `;
 
 async function world(t) {
-  const w = { mode: "ok", booting: null, answer: null, landed: null, settles: 0, back: 1, kept: new Map() }; // back: how many blocks ago the authorization was used; one is 2 s
+  const w = { mode: "ok", booting: null, answer: null, landed: null, settles: 0, back: 1, kept: new Map(), away: false }; // away: Redis gives errors; back: how many blocks ago the authorization was used; one is 2 s
   const hex = (n) => `0x${n.toString(16)}`, word = (h) => `0x${h.slice(2).toLowerCase().padStart(64, "0")}`;
   const chain = ({ id, method, params }) => {
     const latest = 5_000_000, a = w.landed, ok = (result) => ({ jsonrpc: "2.0", id, result });
@@ -75,6 +75,7 @@ async function world(t) {
     if (cmd === "mGet") return key.map((k) => w.kept.get(k) ?? null);
     if (cmd === "sAdd") { w.kept.set(key, [...new Set([...(w.kept.get(key) ?? []), value])]); return 1; }
     if (cmd === "sMembers") return w.kept.get(key) ?? [];
+    if (cmd === "eval") { const [k] = value.keys, [was, next] = value.arguments; if (w.kept.get(k) !== was) return 0; if (next) w.kept.set(k, next); else w.kept.delete(k); return 1; } // replace() of src/answer-store.js
     return null;
   };
   const outside = http.createServer(async (req, res) => {
@@ -83,7 +84,7 @@ async function world(t) {
     const b = body ? JSON.parse(body) : {};
     const json = (is, status = 200) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(is)); };
     if (req.url === "/supported") return json({ kinds: [{ x402Version: 2, scheme: "exact", network: BASE }], extensions: [], signers: {} });
-    if (req.url === "/redis") return json({ is: redis(...b) });
+    if (req.url === "/redis") return w.away ? void res.writeHead(500).end() : json({ is: redis(...b) });
     if (req.url === "/port") { w.booting(b); return json({}); }
     if (req.url === "/rpc") return json(Array.isArray(b) ? b.map(chain) : chain(b));
     const a = b.paymentPayload?.payload?.authorization;
@@ -111,7 +112,7 @@ async function world(t) {
     const secret = Buffer.concat([keys.privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32), keys.publicKey.export({ format: "der", type: "spki" }).subarray(-32)]).toString("base64");
     running.push(spawn(process.execPath, ["server.js"], {
       cwd: ROOT, stdio: "ignore",
-      env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: `--require ${path.join(dir, "preload.cjs")}`, TEST_OUTSIDE: `http://127.0.0.1:${outside.address().port}`, CREDITS_REDIS_URL: "redis://127.0.0.1:1", CDP_API_KEY_ID: crypto.randomUUID(), CDP_API_KEY_SECRET: secret, MPP_SECRET: "only-for-this-test-".repeat(2), XRPL_PAY_TO: "off", PUBLIC_URL: "https://service.test", PAY_TO, NETWORK: BASE, X402_NETWORK: BASE, OFAC_SDN: "off", PHISHING_LIST: "off" },
+      env: { PATH: process.env.PATH, HOME: dir, NODE_OPTIONS: `--require ${path.join(dir, "preload.cjs")}`, TEST_OUTSIDE: `http://127.0.0.1:${outside.address().port}`, CREDITS_REDIS_URL: "redis://127.0.0.1:1", CDP_API_KEY_ID: crypto.randomUUID(), CDP_API_KEY_SECRET: secret, MPP_SECRET: "only-for-this-test-".repeat(2), MPP_TEMPO_RECIPIENT: PAY_TO, XRPL_PAY_TO: "off", PUBLIC_URL: "https://service.test", PAY_TO, NETWORK: BASE, X402_NETWORK: BASE, OFAC_SDN: "off", PHISHING_LIST: "off" },
     }));
     await until(() => port);
     w.base = `http://127.0.0.1:${port}`;
@@ -218,5 +219,42 @@ test("the other way round: its answer over x402 came first, on the chain's word,
   const no = await overMpp();
   assert.equal(no.status, 402);
   assert.match((await no.json()).detail, /already went through for another request/);
+  assert.equal(w.settles, 1);
+});
+
+test("one payment over MPP while it is being settled over x402, at another process on the same store: one of the two is refused", async (t) => {
+  const w = await world(t);
+  const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
+  w.mode = "silent"; // the settlement is under way until the test answers it
+  const first = send(w, CHECK, encode(payment));
+  await until(() => w.answer);
+  const same = await overMpp();
+  assert.equal(same.status, 402);
+  assert.match((await same.json()).detail, /already being used/, "the same process");
+  const answer = w.answer, base = w.base;
+  await w.start(); // a second process, next to the first
+  const other = await overMpp();
+  assert.equal(other.status, 402);
+  assert.match((await other.json()).detail, /already being used/, "another process");
+  assert.equal(w.settles, 1);
+  answer({ success: true, transaction: TX, network: BASE, payer: payment.payload.authorization.from });
+  assert.equal((await first).status, 200);
+  assert.notEqual(w.base, base);
+  assert.match((await (await overMpp()).json()).detail, /already went through for another request/);
+  assert.equal(w.settles, 1);
+});
+
+test("Redis is away: within one process a payment is still sent once, over x402 and MPP together", async (t) => {
+  const w = await world(t);
+  const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
+  delete payment.extensions; // without an id, which would wait for Redis
+  w.away = true;
+  w.mode = "silent";
+  const first = send(w, CHECK, encode(payment));
+  await until(() => w.answer);
+  assert.match((await (await overMpp()).json()).detail, /already being used/);
+  w.answer({ success: true, transaction: TX, network: BASE, payer: payment.payload.authorization.from });
+  assert.equal((await first).status, 200);
+  assert.match((await (await overMpp()).json()).detail, /already went through for another request/);
   assert.equal(w.settles, 1);
 });

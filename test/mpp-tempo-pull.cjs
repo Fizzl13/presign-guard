@@ -8,6 +8,8 @@ const { keccak256, stringToHex, getAddress, encodeFunctionData, decodeFunctionDa
 const { privateKeyToAccount } = require('viem/accounts');
 const { Transaction, Abis } = require('viem/tempo');
 const { createMppPay, unlessMppPaid, RpcRefused } = require("../src/mpp-pay.cjs");
+let createPaymentLock;
+test.before(async () => { ({ createPaymentLock } = await import("../src/payment-lock.js")); });
 
 const REALM = 'svc.test';
 const TEMPO_PAY_TO = '0x1111111111111111111111111111111111111111';
@@ -25,11 +27,10 @@ async function signedTx({ to = TEMPO_PAY_TO, amount = 10000n, memo, token = TEMP
   return Transaction.serialize(tx, parseSignature(await signer.sign({ hash: keccak256(unsigned) })));
 }
 
-function serve(sendRaw) {
-  const receipts = new Map();
+function serve(sendRaw, { lock = createPaymentLock(), receipts = new Map() } = {}) {
   const calls = { handler: 0 };
   const mpp = createMppPay({
-    secret: 'test-secret', realm: REALM, routes: { 'GET /paid': '$0.01' }, log: { warn() {} },
+    secret: 'test-secret', realm: REALM, routes: { 'GET /paid': '$0.01' }, log: { warn() {} }, lock,
     tempo: { recipient: TEMPO_PAY_TO, getReceipt: async (h) => receipts.get(h) || null, sendRaw: (raw) => sendRaw(raw, receipts), waitMs: 0 },
   });
   const app = express();
@@ -116,4 +117,31 @@ test('pull: a refused broadcast is refused, unless the transaction is already on
     onChain = true;
     assert.equal((await fetch(`${s.base}/paid`, { headers: { authorization: auth } })).status, 200);
   } finally { s.close(); }
+});
+
+// Redis as answer-store.js offers it, for more than one process. away: it doesn't answer.
+const sharedStore = () => {
+  const kept = new Map(), s = { ready: true, away: false }, get = (k) => kept.get(k) ?? null;
+  const ask = (f) => async (...args) => { if (s.away) throw new Error('down'); return f(...args); };
+  return Object.assign(s, { get: ask(get), put: ask((k, v) => { kept.set(k, v); }), claim: ask((k, v) => { const was = get(k); if (!was) kept.set(k, v); return was; }), replace: ask((k, is, v) => { const was = get(k); if (!was || !is(was)) return false; if (v) kept.set(k, v); else kept.delete(k); return true; }), del: ask((k) => { kept.delete(k); }) });
+};
+
+test('one Tempo payment pays one answer over all processes, and none while their store is away', async () => {
+  const store = sharedStore(), sent = [], receipts = new Map();
+  const [a, b] = await Promise.all([1, 2].map(() => serve(fakeNode(sent), { receipts, lock: createPaymentLock({ store, log: { warn() {} } }) })));
+  const offered = async (s) => /method="tempo"/.test((await fetch(`${s.base}/paid`)).headers.get('www-authenticate') ?? '');
+  try {
+    const c = a.mpp.challengeFor('GET /paid', 'tempo');
+    const headers = { authorization: credential(c, { type: 'transaction', signature: await signedTx({ memo: memoFor(REALM, c.id) }) }) };
+    const pay = async (s) => { const res = await fetch(`${s.base}/paid`, { headers }); return [res.status, (await res.json()).detail]; };
+    assert.equal(await offered(b), true);
+    Object.assign(store, { away: true, ready: false });
+    assert.match((await pay(a))[1], /could not be checked right now/);
+    assert.equal(await offered(b), false, 'not offered either');
+    assert.equal(sent.length, 0, 'not sent');
+    Object.assign(store, { away: false, ready: true });
+    assert.deepEqual(await pay(a), [200, undefined]);
+    for (const s of [a, b]) assert.match((await pay(s))[1], /already paid/);
+    assert.equal(a.calls.handler + b.calls.handler, 1);
+  } finally { a.close(); b.close(); }
 });
