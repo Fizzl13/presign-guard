@@ -13,6 +13,9 @@ import { promisify } from "node:util";
 if (process.env.NODE_USE_ENV_PROXY === "1" || /--use-env-proxy/.test(`${process.env.NODE_OPTIONS} ${process.execArgv.join(" ")}`)) {
   throw new Error("no-network: run this without NODE_USE_ENV_PROXY and --use-env-proxy");
 }
+// Some libraries (axios) read these by themselves.
+const withoutProxy = (env) => { for (const name of Object.keys(env)) if (/^(https?|all)_proxy$/i.test(name)) delete env[name]; return env; };
+withoutProxy(process.env);
 
 const local = (host) => !host || host === "localhost" || host === "::1" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
 const connect = net.Socket.prototype.connect;
@@ -25,10 +28,12 @@ net.Socket.prototype.connect = function (...args) {
   return this;
 };
 
-// A program started with an environment of its own gets this file as well.
+// The Node programs it starts get this file as well, also with an environment of their own.
 const ours = `--import=${import.meta.url}`;
-const withOurs = (env) => ({ ...env, NODE_USE_ENV_PROXY: "0", NODE_OPTIONS: [env.NODE_OPTIONS, ours].filter(Boolean).join(" ") });
-const carry = (args) => args.map((a) => (a && typeof a === "object" && !Array.isArray(a) && a.env && !/no-network\.mjs/.test(a.env.NODE_OPTIONS) ? { ...a, env: withOurs(a.env) } : a));
+const options = (env) => (/no-network\.mjs/.test(env.NODE_OPTIONS) ? env.NODE_OPTIONS : [env.NODE_OPTIONS, ours].filter(Boolean).join(" "));
+const withOurs = (env) => ({ ...withoutProxy({ ...env }), NODE_USE_ENV_PROXY: "0", NODE_OPTIONS: options(env) });
+const carry = (args) => args.map((a) => (a && typeof a === "object" && !Array.isArray(a) && a.env ? { ...a, env: withOurs(a.env) } : a));
+process.env.NODE_OPTIONS = options(process.env); // for a program that is started without one, also when this came in by --import
 for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
   const real = childProcess[name];
   const guarded = function (...args) { return real.apply(this, carry(args)); };

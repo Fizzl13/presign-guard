@@ -181,8 +181,8 @@ test("openapi.json gets an xrpl offer priced in RLUSD when the xrpl method is on
 test("a settlement that fails, stays pending or can't be reached: a 402 without the verdict", async (t) => {
   for (const [settle, says] of [
     [() => ({ success: false, errorReason: "insufficient_funds" }), /Settlement failed: insufficient_funds/],
-    [() => ({ success: false, errorReason: "transaction_pending" }), /./],
-    [() => { throw new Error("no answer"); }, /./],
+    [() => ({ success: false, errorReason: "transaction_pending" }), /did not confirm this payment/],
+    [() => { throw new Error("no answer"); }, /did not confirm this payment/],
   ]) {
     const s = await serve({ settle }); t.after(s.close);
     const res = await post(s.base, { authorization: await credential(challengeOf(await post(s.base))) });

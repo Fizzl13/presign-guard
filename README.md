@@ -655,7 +655,7 @@ that was:
 
 An agent that wants a stronger green sends the fields named in `send`. A green with `checks_complete: false` is a
 green on less than usual: worth asking again, or telling the owner. EVM requests get the full list; the other types
-(messages, EIP-7702, Solana, XRPL, Algorand, Stellar, NEAR) list the sources that answered and the checks that
+(messages, EIP-7702, Solana, XRPL, Algorand, Stellar, NEAR) list the sources that were asked and the checks that
 couldn't run.
 
 ### Reason codes

@@ -41,8 +41,8 @@ env -i PATH="$PATH" HOME="$HOME" PORT=4493 PAY_TO=0x0000000000000000000000000000
 
 It starts on the test network Base Sepolia. `/health` answers 200 and says which lists and models it can't reach; the home page
 shows; a paid route answers with an error instead of a 402, because no facilitator can be reached. (`ok` is true all the same:
-it only means that the server runs.) Paid calls are for the tests,
-which bring a facilitator of their own. Stop the server by its process id.
+it only means that the server runs.) Paid calls are for the tests, which bring a facilitator of their own. Stop the server by its
+process id.
 
 **The payment id** (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer-store.js`, with `test/payment-id.test.mjs`,
 `test/payment-rail.test.mjs`, `test/answer-store.test.mjs`): these are copies. A change is made and reviewed in x402-doctor
