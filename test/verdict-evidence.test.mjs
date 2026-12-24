@@ -3,18 +3,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createVerdictEvidence, VERDICTS } from "../src/verdict-evidence.js";
+import { MARGIN } from "../src/payment-rail.js";
 
 const T = 1_800_000_000;
 const quiet = { warn() {} };
 // Redis as src/answer-store.js offers it, shared by "processes"; every step takes a moment, so that they get in each other's way.
+// And every step says that no buyer waits for it.
 const shared = (now = () => T * 1000) => {
   const kept = new Map(), pause = () => new Promise((r) => setImmediate(r));
   const live = (k) => (kept.get(k)?.until > now() ? kept.get(k) : null);
+  const step = async (it, options) => { assert.equal(options?.aside, true); await pause(); if (it.away) throw new Error("away"); };
   return {
     kept, away: false,
-    async get(k) { await pause(); if (this.away) throw new Error("away"); return live(k); },
-    async claim(k, v) { await pause(); if (this.away) throw new Error("away"); const there = live(k); if (there) return there; kept.set(k, v); return null; },
-    async replace(k, is, v) { await pause(); if (this.away) throw new Error("away"); const there = live(k); if (!there || !is(there)) return false; kept.set(k, v); return true; },
+    async get(k, o) { await step(this, o); return live(k); },
+    async claim(k, v, o) { await step(this, o); const there = live(k); if (there) return there; kept.set(k, v); return null; },
+    async replace(k, is, v, o) { await step(this, o); const there = live(k); if (!there || !is(there)) return false; kept.set(k, v); return true; },
   };
 };
 const make = (more = {}) => createVerdictEvidence({ service: "x402-doctor", now: () => T * 1000, log: quiet, ...more });
@@ -23,10 +26,13 @@ const said = (evidence, live_count, more = {}) => ({ evidence, live_count, live_
 test("a word never found before is test_only with a count of 0; after that it is live_observed, with how many before", async () => {
   for (const store of [null, shared()]) {
     const e = make({ store });
-    assert.deepEqual(await e.of("settlement_vanished", "run a"), said("test_only", 0));
-    assert.deepEqual(await e.of("settlement_vanished", "run b"), said("live_observed", 1));
-    assert.deepEqual(await e.of("settlement_vanished", "run c"), said("live_observed", 2));
-    assert.deepEqual(await e.of("paid_confirmed", "run a"), said("test_only", 0), "each word has a count of its own");
+    await e.ready;
+    assert.deepEqual(e.of("settlement_vanished", "a"), said("test_only", 0));
+    assert.deepEqual(e.of("settlement_vanished", "b"), said("live_observed", 1));
+    assert.deepEqual(e.of("settlement_vanished", "c"), said("live_observed", 2));
+    assert.deepEqual(e.of("paid_confirmed", "a"), said("test_only", 0), "each word has a count of its own");
+    await e.refresh();
+    assert.deepEqual(e.of("settlement_vanished", "d"), said("live_observed", 3));
   }
 });
 
@@ -34,125 +40,214 @@ test("a payment counts once for a word, and hears the same count every time, als
   let clock = T;
   const store = shared(() => clock * 1000), now = () => clock * 1000;
   const one = make({ store, now });
-  await one.of("free", "run a");
+  await one.ready;
+  one.of("free", "a");
+  await one.refresh();
   clock += 100;
-  const b = said("live_observed", 1, { live_as_of: T + 100 });
-  assert.deepEqual(await one.of("free", "run b"), b);
+  await one.refresh();
+  clock += 50;
+  const b = said("live_observed", 1, { live_as_of: T + 100 }); // when the counts were last read, not when it was asked
+  assert.deepEqual(one.of("free", "b"), b);
+  assert.deepEqual(one.of("free", "b"), b, "also before it is written");
+  await one.refresh();
   clock += 100;
-  assert.deepEqual(await one.of("free", "run b"), b);
+  assert.deepEqual(one.of("free", "b"), b);
   const two = make({ store, now });
-  assert.deepEqual(await two.of("free", "run b"), b);
-  assert.deepEqual(await two.of("free", "run a"), said("test_only", 0));
-  assert.deepEqual(await two.of("free", "run c"), said("live_observed", 2, { live_as_of: T + 200 }));
+  await two.ready;
+  assert.deepEqual(two.of("free", "b"), b);
+  assert.deepEqual(two.of("free", "a"), said("test_only", 0));
+  assert.deepEqual(two.of("free", "c"), said("live_observed", 2, { live_as_of: T + 250 }));
 });
 
-test("many processes at once: every payment gets a place of its own, and none is counted twice", async () => {
-  const store = shared();
-  await Promise.all([make({ store }).ready, make({ store }).ready]);
-  const places = await Promise.all(Array.from({ length: 4 }, (_, i) => make({ store }).of("held", `run ${i}`)));
-  assert.deepEqual(places.map((p) => p.live_count).sort(), [0, 1, 2, 3]);
-  const again = await Promise.all(Array.from({ length: 4 }, (_, i) => make({ store }).of("held", `run ${i}`)));
-  assert.deepEqual(again, places);
+test("nothing is lost when many come at once, in one process or in several, and nothing is counted twice", async () => {
+  const store = shared(), all = Array.from({ length: 4 }, () => make({ store }));
+  await Promise.all(all.map((e) => e.ready));
+  const places = Array.from({ length: 40 }, (_, i) => all[0].of("held", `one ${i}`).live_count);
+  assert.deepEqual(places, Array.from({ length: 40 }, (_, i) => i), "each has a place of its own, at once");
+  for (let i = 0; i < 40; i++) all[1 + (i % 3)].of("held", `other ${i}`);
+  all[1].of("held", "one 39");
+  for (let i = 0; i < 5; i++) await Promise.all(all.map((e) => e.refresh()));
+  for (const e of all) assert.equal(e.status().verdicts.held.live_count, 80);
 });
 
-test("a count that can't be read is unknown, without a number: never a zero, and never test_only", async () => {
+test("what is said while it writes goes with the next time, and counts at once", async () => {
+  const store = shared(), { replace } = store, during = [];
+  const e = make({ store });
+  await e.ready;
+  // After it read what to write, and before that is there.
+  store.replace = function (...a) { const next = during.shift(); if (next) during.done = [...(during.done ?? []), e.of("held", next).live_count]; return replace.apply(this, a); };
+  during.push("b", "c");
+  e.of("held", "a");
+  await e.refresh();
+  assert.deepEqual(during.done, [1, 2]);
+  const two = make({ store });
+  await two.ready;
+  assert.equal(two.status().verdicts.held.live_count, 3);
+});
+
+test("the store is away: nobody waits, a count is said for as long as it is fresh enough, and what was found is written later", async () => {
+  let clock = T;
+  const now = () => clock * 1000, store = shared(now), warned = [];
   const unknown = { evidence: "unknown", live_scope: "x402-doctor", verdict_version: 1 };
-  const store = shared(), e = make({ store });
-  await e.of("paid", "run a");
+  const e = make({ store, now, log: { warn: (m) => warned.push(m) } });
+  await e.ready;
+  e.of("paid", "a");
+  await e.refresh();
   store.away = true;
-  assert.deepEqual(await e.of("paid", "run b"), unknown);
-  assert.deepEqual(await e.of("paid", "run a"), said("test_only", 0), "this one was read before");
+  clock += 30 * 60;
+  assert.deepEqual(e.of("paid", "b"), said("live_observed", 1), "read half an hour ago");
+  await e.refresh();
+  assert.equal(e.status().live_as_of, T, "it says from when it is, and not that it is new");
+  clock += 1;
+  assert.deepEqual(e.of("paid", "c"), unknown, "too old: never a zero, and never test_only");
+  assert.deepEqual(e.of("paid", "a"), said("test_only", 0), "said before, and still so");
+  await e.refresh();
+  assert.ok(warned.length);
   store.away = false;
-  assert.deepEqual(await e.of("paid", "run b"), said("live_observed", 1), "and it is asked again");
-  const hangs = { get: () => new Promise(() => {}) };
-  assert.deepEqual(await make({ store: hangs, waitMs: 20 }).of("paid", "run a"), unknown);
-  const busy = { get: async () => null, claim: async () => ({ body: Buffer.from("{}") }) };
-  assert.deepEqual(await make({ store: busy }).of("paid", "run a"), unknown);
-  const broken = { get: async () => ({ body: Buffer.from("not JSON") }) };
-  assert.deepEqual(await make({ store: broken }).of("paid", "run a"), unknown);
-  assert.deepEqual(await e.of("a word nobody defined", "run a"), { ...unknown, verdict_version: 0 });
+  await e.refresh();
+  assert.deepEqual(e.of("paid", "d"), said("live_observed", 3, { live_as_of: clock }), "b and c were counted");
+  assert.deepEqual(e.of("paid", "c").live_count, 2);
+  assert.equal(e.status().live_as_of, clock);
+});
+
+test("it tries again by itself, and reads now and then what other processes found", async () => {
+  const store = shared(), until = async (is) => { for (let i = 0; !is(); i++) { assert.ok(i < 200); await new Promise((r) => setTimeout(r, 5)); } };
+  store.away = true;
+  const e = make({ store, retryMs: 10 }), other = make({ store, everyMs: 10, retryMs: 10 });
+  const keep = setInterval(() => {}, 1000); // its own timers don't keep a process alive
+  try {
+    await e.ready;
+    assert.equal(e.status(), null, "nothing is known, so nothing is said");
+    assert.equal(e.of("held", "a").evidence, "unknown");
+    await e.refresh();
+    store.away = false;
+    await until(() => e.status()?.verdicts.held.live_count === 1);
+    await until(() => other.status()?.verdicts.held.live_count === 1);
+    e.of("held", "b");
+    await until(() => other.status().verdicts.held.live_count === 2);
+  } finally { clearInterval(keep); store.away = true; }
+});
+
+test("a store that never answers, one with something else in it, and a word nobody defined: unknown, and no error", async () => {
+  const unknown = { evidence: "unknown", live_scope: "x402-doctor", verdict_version: 1 };
+  assert.deepEqual(make({ store: { get: () => new Promise(() => {}) } }).of("paid", "a"), unknown);
+  assert.deepEqual(make({ store: shared() }).of("paid", "a"), unknown, "not read yet");
+  const with_ = (body) => ({ get: async () => ({ body: Buffer.from(body) }), replace: async () => true });
+  for (const body of ["not JSON", "null", "[1]", '{"paid":null}', '{"paid":{"version":1,"count":"5","since":1,"last":[]}}', '{"paid":{"version":1,"count":5,"since":1,"last":[null]}}', '{"paid":{"version":1,"count":5,"since":1}}']) {
+    const e = make({ store: with_(body) });
+    await e.ready;
+    assert.deepEqual(e.of("paid", "a"), unknown, body);
+    assert.equal(e.status(), null, body);
+  }
+  const busy = make({ store: { get: async () => null, claim: async () => ({ body: Buffer.from("{}") }) } });
+  await busy.ready;
+  assert.deepEqual(busy.of("paid", "a"), unknown);
+  assert.deepEqual(make().of("a word nobody defined", "a"), { ...unknown, verdict_version: 0 });
 });
 
 test("a word that gets another meaning starts at 0 again, and the others go on", async () => {
-  const store = shared(), before = make({ store });
-  for (const run of ["a", "b"]) for (const word of ["paid", "free"]) await before.of(word, run);
+  const store = shared(), at = async (more) => { const e = make({ store, ...more }); await e.ready; return e; };
+  const before = await at();
+  for (const payment of ["a", "b"]) for (const word of ["paid", "free"]) before.of(word, payment);
+  await before.refresh();
   const was = VERDICTS.paid.version;
   VERDICTS.paid.version = 2;
   try {
-    const after = make({ store, now: () => (T + 500) * 1000 });
-    await after.ready;
-    assert.deepEqual(await after.of("paid", "b"), said("test_only", 0, { verdict_version: 2, live_since: T + 500, live_as_of: T + 500 }));
-    assert.equal((await after.of("free", "c")).live_count, 2);
+    const after = await at({ now: () => (T + 500) * 1000 });
+    assert.deepEqual(after.of("paid", "b"), said("test_only", 0, { verdict_version: 2, live_since: T + 500, live_as_of: T + 500 }));
+    assert.equal(after.of("free", "c").live_count, 2);
+    await after.refresh();
     // The version before this one still runs for a moment next to it: it doesn't put the old meaning's count back.
     VERDICTS.paid.version = 1;
-    const old = make({ store });
-    await old.ready;
-    assert.deepEqual(await old.of("paid", "d"), { evidence: "unknown", live_scope: "x402-doctor", verdict_version: 1 });
+    const old = await at();
+    assert.deepEqual(old.of("paid", "d"), { evidence: "unknown", live_scope: "x402-doctor", verdict_version: 1 });
+    await old.refresh();
     assert.deepEqual(old.status().verdicts.paid, { evidence: "unknown", verdict_version: 1 });
     VERDICTS.paid.version = 2;
-    assert.equal((await make({ store }).of("paid", "e")).live_count, 1);
+    assert.equal((await at()).of("paid", "e").live_count, 1);
   } finally { VERDICTS.paid.version = was; }
 });
 
 test("services on one store count apart", async () => {
-  const store = shared();
-  await make({ store }).of("held", "run a");
-  assert.deepEqual(await make({ store, service: "fizzl-buy" }).of("held", "run b"), said("test_only", 0, { live_scope: "fizzl-buy" }));
+  const store = shared(), one = make({ store }), other = make({ store, service: "fizzl-buy" });
+  await Promise.all([one.ready, other.ready]);
+  one.of("held", "a");
+  await one.refresh();
+  await other.refresh();
+  assert.deepEqual(other.of("held", "b"), said("test_only", 0, { live_scope: "fizzl-buy" }));
 });
 
 test("the counts stay small, and stay for as long as the service starts now and then", async () => {
   let clock = T * 1000;
-  const store = shared(() => clock), now = () => clock;
-  const e = make({ store, now });
-  for (let i = 0; i < 100; i++) await e.of("held", `run ${i}`);
+  const store = shared(() => clock), now = () => clock, start = async () => { const e = make({ store, now }); await e.ready; return e; };
+  const e = await start();
+  for (let i = 0; i < 100; i++) e.of("held", `payment ${i}`);
+  await e.refresh();
   const [[, entry]] = store.kept;
   assert.ok(entry.body.length < 2500, `${entry.body.length} bytes`);
-  assert.equal((await make({ store, now }).of("held", "run 99")).live_count, 99);
+  assert.equal((await start()).of("held", "payment 99").live_count, 99);
   clock += 300 * 86_400_000;
-  await make({ store, now }).ready;
+  await start();
   clock += 300 * 86_400_000;
-  assert.deepEqual([(await make({ store, now }).of("held", "run 100")).live_count], [100]);
+  assert.equal((await start()).of("held", "payment 100").live_count, 100);
+  // And what waits for a store that is away doesn't grow without end.
+  store.away = true;
+  const away = await start();
+  for (let i = 0; i < 2100; i++) away.of("free", `payment ${i}`);
+  await away.refresh();
+  store.away = false;
+  await away.refresh();
+  assert.equal(away.status().verdicts.free.live_count, 2000);
+});
+
+test("asked in turn, more payments than the store remembers still count once each", async () => {
+  let clock = T * 1000;
+  const store = shared(() => clock), e = make({ store, now: () => clock });
+  await e.ready;
+  const round = async () => { const n = Array.from({ length: 100 }, (_, i) => e.of("held", `payment ${i}`).live_count); await e.refresh(); return n; };
+  const first = await round();
+  assert.deepEqual([await round(), await round()], [first, first]);
+  assert.equal(e.status().verdicts.held.live_count, 100);
+  clock += 14 * 86_400_000;
+  await e.refresh();
+  assert.equal(e.of("held", "payment 0").live_count, 100, "forgotten here too, after two weeks");
 });
 
 test("which payments were counted is forgotten after two weeks; how many there were is not", async () => {
   let clock = T * 1000;
-  const store = shared(() => clock), now = () => clock;
-  await make({ store, now }).of("held", "run a");
+  const store = shared(() => clock), now = () => clock, start = async () => { const e = make({ store, now }); await e.ready; return e; };
+  const first = await start();
+  first.of("held", "a");
+  await first.refresh();
   clock += 13 * 86_400_000;
-  assert.equal((await make({ store, now }).of("held", "run a")).live_count, 0, "an id is known for two weeks at most");
+  assert.equal((await start()).of("held", "a").live_count, 0, "an id is known for two weeks at most");
   clock += 86_400_000;
-  await make({ store, now }).ready;
+  await start();
   const [[, entry]] = store.kept, { held } = JSON.parse(entry.body);
   assert.deepEqual([held.count, held.last], [1, []]);
-  assert.equal((await make({ store, now }).of("held", "run b")).live_count, 1);
+  assert.ok(!entry.body.includes("payment"), "a payment is only there as a hash");
+  assert.equal((await start()).of("held", "b").live_count, 1);
 });
 
 test("status: every word with its count, for anyone to read", async () => {
-  const store = shared(), e = make({ store });
-  await e.ready;
-  const s = e.status();
-  assert.deepEqual(Object.keys(s.verdicts), Object.keys(VERDICTS));
-  assert.deepEqual(s, { live_scope: "x402-doctor", live_as_of: T, verdicts: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, { evidence: "test_only", live_count: 0, verdict_version: 1, live_since: T }])) });
-  await e.of("held", "run a");
-  assert.deepEqual(e.status().verdicts.held, { evidence: "live_observed", live_count: 1, verdict_version: 1, live_since: T });
-  // What another process counted is read now and then.
-  let clock = T * 1000;
-  const two = make({ store, now: () => clock });
-  await two.ready;
-  await e.of("held", "run b");
-  assert.equal(two.status().verdicts.held.live_count, 1);
-  clock += 5 * 60_000 + 1;
-  two.status();
-  for (let i = 0; two.status().verdicts.held.live_count !== 2; i++) { assert.ok(i < 200); await new Promise((r) => setTimeout(r, 5)); }
-  const away = shared(); away.away = true;
-  const none = make({ store: away });
-  await none.ready;
-  assert.equal(none.status(), null, "nothing is known, so nothing is said");
+  for (const store of [null, shared()]) {
+    let clock = T;
+    const e = make({ store, now: () => clock * 1000 });
+    await e.ready;
+    const s = e.status();
+    assert.deepEqual(Object.keys(s.verdicts), Object.keys(VERDICTS));
+    assert.deepEqual(s, { live_scope: "x402-doctor", live_as_of: T, verdicts: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, { evidence: "test_only", live_count: 0, verdict_version: 1, live_since: T }])) });
+    e.of("held", "a");
+    assert.deepEqual(e.status().verdicts.held, { evidence: "live_observed", live_count: 1, verdict_version: 1, live_since: T });
+    clock += 60;
+    assert.equal(e.status().live_as_of, store ? T : T + 60, "from when it was read; without a store this process knows all there is");
+  }
 });
 
 // A new meaning under an old number would lend the old count to the new word. After changing what a word means: raise its version,
 // change its text in src/verdict-evidence.js and the README, and put the new line here.
-test("a word's meaning and its version belong together", () => {
+test("a word's meaning and its version belong together, and the margin in it is the one that is used", () => {
+  for (const [, { means }] of Object.entries(VERDICTS)) for (const [, n] of means.matchAll(/(\d+) seconds/g)) assert.equal(Number(n), MARGIN);
   const now = Object.fromEntries(Object.entries(VERDICTS).map(([v, { version, means }]) => [v, `${version} ${crypto.createHash("sha256").update(means).digest("hex").slice(0, 8)}`]));
   assert.deepEqual(now, PINNED);
 });

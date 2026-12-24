@@ -3,16 +3,22 @@
 // that was seen a hundred times, and a reader can't tell from the answer alone (x402#4774).
 //
 //   evidence          test_only (this service never found it before; the tests bring it about), live_observed (it did), or
-//                     unknown (the count can't be read just now)
+//                     unknown (the count isn't known just now)
 //   live_count        of how many payments it was found before this one: 0 with test_only, 1 or more with live_observed, and
 //                     never there with unknown
 //   live_scope        what is counted: this service, every network and every buyer together, its owner's own purchases too
 //   verdict_version   the version of what the word means. A new meaning is a new word: its count starts at 0 again
-//   live_since, live_as_of    from when to when was counted, in seconds
+//   live_since, live_as_of    from when to when was counted, in seconds: live_as_of is when this process last had the counts
+//                     from the store, so what another process found after that isn't in it yet
 //
-// A payment counts once for each word. It keeps the count that it got the first time, so the same request asked again hears the
-// same, unless more than LAST other payments came in between. An id is known for two weeks at most (src/payment-retry.js), so
-// after that a payment doesn't have to be told apart any more and its mark goes, with the next one that is counted.
+// A payment counts once for each word, whatever ids and requests it came with, and keeps the count that it got, so the same
+// request asked again hears the same. The store remembers the LAST payments for each word, this process more: only a payment that
+// both forgot counts again. An id is known for two weeks at most (src/payment-retry.js), so after that a payment doesn't have to
+// be told apart any more and is forgotten.
+//
+// An answer never waits for this. It is said from what this process knows, and written to the store afterwards, by the side:
+// a store that is slow or away makes a count old or unknown, and nothing else. What a process says right before it stops may
+// never be written, so a count can be a little low.
 import crypto from "node:crypto";
 
 // means: what the word says. When that changes, so does its version (test/verdict-evidence.test.js holds the two together).
@@ -28,99 +34,131 @@ const VERDICTS = {
   settlement_vanished: { version: 1, means: 'after paid_provisional: the payment is not there, and it can not land any more' },
   unresolved: { version: 1, means: 'after paid_provisional: an hour after the margin a full look showed neither' },
 };
-const LAST = 30; // how many payments it remembers for each word
+const LAST = 30, MOST = 2000; // how many payments are remembered, in the store for each word and in this process
 const FORGET_S = 14 * 86_400;
 const KEEP_MS = 400 * 86_400_000; // every start of the service makes that new
 const TRIES = 5;
 
+const whole = (n) => Number.isSafeInteger(n) && n >= 0;
+// What is in the store. Throws when that isn't what this file wrote.
+function parsed(found) {
+  const counts = JSON.parse(found.body.toString('utf8'));
+  const fine = counts && typeof counts === 'object' && Object.values(counts).every((c) => c && whole(c.version) && whole(c.count) && whole(c.since) && Array.isArray(c.last) && c.last.every((m) => Array.isArray(m)));
+  if (!fine) throw new Error('these are no counts');
+  return counts;
+}
+
 // store: src/answer-store.js. Without one this process counts for itself, from its start.
-// of(verdict, payment): the fields above; payment: whatever names the payment. Never throws, and takes waitMs at most.
-// status(): what is known of every word, for a page that anyone can read; null until it has been read once.
-function createVerdictEvidence({ store = null, service, waitMs = 3000, readMs = 5 * 60_000, now = () => Date.now(), log = console } = {}) {
+// of(verdict, payment): the fields above, at once; payment: whatever names the payment itself. Never throws.
+// status(): the counts of every word, for a page that anyone can read; null until they have been read once.
+// refresh(): reads and writes now; ready: the first time that was done.
+// everyMs: how often they are read again, for what other processes found; retryMs: how soon when that failed. After staleMs
+// without it they are unknown.
+function createVerdictEvidence({ store = null, service, everyMs = 10 * 60_000, retryMs = 30_000, staleMs = 30 * 60_000, now = () => Date.now(), log = console } = {}) {
   const name = `verdict-evidence ${service}`;
   const seconds = () => Math.floor(now() / 1000);
-  const given = new Map(); // verdict and payment → what of() gave for it
-  let own = null; // the counts, when there is no store
-  let known = null; // the last that was read: { counts, at }
+  const given = new Map(); // verdict and mark → { is: what of() said for it, at }, oldest first
+  let toWrite = []; // the marks that the store may not have yet: { verdict, id, at }
+  let counts = null; // what the store had, with toWrite in it
+  let at = 0; // when it had that
+  let writing = null, later = null;
+  let renewed = false; // written once since the start, so that KEEP_MS counts from there
 
   const none = (verdict) => ({ version: VERDICTS[verdict].version, count: 0, since: seconds(), last: [] });
-  const fresh = () => Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, none(v)]));
-  const packed = (counts) => ({ status: 0, headers: {}, body: Buffer.from(JSON.stringify(counts)), until: now() + KEEP_MS });
-  const know = (counts) => { known = { counts, at: now() }; return counts; };
 
-  // Changes the counts in one step: when another process wrote in between, again with what is there then.
-  async function change(edit) {
-    if (!store) { own ??= fresh(); edit(own); return know(own); }
+  // This word's own count, by the meaning it has here. null: a newer version of the service counts it by a newer meaning.
+  function countOf(all, verdict) {
+    const { version } = VERDICTS[verdict];
+    if (all[verdict]?.version > version) return null;
+    if (all[verdict]?.version !== version) all[verdict] = none(verdict);
+    const c = all[verdict];
+    c.last = c.last.filter(([, , when]) => when > seconds() - FORGET_S);
+    return c;
+  }
+  // The mark of this payment, made now when it isn't there: [id, how many came before it, when].
+  function markOf(all, { verdict, id, at: when }) {
+    const c = countOf(all, verdict);
+    if (!c) return null;
+    let mark = c.last.find(([was]) => was === id);
+    if (!mark) {
+      mark = [id, c.count, when];
+      c.count += 1;
+      c.last = [...c.last, mark].slice(-LAST);
+    }
+    return mark;
+  }
+
+  // Reads what is there, puts toWrite in it and writes that, in one step: when another process wrote in between, again with
+  // what is there then.
+  async function sync() {
     for (let i = 0; i < TRIES; i++) {
-      const found = await store.get(name);
-      const counts = found ? JSON.parse(found.body.toString('utf8')) : fresh();
-      edit(counts);
-      const done = found ? await store.replace(name, (is) => is.body.equals(found.body), packed(counts)) : !(await store.claim(name, packed(counts), { always: true }));
-      if (done) return know(counts);
+      const found = await store.get(name, { aside: true });
+      const next = found ? parsed(found) : {}, mine = toWrite;
+      for (const verdict of Object.keys(VERDICTS)) countOf(next, verdict);
+      for (const mark of mine) markOf(next, mark);
+      const entry = { status: 0, headers: {}, body: Buffer.from(JSON.stringify(next)), until: now() + KEEP_MS };
+      const done = found && renewed && !mine.length ? true
+        : found ? await store.replace(name, (is) => is.body.equals(found.body), entry, { aside: true })
+          : !(await store.claim(name, entry, { always: true, aside: true }));
+      if (!done) continue;
+      toWrite = toWrite.filter((mark) => !mine.includes(mark));
+      for (const mark of toWrite) markOf(next, mark); // said while this was being written
+      counts = next;
+      at = now();
+      renewed = true;
+      return;
     }
     throw new Error('too many at once');
   }
-  // This word's own count, by the meaning it has here. null: a newer version of the service counts it by a newer meaning.
-  function countOf(counts, verdict) {
-    if (counts[verdict]?.version > VERDICTS[verdict].version) return null;
-    if (counts[verdict]?.version !== VERDICTS[verdict].version) counts[verdict] = none(verdict);
-    counts[verdict].last = counts[verdict].last.filter(([, , at]) => at > seconds() - FORGET_S);
-    return counts[verdict];
+  // One at a time. What comes meanwhile goes with the next.
+  function write() {
+    if (!store) { counts ??= Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, none(v)])); at = now(); toWrite = []; return Promise.resolve(); }
+    writing ??= (async () => {
+      let wait = everyMs;
+      try { do await sync(); while (toWrite.length); } catch (err) { wait = retryMs; log.warn?.(`[evidence] ${err.message}`); }
+      writing = null;
+      clearTimeout(later);
+      later = setTimeout(write, wait);
+      later.unref();
+    })();
+    return writing;
   }
+  const ready = write();
 
-  async function look(verdict, payment) {
-    const id = crypto.createHash('sha256').update(String(payment)).digest('hex').slice(0, 10);
-    let mine = null;
-    await change((counts) => {
-      const c = countOf(counts, verdict);
-      mine = null;
-      if (!c) return;
-      mine = c.last.find(([was]) => was === id);
-      if (!mine) {
-        mine = [id, c.count, seconds()];
-        c.count += 1;
-        c.last = [...c.last, mine].slice(-LAST);
-      }
-      mine = { before: mine[1], at: mine[2], since: c.since };
-    });
-    if (!mine) throw new Error(`a newer version counts ${verdict}`);
-    return { evidence: mine.before ? 'live_observed' : 'test_only', live_count: mine.before, live_scope: service, verdict_version: VERDICTS[verdict].version, live_since: mine.since, live_as_of: mine.at };
+  function of(verdict, payment) {
+    const unknown = { evidence: 'unknown', live_scope: service, verdict_version: VERDICTS[verdict]?.version ?? 0 };
+    if (!VERDICTS[verdict]) return unknown;
+    const id = crypto.createHash('sha256').update(String(payment)).digest('hex').slice(0, 10), key = `${verdict} ${id}`;
+    for (const [old, g] of given) { if (given.size < MOST && g.at > now() - FORGET_S * 1000) break; given.delete(old); }
+    if (given.has(key)) return given.get(key).is;
+    if (!store) at = now();
+    const c = counts && now() - at <= staleMs ? countOf(counts, verdict) : null;
+    const mark = { verdict, id, at: Math.floor((c ? at : now()) / 1000) };
+    // Also when nothing is known now: it did happen, and counts for the next one.
+    if (store && !c?.last.some(([was]) => was === id) && !toWrite.some((w) => w.verdict === verdict && w.id === id)) {
+      toWrite = [...toWrite, mark].slice(-MOST);
+      write();
+    }
+    if (!c) return unknown;
+    const [, before, when] = markOf(counts, mark);
+    const is = { evidence: before ? 'live_observed' : 'test_only', live_count: before, live_scope: service, verdict_version: VERDICTS[verdict].version, live_since: c.since, live_as_of: when };
+    given.set(key, { is, at: now() });
+    return is;
   }
-
-  const start = change((counts) => { for (const verdict of Object.keys(VERDICTS)) countOf(counts, verdict); }).catch((err) => log.warn?.(`[evidence] ${err.message}`));
 
   return {
-    async of(verdict, payment) {
-      const key = `${verdict} ${payment}`;
-      const had = given.get(key);
-      if (had) return had;
-      let timer;
-      const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the counts take too long')), waitMs); });
-      try {
-        const is = await Promise.race([look(verdict, payment), late]);
-        given.set(key, is);
-        if (given.size > 2000) given.delete(given.keys().next().value);
-        return is;
-      } catch (err) {
-        log.warn?.(`[evidence] ${verdict}: ${err.message}`);
-        return { evidence: 'unknown', live_scope: service, verdict_version: VERDICTS[verdict]?.version ?? 0 };
-      } finally { clearTimeout(timer); }
-    },
+    of,
     status() {
-      if (store && now() - (known?.at ?? 0) > readMs) {
-        const at = known?.at ?? null;
-        known = known && { ...known, at: now() }; // one at a time
-        store.get(name).then((found) => found && know(JSON.parse(found.body.toString('utf8')))).catch(() => { if (known) known.at = at; });
-      }
-      if (!known) return null;
+      if (!counts) return null;
       const verdicts = {};
       for (const [verdict, { version }] of Object.entries(VERDICTS)) {
-        const c = known.counts[verdict];
+        const c = counts[verdict];
         verdicts[verdict] = c?.version === version ? { evidence: c.count ? 'live_observed' : 'test_only', live_count: c.count, verdict_version: version, live_since: c.since } : { evidence: 'unknown', verdict_version: version };
       }
-      return { live_scope: service, live_as_of: Math.floor(known.at / 1000), verdicts };
+      return { live_scope: service, live_as_of: Math.floor((store ? at : now()) / 1000), verdicts };
     },
-    ready: start,
+    ready,
+    refresh: write,
   };
 }
 

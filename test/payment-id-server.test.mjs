@@ -14,6 +14,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { keccak256, stringToHex } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
+import { nameOf, open } from "../src/answer-store.js";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = "eip155:8453", TX = `0x${"ab".repeat(32)}`;
@@ -208,6 +209,9 @@ test("the authorization was spent on something else: the id is free once that is
   assert.deepEqual([check.branch, check.block, check.margin_seconds], ["other_transfer", 5_000_000, 60]);
   assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
   assert.equal(w.settles, 1);
+  // The count is written after the answer.
+  const name = "verdict-evidence presign-guard", entry = () => w.kept.get(nameOf(name));
+  await until(() => entry() && JSON.parse(open(name, entry()).body).pending_finality.count === 1);
   await w.stop();
   w.back = 40;
   await w.start();

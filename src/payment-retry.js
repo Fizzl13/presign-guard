@@ -542,11 +542,13 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
       if (is.state === "landed") {
         // Sent for another purchase, here or at another Fizzl service: that one has its answer.
         const auth = authOfTerms(entry.terms);
-        if (!live(auths, auth) && !(await store?.get(authName(auth)).catch(() => null))) return is;
+        if (!live(auths, auth) && !(await store?.get(authName(auth)).catch(() => null))) return { ...is, entry };
       }
       if (unsent.get(buyer) === entry) unsent.delete(buyer);
       return null;
     },
+    // The payment itself, whatever id, request or wording it came with: on chain an authorization is one.
+    moneyOf: ({ terms, payment }) => (terms && authOfTerms(terms)) || payment,
     size: () => used.size,
     forgetLooks() { for (const map of [used, unsent]) for (const e of map.values()) delete e.looked; }, // for tests
   };
@@ -566,8 +568,8 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
 // behind; recheckAgainMs: the wait before the second time, twice as long each time after that.
 function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, rememberMs, decideMs = 3_600_000, lagMs = 5000, recheckAgainMs = 30_000, max = 2000, maxBytes = 256 * 1024, maxTotalBytes = 64 * 1024 * 1024, waitMs = 60_000, maxWaiting = 200, stuckMs = 15 * 60_000, settleMs = 120_000, store = null, service = "", rail = null, onLanded = null, onUnpaid = null, evidence = null, awayMs, shareAgainMs, lookMs = 3000, now = () => Date.now(), log = console, lock, used = createUsedIds({ holdMs, rememberMs, awayMs, shareAgainMs, lookMs, stuckMs, settleMs, store, service, rail, now, log, lock }) } = {}) {
   const scope = service ? `${service} ` : "";
-  // With how often its verdict was found before, payment naming the one it is about.
-  const graded = async (check, payment) => (check && evidence ? { ...check, ...(await evidence.of(check.verdict, payment)) } : check);
+  // With how often its verdict was found before. entry: what the payment is known by (used.moneyOf). Waits for nothing.
+  const graded = (check, entry) => (check && evidence ? { ...check, ...evidence.of(check.verdict, used.moneyOf(entry)) } : check);
   const answers = new Map(); // key → { status, headers, body, until }, oldest first
   const running = new Map(); // key → a promise of how that request ended: its answer when it failed, else true
   const looks = new WeakMap(); // the recheck of an answer → what this process knows of it, see recheck()
@@ -609,10 +611,11 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
       const late = now() >= r.by;
       const word = state === "never" ? "settlement_vanished" : state === "landed" && verdict === "paid" ? "paid_confirmed" : late && !skipped ? "unresolved" : null;
       if (!word) return late ? null : { verdict: "pending" };
-      const said = await graded({ verdict: word, ...(word !== "unresolved" && check), ...(word === "paid_confirmed" && { transaction: tx }) }, r.run);
+      const said = { verdict: word, ...(word !== "unresolved" && check), ...(word === "paid_confirmed" && { transaction: tx }) };
       const first = await store?.claim(name, { status: 0, headers: {}, body: Buffer.from(JSON.stringify(said)), until: r.by + ttlMs });
       if (first) return read(first);
       mine.said = said;
+      graded(said, r); // it counts, also when nobody asks for this answer again
       if (word === "settlement_vanished") log.error?.(`[retry] an answer was given on a payment that the chain took back (${r.tx})`);
       if (word === "unresolved") log.warn?.(`[retry] an answer was given on a payment (${r.tx}), and it isn't known whether the chain kept it`);
       return said;
@@ -631,8 +634,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
   }
 
   async function give(res, a, buyer) {
-    let said = a.recheck && await recheck(buyer, a.recheck, lookMs);
-    if (said?.verdict === "pending") said = await graded(said, a.recheck.run); // the others have it from recheck()
+    const said = a.recheck && graded(await recheck(buyer, a.recheck, lookMs), a.recheck);
     if (said) res.set(RECHECK_HEADER, checkField({ ...said, decide_by: Math.floor(a.recheck.by / 1000) }));
     // The stored answer carries its PAYMENT-RESPONSE, but nothing is paid now, and this request's own header is never
     // verified: no Fizzl Pass credit for it (src/fizzl-vault.js).
@@ -688,15 +690,13 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     const own = async () => { const a = await inStore(key); if (a) keep(key, a); return a; };
     if (before === UNREAD) return NO_STORE;
     if (before?.state === "sent" && !before.over && now() >= holdEnds(before)) {
-      const check = { verdict: "expired_unknown", held_until: Math.floor(holdEnds(before) / 1000) };
-      Object.assign(before, { over: true, check });
-      before.check = await graded(check, before.run);
+      Object.assign(before, { over: true, check: graded({ verdict: "expired_unknown", held_until: Math.floor(holdEnds(before) / 1000) }, before) });
     }
     if (!before || before.over) {
       // Again, for when the store couldn't take it then.
       if (before && before.check?.verdict !== "expired_unknown") used.endKnown(buyer, before);
       const is = await used.sentByOthers(buyer, payment);
-      return is ? landedAlone({ ...is, check: await graded(is.check, is.tx) }) : null;
+      return is ? landedAlone({ ...is, check: graded(is.check, is.entry) }) : null;
     }
     const same = before.request === request;
     if (before.state === "paid") {
@@ -709,7 +709,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     }
     if (before.state === "refunded") return same ? null : MISMATCH;
     const found = await used.outcome(before);
-    const is = { ...found, check: await graded(found.check, before.run) };
+    const is = { ...found, check: graded(found.check, before) };
     if (is.state === "never" || is.state === "landed") used.endKnown(buyer, before);
     if (is.state === "never") {
       Object.assign(before, { over: true, check: is.check });
