@@ -206,6 +206,7 @@ const MPP = MAINNET && process.env.MPP_SECRET
     // CDP settles the Base payment (not whichever facilitator happens to be last in the list).
     facilitator: cdp,
     noteSent: (payment, requirements) => paymentRetry.noteSent(payment, requirements),
+    refusalOf: (payment, how) => paymentRetry.refusalOf(payment, how),
     lock: paymentLock,
     // MPP_TEMPO_RECIPIENT adds the tempo method (USDC.e on Tempo, push mode; MPP_TEMPO_CHAIN 42431 = testnet).
     tempo: process.env.MPP_TEMPO_RECIPIENT ? { recipient: process.env.MPP_TEMPO_RECIPIENT, chainId: Number(process.env.MPP_TEMPO_CHAIN || 4217), rpc: process.env.MPP_TEMPO_RPC || undefined } : null,
@@ -411,7 +412,7 @@ app.use((req, res, next) => { if (isPackRoute(req)) res.locals.noVaultCredit = t
 app.use(vault.creditBack());
 app.get("/v1/vault", vault.balanceHandler());
 const allowFreeQuick = async (ip, req) => { const { key, factor } = await limitKeyOf(passVerifier, req, ip); return freeLimiter(key, factor); };
-app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, xrpl: XRPL, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: PAY_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore }));
+app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, xrpl: XRPL, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: PAY_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore, overMcp: (payment, call) => paymentRetry.overMcp(payment, call) }));
 // Free token verdict over HTTP, also for the live demo on fizzl.eu (CORS), before the paywall.
 app.use("/v1/token/quick", fizzlCors);
 app.use(createTokenQuickRouter({ allowFree: allowFreeQuick }));

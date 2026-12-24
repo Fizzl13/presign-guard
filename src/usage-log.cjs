@@ -367,7 +367,7 @@ function createUsageLog({ service, env = process.env, fetchFn = globalThis.fetch
         const mppOffered = /(?:^|,)\s*Payment\s/i.test(String(req.headers.authorization || ''));
         const offered = Boolean(req.headers['payment-signature'] || req.headers['x-payment']) || mppOffered;
         const refusal = quote && offered && !mppOffered ? x402Refusal(res) : null;
-        // Not sent because of another request (src/payment-retry.js): a 409, and no quote.
+        // Not taken, and no new one asked for (src/payment-retry.js, src/mpp-pay.cjs): a 409, and no quote.
         const notSent = res.statusCode === 409 && res.locals && res.locals.notSent;
         record({
           route: described.route,
@@ -377,7 +377,7 @@ function createUsageLog({ service, env = process.env, fetchFn = globalThis.fetch
           paid: Boolean(payment),
           ...(payment || {}),
           ...(quote ? { quote: true, ...(offered ? { payment_failed: true, ...(mppOffered ? { protocol: 'mpp', ...(res.locals && res.locals.mppRefused ? { reason: res.locals.mppRefused } : {}) } : refusal ? { reason: refusal } : {}), ...(attemptedNetwork(req) ? { network: attemptedNetwork(req) } : {}) } : {}) } : {}),
-          ...(notSent ? { payment_failed: true, reason: notSent, ...(attemptedNetwork(req) ? { network: attemptedNetwork(req) } : {}) } : {}),
+          ...(notSent ? { payment_failed: true, ...(mppOffered ? { protocol: 'mpp' } : {}), reason: notSent, ...(attemptedNetwork(req) ? { network: attemptedNetwork(req) } : {}) } : {}),
           agent: agentOf(req.headers['user-agent']),
           visitor: visitorOf(req.ip || (req.socket && req.socket.remoteAddress), visitorSecret),
           input: described.input,

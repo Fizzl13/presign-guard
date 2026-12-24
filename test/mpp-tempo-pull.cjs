@@ -27,10 +27,10 @@ async function signedTx({ to = TEMPO_PAY_TO, amount = 10000n, memo, token = TEMP
   return Transaction.serialize(tx, parseSignature(await signer.sign({ hash: keccak256(unsigned) })));
 }
 
-function serve(sendRaw, { lock = createPaymentLock(), receipts = new Map(), waitMs = 0 } = {}) {
+function serve(sendRaw, { now, lock = createPaymentLock(), receipts = new Map(), waitMs = 0 } = {}) {
   const calls = { handler: 0 };
   const mpp = createMppPay({
-    secret: 'test-secret', realm: REALM, routes: { 'GET /paid': '$0.01' }, log: { warn() {} }, lock,
+    secret: 'test-secret', realm: REALM, routes: { 'GET /paid': '$0.01' }, log: { warn() {} }, lock, now,
     tempo: { recipient: TEMPO_PAY_TO, getReceipt: async (h) => receipts.get(h) || null, sendRaw: (raw) => sendRaw(raw, receipts), waitMs },
   });
   const app = express();
@@ -73,7 +73,23 @@ test('pull: a signed transfer is checked, broadcast once and served with a recei
     assert.equal(receipt.method, 'tempo');
     assert.equal(receipt.reference, keccak256(raw).toLowerCase());
     assert.equal(s.calls.handler, 1);
-    assert.equal((await fetch(`${s.base}/paid`, { headers: { authorization: auth } })).status, 402);
+    const again = await fetch(`${s.base}/paid`, { headers: { authorization: auth } });
+    assert.deepEqual([again.status, again.headers.get('www-authenticate'), (await again.json()).code], [409, null, 'payment_already_used']);
+    assert.equal(sent.length, 1);
+  } finally { s.close(); }
+});
+
+test('pull: a transaction that paid already, for a challenge that ran out: known as used, by the hash of what was sent', async () => {
+  let clock = Date.now();
+  const now = () => clock, sent = [];
+  const s = await serve(fakeNode(sent), { now, lock: createPaymentLock({ now }) });
+  try {
+    const c = s.mpp.challengeFor('GET /paid', 'tempo');
+    const headers = { authorization: credential(c, { type: 'transaction', signature: await signedTx({ memo: memoFor(REALM, c.id) }) }) };
+    assert.equal((await fetch(`${s.base}/paid`, { headers })).status, 200);
+    clock = Date.parse(c.expires) + 1000;
+    const late = await fetch(`${s.base}/paid`, { headers });
+    assert.deepEqual([late.status, late.headers.get('www-authenticate'), (await late.json()).code], [409, null, 'payment_already_used']);
     assert.equal(sent.length, 1);
   } finally { s.close(); }
 });
@@ -119,6 +135,27 @@ test('pull: a refused broadcast is refused, unless the transaction is already on
   } finally { s.close(); }
 });
 
+test('pull: once a node may have the transaction, what it says of it later is no reason to pay again', async () => {
+  const said = [null, 'transaction expired', 'nonce too low: next nonce 1, tx nonce 0', 'insufficient funds for fee'];
+  const paying = async (s) => {
+    const c = s.mpp.challengeFor('GET /paid', 'tempo'), auth = credential(c, { type: 'transaction', signature: await signedTx({ memo: memoFor(REALM, c.id) }) });
+    return async () => { const res = await fetch(`${s.base}/paid`, { headers: { authorization: auth } }), { code, reason } = await res.json(); return [res.status, code, reason, res.headers.get('www-authenticate')]; };
+  };
+  for (const first of [null, new Error('timed out')]) {
+    let n = 0;
+    const s = await serve(async () => { const no = said[n++]; if (n === 1 && first) throw first; if (no) throw new RpcRefused(no); }, { waitMs: 1 });
+    try {
+      const send = await paying(s);
+      assert.deepEqual(await send(), first ? [409, 'payment_unknown', 'not_checked', null] : [409, 'payment_open', 'not_on_chain_yet', null]);
+      for (let i = 1; i < said.length; i++) assert.deepEqual(await send(), [409, 'payment_unknown', 'settlement_unclear', null], said[i]);
+      assert.equal(n, said.length);
+    } finally { s.close(); }
+  }
+  // Another process sent it: only the words say so.
+  const other = await serve(async () => { throw new RpcRefused(said[2]); }, { waitMs: 1 });
+  try { assert.deepEqual(await (await paying(other))(), [409, 'payment_unknown', 'settlement_unclear', null]); } finally { other.close(); }
+});
+
 test('pull: a transaction that the node has already, and that is in no block yet, is waited for; the buyer never hears that it was refused', async () => {
   const said = ['already known', 'transaction already imported', 'known transaction: 0xabc'];
   let land = null, sent = 0, cid;
@@ -133,8 +170,10 @@ test('pull: a transaction that the node has already, and that is in no block yet
     const send = () => fetch(`${s.base}/paid`, { headers: { authorization: auth } });
     for (let i = 0; i < 3; i++) {
       const res = await send();
-      assert.equal(res.status, 402);
-      assert.match((await res.json()).detail, /isn't on .* \(yet\)\. Send the same credential again/);
+      assert.deepEqual([res.status, res.headers.get('www-authenticate'), res.headers.get('retry-after')], [409, null, '10']);
+      const { code, reason, detail } = await res.json();
+      assert.deepEqual([code, reason], ['payment_open', 'not_on_chain_yet']);
+      assert.match(detail, /isn't on .* \(yet\)\. Send the same credential again/);
     }
     const last = send(); // lands while the last one waits for it
     setTimeout(() => land(), 5);

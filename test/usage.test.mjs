@@ -43,13 +43,16 @@ test("usage log: a refused x402 payment is logged with the reason the 402 gives"
   app.use(usageLog.middleware(describePresignCall));
   const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
   app.post("/v1/check", (_req, res) => res.set("PAYMENT-REQUIRED", b64({ x402Version: 2, error: "invalid_exact_evm_payload_signature", accepts: [] })).status(402).json({}));
+  app.post("/v1/check/explain", (_req, res) => { res.locals.notSent = "payment_already_used"; res.status(409).json({}); }); // over MPP: src/mpp-pay.cjs
   const server = app.listen(0);
   await fetch(`http://127.0.0.1:${server.address().port}/v1/check`, { method: "POST", headers: { "content-type": "application/json", "payment-signature": b64({ x402Version: 2 }) }, body: "{}" });
+  await fetch(`http://127.0.0.1:${server.address().port}/v1/check/explain`, { method: "POST", headers: { "content-type": "application/json", authorization: "Payment eyJ4IjoxfQ" }, body: "{}" });
   await new Promise((r) => setTimeout(r, 30));
   await usageLog.flush();
   server.close();
-  const event = JSON.parse(written[0].trim());
+  const [event, used] = written[0].trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual([event.status, event.payment_failed, event.reason], [402, true, "invalid_exact_evm_payload_signature"]);
+  assert.deepEqual([used.status, used.quote, used.payment_failed, used.protocol, used.reason], [409, undefined, true, "mpp", "payment_already_used"]);
 });
 
 test("visitor code: stable per IP and secret, different per secret, none without one", async () => {

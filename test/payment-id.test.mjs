@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { AsyncResource } from "node:async_hooks";
 import express from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { createPaymentWrapper } from "@x402/mcp";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactEvmScheme as ExactEvmClient } from "@x402/evm/exact/client";
 import { x402Client } from "@x402/core/client";
@@ -42,12 +43,13 @@ const shared = (now = Date.now) => {
     del: async (k) => { kept.delete(k); },
   };
 };
+const clocks = new Map(); // address of a service with a clock of its own -> that clock
 async function boot({ settleOk = () => true, onVerify = async () => null, onSettle = async () => {}, rail = chain(), store = null, service = "", hook = true, onLanded = null, onUnpaid = null, reason = "insufficient_funds", onServe = async () => {}, shareAgainMs, lookMs, settleMs, awayMs, log = { warn() {}, error() {} }, ...more } = {}) {
   let settled = 0, served = 0;
   const facilitator = {
     getSupported: async () => ({ kinds: [{ x402Version: 2, scheme: "exact", network: BASE }], extensions: [], signers: {} }),
     verify: async (payload) => (await onVerify(payload)) ?? { isValid: true, payer: payload.payload.authorization.from },
-    settle: async (payload) => (await onSettle(payload), settleOk(payload) ? (settled++, { success: true, transaction: `0x${String(settled).padStart(64, "0")}`, network: BASE, payer: payload.payload.authorization.from }) : { success: false, errorReason: reason, transaction: "", network: BASE }),
+    settle: async (payload) => (await onSettle(payload), settleOk(payload) ? (settled++, { success: true, transaction: `0x${String(settled).padStart(64, "0")}`, network: BASE, payer: payload.payload.authorization.from }) : { success: false, errorReason: typeof reason === "function" ? reason() : reason, transaction: "", network: BASE }),
   };
   const server = new x402ResourceServer(facilitator).register(BASE, new ExactEvmScheme());
   const retry = createPaymentRetry({ rail, store, service, onLanded, onUnpaid, shareAgainMs, lookMs, settleMs, awayMs, log, ...more });
@@ -58,14 +60,19 @@ async function boot({ settleOk = () => true, onVerify = async () => null, onSett
   app.get("/free", (req, res) => res.json({ free: true }));
   app.get("/signal/:pair", async (req, res) => { if (await onServe() === "fail" || req.params.pair === "FAIL") return res.status(502).json({ error: "no" }); served++; if (req.params.pair === "WORK") res.locals.afterPaid = { order: served }; res.json({ pair: req.params.pair, n: served }); });
   const http = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
-  return { base: `http://127.0.0.1:${http.address().port}`, close: () => http.close(), counts: () => ({ settled, served }), retry, rail, server };
+  const base = `http://127.0.0.1:${http.address().port}`;
+  if (more.now) clocks.set(base, more.now);
+  return { base, close: () => http.close(), counts: () => ({ settled, served }), retry, rail, server };
 }
 
-// A signed payment for the 402 at url, with the given payment id (or none).
-async function pay(url, account, id) {
+// A signed payment for the 402 at url, with the given payment id (or none), good for five minutes by the service's clock, or until
+// validBefore (seconds): nobody checks the signature here.
+async function pay(url, account, id, validBefore) {
   const challenge = JSON.parse(Buffer.from((await fetch(url)).headers.get("payment-required"), "base64").toString());
   const client = new x402Client().register(BASE, new ExactEvmClient(account));
   const payload = await client.createPaymentPayload(challenge);
+  const clock = clocks.get(new URL(url).origin);
+  if (validBefore ?? clock) payload.payload.authorization.validBefore = String(validBefore ?? Math.floor(clock() / 1000) + 300);
   if (id) appendPaymentIdentifierToExtensions(payload.extensions, id);
   return Buffer.from(JSON.stringify(payload)).toString("base64");
 }
@@ -446,12 +453,403 @@ test("a facilitator that refuses a payment because another request sent it a mom
         const old = await fetch(there, { headers: { "x-payment": header } });
         assert.deepEqual([old.status, (await old.json()).code], [409, "payment_already_used"], "in the older header");
       }
-      // Used, but not for anything this service knows of: the facilitator's own word, and the buyer may sign a new one.
-      const other = await get(there, await pay(url, privateKeyToAccount(generatePrivateKey()), id));
-      assert.deepEqual([other.status, JSON.parse(Buffer.from(other.headers.get("payment-required"), "base64").toString()).error], [402, reason], where);
+      // Used, but not for anything this service knows of: only the facilitator says so.
+      const other = await get(there, await pay(url, privateKeyToAccount(generatePrivateKey()), id)), { code, reason: which } = await other.json();
+      assert.deepEqual([other.status, code, which, other.headers.get("payment-required")], [409, "payment_already_used", "used_on_chain", null], where);
       assert.deepEqual(s.counts().settled, 1);
     } finally { go(); s.close(); if (t !== s) t.close(); }
   }
+});
+
+// The header, and `retention` in a refusal.
+const KEPT = "used-payment=604800, payment-id=604800, answer=86400";
+const RETENTION = { used_payment_seconds: 604_800, payment_id_seconds: 604_800, answer_seconds: 86_400 };
+// Without an id: an answer isn't kept for it.
+const KEPT_LESS = "used-payment=604800, payment-id=0, answer=0";
+const NO_ID = { used_payment_seconds: 604_800, payment_id_seconds: 0, answer_seconds: 0 };
+
+test("how long used payments, ids and answers are remembered goes along with every answer to a payment, and with each refusal", async () => {
+  let fail = false;
+  const s = await boot({ settleOk: () => !fail });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, buyer = privateKeyToAccount(generatePrivateKey()), id = "pay_0123456789abcdef";
+    const header = await pay(url, buyer, id), other = await pay(url, buyer);
+    const heard = async (at, sent) => { const res = await get(at, sent), body = await res.json(); return [res.status, res.headers.get("x-payment-retention"), body.code, body.retention]; };
+    assert.equal((await fetch(url)).headers.get("x-payment-retention"), null, "nothing was paid");
+    assert.deepEqual(await heard(url, header), [200, KEPT, undefined, undefined]);
+    assert.deepEqual(await heard(url, header), [200, KEPT, undefined, undefined], "the kept answer");
+    assert.deepEqual(await heard(`${s.base}/signal/ETH-USDT`, header), [409, KEPT, "request_mismatch", RETENTION]);
+    assert.deepEqual(await heard(url, other), [200, KEPT_LESS, undefined, undefined], "without an id");
+    assert.deepEqual(await heard(url, other), [409, KEPT_LESS, "payment_already_used", NO_ID]);
+    fail = true;
+    assert.deepEqual(await heard(url, await pay(url, buyer)), [402, KEPT_LESS, undefined, undefined]);
+    assert.equal((await get(`${s.base}/free`, "x")).headers.get("x-payment-retention"), null, "a header that is no payment");
+  } finally { s.close(); }
+  assert.deepEqual(createUsedIds({ holdMs: 90_000 }).retention(5000), { used_payment_seconds: 90, payment_id_seconds: 90, answer_seconds: 5 }, "as it is set");
+});
+
+test("a payment that ran out longer ago than used ones are remembered: refused as that, whether it was used or not, and never as used", async () => {
+  const day = 86_400_000, from = 1_800_000_000_000, end = from + 300_000;
+  let clock = from;
+  const store = shared(() => clock), start = () => boot({ store, now: () => clock });
+  const s = await start();
+  const url = `${s.base}/signal/BTC-USDT`, someone = () => privateKeyToAccount(generatePrivateKey());
+  const heard = async (at, header) => { const res = await get(`${at.base}/signal/BTC-USDT`, header), { code, reason } = await res.json(); return [res.status, code, reason, res.headers.get("payment-required")]; };
+  const used = [409, "payment_already_used", undefined, null], forgotten = [409, "payment_unknown", "retention_expired", null], bought = [200, undefined, undefined, null];
+  const [early, late, fresh, old] = await Promise.all([null, "pay_0123456789abcdef", null, "pay_fedcba9876543210"].map((id) => pay(url, someone(), id)));
+  let two = null;
+  try {
+    assert.deepEqual(await heard(s, early), bought);
+    clock = end + day; // a facilitator that still takes it
+    assert.deepEqual(await heard(s, late), bought);
+    clock = end + 7 * day - 1;
+    two = await start();
+    for (const at of [s, two]) assert.deepEqual(await heard(at, early), used, "used, and still remembered");
+    assert.deepEqual(await heard(two, fresh), bought, "not used: that is still known, so the facilitator says what it is worth");
+    clock = end + 7 * day;
+    const { settled, served } = two.counts();
+    for (const at of [s, two]) {
+      assert.deepEqual(await heard(at, early), forgotten, "nobody can say any more that it was used");
+      assert.deepEqual(await heard(at, old), forgotten, "nor that it wasn't");
+    }
+    assert.deepEqual(await heard(two, fresh), used, "what is known goes first");
+    assert.deepEqual(two.counts(), { settled, served }, "nothing was sent or worked for");
+    const res = await get(url, early), { error } = await res.json();
+    assert.match(error, /can't tell any more whether this one paid for an answer/);
+    assert.doesNotMatch(error, /already used/);
+    assert.equal(res.headers.get("retry-after"), null, "asking again changes nothing");
+  } finally { s.close(); two?.close(); }
+});
+
+test("a payment that never had an end in x402's time is the facilitator's to refuse", async () => {
+  const s = await boot({ store: shared(), onVerify: async () => ({ isValid: false, invalidReason: "invalid_exact_evm_payload_authorization_valid_before" }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    for (const end of [0, 1, 1_700_000_000, "soon", 10 ** 13]) for (const id of [null, "pay_0123456789abcdef"]) {
+      const no = await get(url, await pay(url, privateKeyToAccount(generatePrivateKey()), id, end));
+      assert.equal(no.status, 402, `${end}`);
+      assert.ok(no.headers.get("payment-required"), "it may sign a new one");
+    }
+  } finally { s.close(); }
+});
+
+test("a facilitator that says that the chain has this payment already: a 409 with that reason, and no new payment asked for", async () => {
+  for (const reason of ["invalid_exact_evm_nonce_already_used", "invalid_exact_near_payload_delegate_action_nonce_already_used", "permit2_invalid_nonce", "invalid_exact_evm_payload_authorization_nonce_used"]) for (const at of ["verify", "settle"]) for (const id of [null, "pay_0123456789abcdef"]) {
+    const s = await boot({ reason, settleOk: () => at === "verify", onVerify: async () => (at === "verify" ? { isValid: false, invalidReason: reason } : null) });
+    try {
+      const url = `${s.base}/signal/BTC-USDT`, no = await get(url, await pay(url, privateKeyToAccount(generatePrivateKey()), id)), body = await no.json();
+      assert.deepEqual([no.status, body.code, body.reason, no.headers.get("payment-required"), no.headers.get("retry-after"), body.retention], [409, "payment_already_used", "used_on_chain", null, null, id ? RETENTION : NO_ID], `${reason} ${at}`);
+      assert.match(body.error, at === "settle" ? /Settling this payment for this request failed/ : /It was not sent again/);
+      assert.equal(s.counts().settled, 0);
+    } finally { s.close(); }
+  }
+  for (const reason of ["insufficient_funds", "invalid_exact_evm_nonce_unused", "nonce_already_used_up", ""]) {
+    const s = await boot({ onVerify: async () => ({ isValid: false, invalidReason: reason }) });
+    try { assert.equal((await get(`${s.base}/signal/BTC-USDT`, await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey())))).status, 402, reason); } finally { s.close(); }
+  }
+});
+
+test("a facilitator that is settling this payment already, or did so a moment ago: nobody can say how that ended, so no new payment asked for", async () => {
+  let refuses = null;
+  for (const reason of ["duplicate_settlement", "already_settling"]) for (const id of [null, "pay_0123456789abcdef"]) {
+    const s = await boot({ reason, settleOk: () => false, onVerify: async () => refuses && { isValid: false, invalidReason: refuses } });
+    try {
+      const url = `${s.base}/signal/BTC-USDT`, no = await get(url, await pay(url, privateKeyToAccount(generatePrivateKey()), id)), body = await no.json();
+      assert.deepEqual([no.status, body.code, body.reason, no.headers.get("payment-required")], [409, "payment_unknown", "settlement_unclear", null], reason);
+      if (id) continue;
+      const header = await pay(url, privateKeyToAccount(generatePrivateKey()));
+      assert.equal((await get(url, header)).status, 409);
+      refuses = "insufficient_funds";
+      assert.equal((await get(url, header)).status, 409, "that is remembered as well");
+      refuses = null;
+    } finally { s.close(); }
+  }
+});
+
+test("a payment that was sent, and nobody said how that ended: when it is refused later, that is no reason to sign a new one", async () => {
+  const from = 1_800_000_000_000, day = 86_400_000;
+  let clock = from, refuses = null, settles = false, reason = "invalid_exact_evm_transaction_failed", settling = async () => {};
+  const store = shared(() => clock);
+  const start = (how) => boot({ store, now: () => clock, onVerify: async () => refuses && { isValid: false, invalidReason: refuses }, onSettle: () => settling(), settleOk: () => settles, reason: () => reason, ...how });
+  const s = await start(), t = await start();
+  const heard = async (at, header) => { const res = await get(`${at.base}/signal/BTC-USDT`, header), body = await res.json(); return [res.status, body.code, body.reason, Boolean(res.headers.get("payment-required"))]; };
+  const buy = (id, end) => pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), id, end);
+  const lost = [402, undefined, undefined, false], unclear = [409, "payment_unknown", "settlement_unclear", false], asked = [402, undefined, undefined, true];
+  // How a facilitator refuses one that went through: it ran out, or the money is gone, or it can't be simulated any more.
+  const late = ["invalid_exact_evm_payload_authorization_valid_before", "insufficient_funds", "invalid_exact_svm_transaction_simulation_failed"];
+  try {
+    const one = await buy(), thrown = await buy(), clear = await buy(), unsent = await buy(), long = await buy(null, from / 1000 + 30 * 86_400);
+    for (const header of [one, long]) assert.deepEqual(await heard(s, header), lost, "x402's own 402, with nothing to sign in it");
+    settling = async () => { throw new Error("timed out"); };
+    assert.equal((await heard(s, thrown))[3], false);
+    settling = async () => {}; reason = "insufficient_funds";
+    assert.deepEqual(await heard(s, clear), lost);
+    for (refuses of late) for (const at of [s, t]) {
+      for (const header of [one, thrown]) assert.deepEqual(await heard(at, header), unclear, `${refuses}, here and at another service`);
+      for (const header of [clear, unsent]) assert.deepEqual(await heard(at, header), asked, "a clear no, or never sent");
+    }
+    refuses = "invalid_exact_evm_nonce_already_used";
+    assert.deepEqual(await heard(t, one), [409, "payment_already_used", "used_on_chain", false], "that says more");
+    const mcp = await t.retry.refusalOf(JSON.parse(Buffer.from(one, "base64").toString()), { why: "insufficient_funds" });
+    assert.deepEqual([mcp.says.code, mcp.says.reason], ["payment_unknown", "settlement_unclear"], "and over MCP and MPP");
+    const unread = await t.retry.refusalOf({ payload: {} }, { why: "settlement_pending", sent: true });
+    assert.equal(unread.says.reason, "settlement_unclear", "also of one that can't be told from another");
+
+    // Until a week after it ran out; then nobody can tell anything about it.
+    refuses = late[0];
+    clock = from + 300_000 + 7 * day - 1;
+    for (const at of [s, t]) assert.deepEqual([await heard(at, one), await heard(at, long)], [unclear, unclear]);
+    clock += 1;
+    for (const at of [s, t]) assert.deepEqual([await heard(at, one), await heard(at, long)], [[409, "payment_unknown", "retention_expired", false], unclear]);
+    clock = from + 37 * day - 1;
+    assert.deepEqual(await heard(t, long), unclear);
+
+    // It may be sent again, and then it buys.
+    refuses = null; settles = false; reason = "settlement_pending";
+    const again = await buy();
+    assert.deepEqual(await heard(s, again), lost);
+    settles = true;
+    assert.deepEqual(await heard(t, again), [200, undefined, undefined, false]);
+    assert.deepEqual(await heard(s, again), [409, "payment_already_used", undefined, false]);
+  } finally { s.close(); t.close(); }
+});
+
+test("a payment that landed without a word, and that the chain has when it is sent again: refused in other words later, still no new one", async () => {
+  let refuses = null;
+  const store = shared(), start = () => boot({ store, reason: "invalid_exact_evm_nonce_already_used", settleOk: () => false, onVerify: async () => refuses && { isValid: false, invalidReason: refuses } });
+  const s = await start(), t = await start();
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey())), over = JSON.parse(Buffer.from(await pay(url, privateKeyToAccount(generatePrivateKey())), "base64").toString());
+    const first = await get(url, header);
+    assert.deepEqual([first.status, (await first.json()).reason], [409, "used_on_chain"]);
+    await (await s.retry.noteSent(over, over.accepted)).done(false, "invalid_exact_evm_nonce_already_used");
+    refuses = "invalid_exact_evm_payload_authorization_valid_before";
+    for (const at of [s, t]) {
+      const no = await get(`${at.base}/signal/BTC-USDT`, header);
+      assert.deepEqual([no.status, (await no.json()).reason, no.headers.get("payment-required")], [409, "settlement_unclear", null]);
+      assert.equal((await at.retry.refusalOf(over, { why: refuses })).says.reason, "settlement_unclear", "and over MPP");
+    }
+  } finally { s.close(); t.close(); }
+});
+
+test("that nobody knows how a payment ended is written down before another request can have it, and read after who has it", { timeout: 20_000 }, async () => {
+  const inner = shared(), told = [];
+  let look = null, looked = null, hangs = false, asksHang = false;
+  const store = {
+    ...inner,
+    put: async (name, ...rest) => {
+      if (hangs) return new Promise(() => {});
+      if (name.startsWith("unsure-payment")) { await new Promise((r) => setTimeout(r, 50)); told.push("written down"); }
+      return inner.put(name, ...rest);
+    },
+    replace: async (name, is, next) => { if (!next && name.startsWith("payment-lock")) told.push("let go"); return inner.replace(name, is, next); },
+    get: async (name) => { if (asksHang && name.startsWith("unsure-payment")) return new Promise(() => {}); if (look && name.startsWith("payment-lock")) { looked(); await look; } return inner.get(name); },
+  };
+  const start = () => boot({ store, lookMs: 400, settleOk: () => false, reason: "settlement_pending" });
+  const s = await start(), t = await start();
+  const alive = setInterval(() => {}, 1000);
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, sign = async () => JSON.parse(Buffer.from(await pay(url, privateKeyToAccount(generatePrivateKey())), "base64").toString());
+    const gone = async () => { for (let i = 0; i < 200 && !told.includes("let go"); i++) await new Promise((r) => setTimeout(r, 10)); return told.splice(0); };
+    assert.equal((await get(url, Buffer.from(JSON.stringify(await sign())).toString("base64"))).status, 402);
+    assert.deepEqual(await gone(), ["written down", "let go"], "over x402");
+    const over = await sign(), hold = await s.retry.noteSent(over, over.accepted);
+    // Another service asks who has it, and hears that only when this one is done with it.
+    let go;
+    const asked = new Promise((r) => { looked = r; });
+    look = new Promise((r) => { go = r; });
+    const no = t.retry.refusalOf(over, { why: "insufficient_funds" });
+    await asked;
+    await hold.done(false, "settlement_pending");
+    assert.deepEqual(await gone(), ["written down", "let go"], "over MPP");
+    go(); look = null;
+    assert.equal((await no)?.says.reason, "settlement_unclear");
+    // A store that hangs holds nobody up for long.
+    const last = await sign(), other = await s.retry.noteSent(last, last.accepted), from = Date.now();
+    hangs = true;
+    await other.done(false, "settlement_pending");
+    assert.ok(Date.now() - from < 5000);
+    asksHang = true;
+    assert.equal((await s.retry.refusalOf(last, { why: "insufficient_funds" })).says.reason, "settlement_unclear", "its own memory says so");
+  } finally { clearInterval(alive); s.close(); t.close(); }
+});
+
+test("a payment that says another network than the one it is sent on: an unknown end is remembered of the one it is sent on", async () => {
+  const s = await boot({});
+  try {
+    const paid = JSON.parse(Buffer.from(await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey())), "base64").toString()), { accepted } = paid;
+    const odd = { ...paid, accepted: { ...accepted, network: "eip155:137" } };
+    await (await s.retry.noteSent(odd, accepted)).done(false, "settlement_pending");
+    assert.equal((await s.retry.refusalOf(paid, { why: "insufficient_funds" }))?.says.reason, "settlement_unclear");
+  } finally { s.close(); }
+});
+
+test("the same with a payment id: what the chain says goes first, and one that it says never landed is no reason to keep a buyer from a new one", async () => {
+  let clock = Date.now(), refuses = null, reason = "settlement_pending";
+  const store = shared(() => clock), id = "pay_0123456789abcdef";
+  const start = () => boot({ store, now: () => clock, onVerify: async () => refuses && { isValid: false, invalidReason: refuses }, settleOk: () => false, reason: () => reason });
+  const s = await start(), t = await start();
+  const heard = async (at, header) => { const res = await get(`${at.base}/signal/BTC-USDT`, header), body = await res.json(); return [res.status, body.code, body.reason, Boolean(res.headers.get("payment-required"))]; };
+  try {
+    const header = await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), id);
+    assert.deepEqual(await heard(s, header), [402, undefined, undefined, false]);
+    refuses = "invalid_exact_evm_payload_authorization_valid_before";
+    for (const x of [s, t]) x.rail.says = { state: "open", until: Math.floor(clock / 1000) + 200, check: checked("unused", "held", 0) };
+    assert.deepEqual(await heard(t, header), [409, "payment_open", "still_valid", false]);
+    // The id is let go after a week, and nobody ever knew: then still no new one.
+    const { restart } = { restart: clock };
+    clock += 7 * 86_400_000;
+    assert.deepEqual(await heard(t, header), [409, "payment_unknown", "settlement_unclear", false]);
+    clock = restart;
+    t.retry.forgetLooks(); s.retry.forgetLooks();
+    for (const x of [s, t]) x.rail.says = { state: "never", check: checked("expired", "free", 70) };
+    assert.deepEqual(await heard(s, header), [402, undefined, undefined, true], "it never landed and can't any more");
+    refuses = "insufficient_funds";
+    const bare = JSON.parse(Buffer.from(header, "base64").toString());
+    delete bare.extensions["payment-identifier"];
+    const without = Buffer.from(JSON.stringify(bare)).toString("base64");
+    for (const at of [s, t]) assert.deepEqual(await heard(at, without), [402, undefined, undefined, true], "also without the id, and at another service");
+
+    // The other service sent it as well, before the chain was asked: what the chain said to this one goes for both.
+    refuses = null;
+    const two = await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), "pay_fedcba9876543210"), sent = JSON.parse(Buffer.from(two, "base64").toString());
+    assert.deepEqual(await heard(s, two), [402, undefined, undefined, false]);
+    await (await t.retry.noteSent(sent, sent.accepted)).done(false, "settlement_pending");
+    refuses = "insufficient_funds";
+    assert.equal((await t.retry.refusalOf(sent, { why: refuses })).says.reason, "settlement_unclear");
+    assert.deepEqual(await heard(s, two), [402, undefined, undefined, true], "it never landed and can't any more");
+    for (let i = 0; i < 200 && (await t.retry.refusalOf(sent, { why: refuses })); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(await t.retry.refusalOf(sent, { why: refuses }), null);
+  } finally { s.close(); t.close(); }
+});
+
+test("a payment that was sent twice, and nobody said how that ended: the second time counts as well", async () => {
+  const day = 86_400_000, inner = shared(() => clock);
+  let clock = Date.now(), down = true;
+  const names = (name) => name.startsWith("unsure-payment");
+  const store = { ...inner, put: async (name, ...rest) => { if (down && names(name)) throw new Error("down"); return inner.put(name, ...rest); } };
+  const start = () => boot({ store, now: () => clock, shareAgainMs: [] });
+  const s = await start(), t = await start();
+  try {
+    const paid = JSON.parse(Buffer.from(await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey())), "base64").toString());
+    const send = async () => (await s.retry.noteSent(paid, paid.accepted)).done(false, "settlement_pending");
+    const says = async (at) => (await at.retry.refusalOf(paid, { why: "insufficient_funds" }))?.says.reason;
+    await send();
+    assert.deepEqual([await says(s), await says(t)], ["settlement_unclear", undefined], "the store was away");
+    down = false;
+    await send();
+    assert.equal(await says(t), "settlement_unclear", "written down now");
+    // One that doesn't say when it runs out is known for a week after the last time.
+    delete paid.payload.authorization.validBefore;
+    await send();
+    clock += 6 * day;
+    await send();
+    clock += 2 * day;
+    for (const at of [s, t]) assert.equal(await says(at), "settlement_unclear");
+  } finally { s.close(); t.close(); }
+});
+
+test("a store that doesn't take that a payment has an unknown end is told again later; one that is away leaves it to this process", async () => {
+  const inner = shared();
+  let down = true;
+  const names = (name) => name.startsWith("unsure-payment");
+  const store = { ...inner, put: async (name, ...rest) => { if (down && names(name)) throw new Error("down"); return inner.put(name, ...rest); }, get: async (name) => { if (down && names(name)) throw new Error("down"); return inner.get(name); } };
+  let refuses = null;
+  const start = () => boot({ store, shareAgainMs: [20, 20, 20], settleOk: () => false, reason: "settlement_pending", onVerify: async () => refuses && { isValid: false, invalidReason: refuses } });
+  const s = await start(), t = await start();
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey()));
+    assert.equal((await get(url, header)).status, 402);
+    refuses = "insufficient_funds";
+    assert.deepEqual([(await get(url, header)).status, (await get(`${t.base}/signal/BTC-USDT`, header)).status], [409, 402]);
+    down = false;
+    for (let i = 0; i < 200 && ![...inner.kept.keys()].some(names); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await get(`${t.base}/signal/BTC-USDT`, header)).status, 409);
+  } finally { s.close(); t.close(); }
+});
+
+test("a paid MCP tool: a payment that may have paid already gets the reason as a code, how long that is remembered, and nothing new to sign", async () => {
+  const from = 1_800_000_000_000, day = 86_400_000, retention = { ...RETENTION, payment_id_seconds: 0, answer_seconds: 0 };
+  let clock = from, refuses = null, settling = async () => {}, settles = true, reason = "insufficient_funds";
+  const store = shared(() => clock), told = [];
+  const start = () => boot({ store, now: () => clock, onVerify: async () => refuses && { isValid: false, invalidReason: refuses }, onSettle: (p) => settling(p), settleOk: () => settles, reason: () => reason });
+  const s = await start(), t = await start();
+  const accepts = await s.server.buildPaymentRequirements({ scheme: "exact", price: "$0.01", network: BASE, payTo: PAY_TO });
+  const tool = (x) => {
+    const run = createPaymentWrapper(x.server, { accepts, resource: { url: "mcp://tool/signal", description: "test" } })(async () => { told.push(1); return { content: [{ type: "text", text: "the answer" }] }; });
+    return (payment) => x.retry.overMcp(payment, () => run({}, payment ? { _meta: { "x402/payment": payment } } : {}));
+  };
+  const [one, two] = [tool(s), tool(t)];
+  const asked = await one(undefined);
+  assert.deepEqual([asked.isError, asked.structuredContent.accepts, "retention" in asked.structuredContent], [true, accepts, false], "without a payment: what it costs");
+  const sign = async (end = clock / 1000 + 300) => {
+    const payment = await new x402Client().register(BASE, new ExactEvmClient(privateKeyToAccount(generatePrivateKey()))).createPaymentPayload(asked.structuredContent);
+    payment.payload.authorization.validBefore = String(end);
+    return payment;
+  };
+  // What it says, after what goes with every such refusal.
+  const says = (out) => {
+    const { error, retention: kept, ...rest } = out.structuredContent;
+    assert.equal(out.isError, true);
+    assert.deepEqual([kept, JSON.parse(out.content[0].text)], [retention, out.structuredContent], "the same as text, for a client that reads that");
+    assert.ok(!("accepts" in rest));
+    return [error, rest];
+  };
+  try {
+    const paid = await sign();
+    assert.equal((await one(paid)).content[0].text, "the answer");
+    for (const call of [one, two]) {
+      const [error, rest] = says(await call(paid));
+      assert.deepEqual(rest, { code: "payment_already_used" });
+      assert.match(error, /an answer of this route isn't kept/);
+    }
+
+    let go, busy;
+    const held = new Promise((r) => { go = r; }), began = new Promise((r) => { busy = r; });
+    settling = async () => { busy(); await held; };
+    const slow = await sign(), first = one(slow);
+    await began;
+    assert.deepEqual(says(await two(slow))[1], { code: "payment_in_use", retry_after: 10 });
+    go();
+    assert.equal((await first).content[0].text, "the answer");
+
+    settling = async () => { throw new Error("timed out"); };
+    const lost = await sign(), unclear = { code: "payment_unknown", reason: "settlement_unclear" };
+    const [error, rest] = says(await one(lost));
+    assert.deepEqual(rest, unclear);
+    assert.match(error, /it isn't known whether it went through/);
+    settling = async () => {}; settles = false;
+    for (reason of ["", "duplicate_settlement", "already_settling", "invalid_exact_evm_failed_to_get_receipt", "invalid_exact_evm_transfer_event_mismatch", "invalid_exact_evm_failed_to_execute_transfer", "settle_exact_svm_block_height_exceeded", "smart_wallet_deployment_failed", "unexpected_settle_error", "invalid_exact_evm_transaction_failed", "invalid_exact_svm_transaction_failed", "transaction_failed", "settlement_failed", "invalid_exact_avm_confirmation_failed", "settle_exact_stellar_transaction_submission_retryable", "post_settlement_transfer_not_confirmed", "unknown_settlement_error", "transaction_failed: Connection closed", "transaction_failed: tesSUCCESS", "transaction_failed: tefPAST_SEQ", "transaction_failed: Transaction failed, temBAD_AMOUNT: Malformed: Bad amount.", "transaction_failed: The latest ledger sequence 12 is greater than the transaction's LastLedgerSequence (11). Preliminary result: tefMAX_LEDGER"]) assert.deepEqual(says(await one(await sign()))[1], unclear, reason);
+    reason = "invalid_exact_evm_nonce_already_used";
+    assert.deepEqual(says(await one(await sign()))[1], { code: "payment_already_used", reason: "used_on_chain" });
+    refuses = reason;
+    assert.deepEqual(says(await one(await sign()))[1], { code: "payment_already_used", reason: "used_on_chain" });
+
+    // Refused for good: the buyer may sign a new one, and hears why.
+    refuses = null;
+    for (reason of ["transaction_failed: tecPATH_DRY", "invalid_exact_svm_payload_unknown_instruction", "invalid_exact_evm_network_mismatch", "invalid_exact_evm_transaction_simulation_failed", "settle_exact_failed_onchain", "insufficient_funds"]) {
+      const failed = await one(await sign());
+      assert.deepEqual([failed.isError, failed.structuredContent.accepts, failed.structuredContent.error, failed.structuredContent.code], [true, accepts, `Payment settlement failed: ${reason}`, undefined]);
+      assert.deepEqual(JSON.parse(failed.content[0].text), failed.structuredContent);
+    }
+    settling = async () => { throw Object.assign(new Error("no"), { errorReason: "insufficient_funds" }); };
+    const thrown = await one(await sign());
+    assert.deepEqual([thrown.structuredContent.accepts, thrown.structuredContent.error], [accepts, "Payment settlement failed: insufficient_funds"], "also when the facilitator's no was thrown, which the library loses");
+    settling = async () => {};
+    refuses = "insufficient_funds";
+    const no = await one(await sign());
+    assert.deepEqual([no.isError, no.structuredContent.accepts, no.structuredContent.error], [true, accepts, "insufficient_funds"]);
+    refuses = null; settles = true;
+    const odd = await sign();
+    odd.payload.authorization.nonce = "0x1";
+    const unread = (await one(odd)).structuredContent;
+    assert.deepEqual([unread.accepts, unread.error], [accepts, "Payment settlement failed: invalid_payload"]);
+
+    const times = told.length;
+    clock = from + 300_000 + 7 * day;
+    for (const call of [one, two]) for (const payment of [paid, await sign(from / 1000 + 300)]) assert.deepEqual(says(await call(payment))[1], { code: "payment_unknown", reason: "retention_expired" });
+    assert.equal(told.length, times, "before any work");
+  } finally { s.close(); t.close(); }
 });
 
 test("a used payment on a route that costs nothing changes nothing there, and one that can't be read gets its 402", async () => {
@@ -509,6 +907,28 @@ test("a payment that gave its answer on the chain's word is known as used too, a
       assert.deepEqual([no.status, (await no.json()).code, x.counts()], [409, "payment_already_used", { settled: 0, served }], "before any work");
     }
   } finally { s.close(); t.close(); }
+});
+
+test("the same for a payment that can be sent for some days: known as used until a week after its end", async () => {
+  const day = 86_400_000, from = 1_800_000_000_000;
+  let clock = from;
+  const now = () => clock, store = shared(now), rail = chain();
+  const s = await boot({ store, rail, now, onSettle: async () => { throw new Error("timed out"); } });
+  let later = null;
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef", (from + 3 * day) / 1000);
+    assert.equal((await get(url, header)).status, 402);
+    rail.says = { state: "landed", tx: "0xabc" };
+    s.retry.forgetLooks();
+    assert.equal((await get(url, header)).status, 200);
+    clock = from + 10 * day - 1;
+    later = await boot({ store, now });
+    const p = JSON.parse(Buffer.from(header, "base64").toString());
+    delete p.extensions["payment-identifier"].info.id;
+    const no = await get(`${later.base}/signal/ETH-USDT`, Buffer.from(JSON.stringify(p)).toString("base64"));
+    assert.deepEqual([no.status, (await no.json()).code, later.counts()], [409, "payment_already_used", { settled: 0, served: 0 }]);
+  } finally { s.close(); later?.close(); }
 });
 
 test("a payment known as used stays so when the store goes away right after", async () => {
@@ -669,7 +1089,7 @@ test("a payment that went out next to this service, or that the facilitator call
       const buyer = privateKeyToAccount(generatePrivateKey());
       const header = await pay(url, buyer, "pay_0123456789abcdef");
       const { payload, accepted } = JSON.parse(Buffer.from(header, "base64").toString());
-      assert.equal((await get(url, header)).status, 402);
+      assert.equal((await get(url, header)).status, how.endsWith("nonce_already_used") ? 409 : 402);
       if (how === "mpp") s.retry.noteSent({ payload }, accepted);
       t.rail.says = { state: "landed", tx };
       const again = await get(`${t.base}/signal/BTC-USDT`, header);

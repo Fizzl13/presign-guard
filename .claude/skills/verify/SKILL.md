@@ -55,7 +55,8 @@ node ../x402-doctor/.claude/skills/verify/scripts/copies.mjs . -     # says "sam
 Its `verify` skill has the checks for that code (random buyers, a chain that takes back blocks, taking pieces out). Two of
 them also run on the copy: `race.mjs` and `reorg.mjs` with `src` as the first argument. What Presign Guard itself does around
 it is in `test/payment-id-server.test.mjs` and `test/credit-packs-server.test.mjs`. The same lock in `src/mpp-pay.cjs` (the
-Doctor's `lib/mpp-pay.js` with XRPL added) is brought over by hand; its tests are `mpp-pay` and `mpp-tempo-pull`.
+Doctor's `lib/mpp-pay.js` with XRPL added) is brought over by hand; its tests are `mpp-pay`,
+`mpp-pay-evm-tempo` (Ichimoku Signal's set for the same file) and `mpp-tempo-pull`.
 
 **Pages**: `node ../x402-doctor/.claude/skills/verify/scripts/pages.mjs /tmp/pages http://127.0.0.1:4493/` makes pictures on a
 laptop and a phone and reports errors, sideways scrolling and missing files. Look at the pictures as well. A new or changed

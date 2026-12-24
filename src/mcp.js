@@ -464,7 +464,7 @@ function paidWrapperFactory({ resourceServer, network, payTo, solana, xrpl, algo
 
 // free: only the free tools, for directories whose clients don't pay (POST /mcp/free, e.g. Claude's connectors
 // directory): no paid tool, no feedback tool, and descriptions and answers that don't point to paid tools.
-function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLIC_URL, feedback = null, caller = {}, free = false, vault = null, credits = null }) {
+function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLIC_URL, feedback = null, caller = {}, free = false, vault = null, credits = null, overMcp = (payment, call) => call() }) {
   const server = new McpServer({ name: "presign-guard", version: VERSION, title: "presign-guard", websiteUrl: "https://presign-guard.fizzl.eu", icons: [{ src: "https://presign-guard.fizzl.eu/media/icon.png", mimeType: "image/png", sizes: ["512x512"] }] });
   const limitReached = (paid) => toolError(free ? "Free limit reached for this hour. Try again later." : `Free limit reached (${FREE_CALLS_PER_HOUR}/hour). Use ${paid}.`);
 
@@ -608,7 +608,8 @@ function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLI
             return toolError(`could not check: ${err.message} (the credit was given back)`);
           }
         }
-        const out = await paid(async () => {
+        // A payment that may have paid already isn't answered with a new one to sign (src/payment-retry.js).
+        const out = await overMcp(offered, () => paid(async () => {
           try {
             const result = await tool.run(checked.request, args, ctx);
             // Signed like the HTTP answers (receipt.js): route "mcp <tool>", input = the tool arguments.
@@ -617,7 +618,7 @@ function buildServer({ paidWrappers, allowFree, signer = null, publicUrl = PUBLI
           } catch (err) {
             return toolError(`could not check: ${err.message}`); // not charged
           }
-        })(args, extra);
+        })(args, extra));
         // Credit back for a pass wallet, once the payment settled (src/fizzl-vault.js).
         const settled = out && !out.isError && out._meta && out._meta["x402/payment-response"];
         if (vault && settled && settled.success && settled.payer) vault.creditSettled({ payer: settled.payer, usd: paidUsdOf(offered), req: caller.req }).catch(() => {});
@@ -668,7 +669,7 @@ export async function serverCard(server) {
 }
 
 // Express router for POST /mcp (stateless: a server and transport per request).
-export function createMcpRouter({ resourceServer, network, payTo, solana = null, xrpl = null, algorand = null, stellar = null, xlayer = null, monad = null, extraEvm = [], signer = null, publicUrl = PUBLIC_URL, limiter = createRateLimiter(FREE_CALLS_PER_HOUR, 60 * 60 * 1000), shared = createRateLimiter(SHARED_FREE_CALLS_PER_HOUR, 60 * 60 * 1000), feedback = null, pass = null, vault = null, credits = null }) {
+export function createMcpRouter({ resourceServer, network, payTo, solana = null, xrpl = null, algorand = null, stellar = null, xlayer = null, monad = null, extraEvm = [], signer = null, publicUrl = PUBLIC_URL, limiter = createRateLimiter(FREE_CALLS_PER_HOUR, 60 * 60 * 1000), shared = createRateLimiter(SHARED_FREE_CALLS_PER_HOUR, 60 * 60 * 1000), feedback = null, pass = null, vault = null, credits = null, overMcp = (payment, call) => call() }) {
   const router = express.Router();
   const paidWrappers = Object.fromEntries(PAID_TOOLS.map((tool) => [tool.name, paidWrapperFactory({ resourceServer, network, payTo, solana, xrpl, algorand, stellar, xlayer, monad, extraEvm, tool })]));
   const allowFreeFor = (ip) => () => (isAnthropicIp(ip) ? shared("anthropic") : limiter(ip));
@@ -677,7 +678,7 @@ export function createMcpRouter({ resourceServer, network, payTo, solana = null,
   const handle = (free) => async (req, res) => {
     // A Fizzl Pass (X-Fizzl-Pass) counts per pass, with the tier's higher limit (src/fizzl-pass.js).
     const held = await limitKeyOf(pass, req);
-    const server = buildServer({ paidWrappers, allowFree: held.claims ? () => limiter(held.key, held.factor) : allowFreeFor(req.ip), signer, publicUrl, feedback, caller: { ip: req.ip, userAgent: req.headers["user-agent"], req }, free, vault, credits });
+    const server = buildServer({ paidWrappers, allowFree: held.claims ? () => limiter(held.key, held.factor) : allowFreeFor(req.ip), signer, publicUrl, feedback, caller: { ip: req.ip, userAgent: req.headers["user-agent"], req }, free, vault, credits, overMcp });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       transport.close();
