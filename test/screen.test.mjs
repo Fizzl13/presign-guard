@@ -175,8 +175,12 @@ test("refresh: a 304 keeps the list, a failed refresh keeps the last good list, 
   assert.equal((await screenOfac(TRON)).listed, true);
   assert.match(ofacStatus().lastError, /503/);
   resetOfac();
-  const tiny = await loadSdn({ fetchImpl: async () => new Response(SDN_XML.replace(/<sdnEntry>[\s\S]*?FILLER[\s\S]*?<\/sdnEntry>/g, "")) });
-  assert.equal(tiny, null, "fewer than 100 addresses is a broken file");
+  const cut = (keep) => { let n = 0; return SDN_XML.replace(/<sdnEntry>(?:(?!<\/sdnEntry>)[\s\S])*?FILLER(?:(?!<\/sdnEntry>)[\s\S])*<\/sdnEntry>/g, (e) => (n++ < keep ? e : "")); };
+  const load = (keep) => loadSdn({ fetchImpl: async () => new Response(cut(keep)) });
+  assert.equal(await load(92), null, "99 addresses is a broken file");
+  assert.equal((await load(93)).addresses, 100);
+  await load(0);
+  assert.equal(ofacStatus().addresses, 100, "a broken file doesn't replace the list that was there");
 });
 
 test("the open list (GET /v1/sanctions): every address with its entries, sorted; null before the first load", async () => {
@@ -212,6 +216,12 @@ test("a list without a successful check for days is marked stale", async () => {
   await loadSdn({ now: () => t });
   t += 4 * 86400 * 1000;
   assert.equal((await screenOfac(TRON, { now: () => t })).stale, true);
+  resetOfac();
+  const old = Date.now() - 4 * 86400 * 1000;
+  await loadSdn({ now: () => old });
+  treasuryDown = true;
+  const said = (await screenAddress(parseScreenRequest({ address: CLEAN_EVM }))).reasons.find((r) => r.code === "SANCTIONS_LIST_STALE");
+  assert.equal(said?.details?.checkedAt, new Date(old).toISOString(), "and the answer says since when");
 });
 
 test("route: 400 before the paywall for a bad address, the screen behind it", async () => {

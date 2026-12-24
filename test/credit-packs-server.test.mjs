@@ -34,7 +34,7 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
   const client = createClient({ url: `redis://127.0.0.1:${redisPort}` });
   client.on("error", () => {});
   await until(async () => { if (!client.isOpen) await client.connect(); return (await client.ping()) === "PONG"; });
-  const server = spawn(process.execPath, ["server.js"], { cwd: ROOT, stdio: "ignore", env: { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), PAY_TO: "0x2222222222222222222222222222222222222222", X402_NETWORK: "eip155:84532", FACILITATOR_URL: mockUrl, PASS_STATUS_URL: mockUrl, PASS_JWKS_URL: mockUrl, CREDITS_REDIS_URL: `redis://127.0.0.1:${redisPort}`, BACKGROUND_JOBS: "off", OFAC_SDN: "off", SIMULATION: "off", XRPL_PAY_TO: "off", PUBLIC_URL: `http://127.0.0.1:${port}` } });
+  const server = spawn(process.execPath, ["server.js"], { cwd: ROOT, stdio: "ignore", env: { PATH: process.env.PATH, HOME: process.env.HOME, PORT: String(port), PAY_TO: "0x2222222222222222222222222222222222222222", X402_NETWORK: "eip155:84532", FACILITATOR_URL: mockUrl, PASS_STATUS_URL: mockUrl, PASS_JWKS_URL: mockUrl, CREDITS_REDIS_URL: `redis://127.0.0.1:${redisPort}`, BACKGROUND_JOBS: "off", PHISHING_LIST: "off", OFAC_SDN: "off", SIMULATION: "off", XRPL_PAY_TO: "off", PUBLIC_URL: `http://127.0.0.1:${port}` } });
   try {
     const base = `http://127.0.0.1:${port}`;
     await until(async () => (await fetch(`${base}/v1/credits/100`)).status === 402);

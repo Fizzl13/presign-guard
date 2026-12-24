@@ -13,7 +13,7 @@ before changing or reviewing a check or payment code.
 Commands run from the root of the repository, with Node 24 (`node -v`), after `npm ci --ignore-scripts`.
 
 ```sh
-OFF="--import=$PWD/.claude/skills/verify/scripts/no-network.mjs"   # for NODE_OPTIONS: refuses every connection that leaves this machine
+OFF="--import=$PWD/.claude/skills/verify/scripts/no-network.mjs"   # for NODE_OPTIONS: Node can't connect to anything outside this machine
 ```
 
 ## Before the pull request
@@ -39,8 +39,9 @@ and in `src/coverage.js`.
 env -i PATH="$PATH" HOME="$HOME" PORT=4493 PAY_TO=0x000000000000000000000000000000000000dEaD BACKGROUND_JOBS=off NODE_OPTIONS="$OFF" node server.js
 ```
 
-It starts on the test network Base Sepolia. `/health` answers 200 and says which sources it can't reach; the home page shows;
-a paid route answers with an error instead of a 402, because no facilitator can be reached. Paid calls are for the tests,
+It starts on the test network Base Sepolia. `/health` answers 200 and says which lists and models it can't reach; the home page
+shows; a paid route answers with an error instead of a 402, because no facilitator can be reached. (`ok` is true all the same:
+it only means that the server runs.) Paid calls are for the tests,
 which bring a facilitator of their own. Stop the server by its process id.
 
 **The payment id** (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer-store.js`, with `test/payment-id.test.mjs`,
@@ -61,10 +62,11 @@ file address (`?v=N`) is not opened live before its deploy is done: a cache woul
 
 ## After the deploy
 
-A merge to `main` goes live on Render by itself in a few minutes. Then, without paying:
+A merge to `main` goes live on Render by itself in a few minutes. It is the new version only when `uptime_s` in `/health` is less
+than the time since the merge. Then, without paying:
 
 ```sh
-curl -s https://presign-guard.fizzl.eu/health     # ok, and every source it names
+curl -s https://presign-guard.fizzl.eu/health     # uptime_s, and what it says about each source
 curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'content-type: application/json' -d '{}' https://presign-guard.fizzl.eu/v1/check     # 402
 curl -s "https://presign-guard.fizzl.eu/v1/token/quick?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"     # the real USDC: green
 ```

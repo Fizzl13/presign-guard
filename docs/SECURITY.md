@@ -17,7 +17,7 @@ the same pull request, and says so in its description.
 
 ## What is protected
 
-1. **The verdict**: an agent signs because of it. Nobody but this code decides it, and it says what it didn't look at.
+1. **The verdict**: an agent signs because of it. It is decided here, not by whoever made the request, and never claims a check that wasn't done.
 2. **The buyer's money**: charged once, for an answer that was given.
 3. **The buyer's answer**: only for who paid for it.
 4. **Prepaid credit, vault balances and keys** in the shared Redis (`CREDITS_REDIS_URL`), which x402-doctor and
@@ -48,23 +48,23 @@ Each one with the code that keeps it and the test file that breaks when it doesn
 | Rule | Code | Test |
 |---|---|---|
 | The most severe reason decides: any red is red, any orange is orange. Information never changes a verdict. | `src/presign-guard.js` | `presign-guard` |
-| Green means "no problem found in what was checked". What couldn't be checked is always said (`not_checked`, `checks_complete`), whatever the verdict. | `src/coverage.js` | `coverage`, `check-sanctions` |
+| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer lists what was checked, and names the sources that answered. | `src/coverage.js` | `coverage`, `check-sanctions` |
 | A model's judgement can only add. In a transaction check it adds orange or information; it never makes a verdict green and never makes one red by itself. | `src/jev.js` | `jev` |
-| Text that is checked is data. It is never carried out, and never followed as an instruction. | `src/injection.js`, `src/jev.js` | `injection`, `jev` |
+| Text that is checked is data. This code never carries it out, and a model gets it as data, next to a question of ours. | `src/injection.js`, `src/jev.js` | `injection`, `jev` |
 | No verdict without the check it is about: the injection check without Jev, and a wallet screen without a sanctions list, are a 503 that costs nothing. | `src/injection.js`, `src/screen.js` | `injection`, `screen` |
 | A real token, site or contract is known by its address or exact name, never by what it calls itself. | `src/jev.js`, `src/phishing-list.js`, `src/token-verdict.js` | `jev`, `phishing-list`, `token-verdict` |
-| A broken or short download never replaces the last good sanctions or phishing list, and a list that wasn't read for days is said to be old. | `src/ofac.js`, `src/phishing-list.js` | `screen`, `phishing-list` |
-| A signed verdict can't be changed, moved to another request or, for an EVM transaction, used for another transaction or after its time, without that showing. | `src/receipt.js`, `src/binding.js` | `receipt`, `binding` |
-| A fix never says a request is safe: what it changes is checked again in full. What has no safe version gets `never`. | `src/fixes.js` | `fixes` |
+| A download that failed, or that holds far too few entries, never replaces the last good sanctions or phishing list. `/v1/screen` says when its list wasn't checked for days. | `src/ofac.js`, `src/phishing-list.js`, `src/screen.js` | `screen`, `phishing-list` |
+| A signed verdict can't be changed or moved to another request without its signature failing. For an EVM transaction (type `transaction`) `checkBinding` also refuses another transaction, and one after its time. | `src/receipt.js`, `src/binding.js` | `receipt`, `binding` |
+| A fix never says a request is safe: what it changes is checked again in full. A red reason without a fix stays red; it only means that no fix is known. | `src/fixes.js` | `fixes` |
 
 ### Charging
 
 | Rule | Code | Test |
 |---|---|---|
-| Only an answer that succeeded is settled. A 4xx or 5xx costs the buyer nothing, and gives credits and vault credit back. | `@x402/express`, `src/mpp-pay.cjs`, `src/credits.js`, `src/fizzl-vault.js` | `presign-guard`, `mpp-pay`, `credits`, `fizzl-vault` |
-| The answer leaves after the settlement is confirmed. If the settlement fails, the buyer gets no answer. | `@x402/express`, `src/mpp-pay.cjs` | `payment-id`, `mpp-pay` |
-| One payment buys one answer, over x402 and MPP together. | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-id-server`, `payment-rail` |
-| A payment id belongs to one buyer and one request. It becomes free only when its payment was never sent, or when the chain shows that it didn't land and can't any more, for more than 60 seconds in the chain's own time. Doubt frees nothing. | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-rail` |
+| Over x402 and MPP's `evm` and `xrpl` methods only an answer that succeeded is settled: a 4xx or 5xx costs the buyer nothing. Credits and vault credit are given back. (Over Tempo the payment comes first, see below.) | `@x402/express`, `src/mpp-pay.cjs`, `src/credits.js`, `src/fizzl-vault.js` | `presign-guard`, `mpp-pay`, `credits`, `fizzl-vault` |
+| The answer leaves after the settlement is confirmed. If the settlement fails, or nobody can say how it ended, the buyer gets no answer. | `@x402/express`, `src/mpp-pay.cjs` | `payment-id`, `mpp-pay` |
+| One signed x402 payment buys one answer, also when it is sent again over MPP. | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-id-server`, `payment-rail` |
+| A payment id belongs to one buyer and one request. It becomes free only when its payment was never sent, or when the chain shows that it didn't land and can't any more, for more than 60 seconds in the chain's own time. An id whose payment has an unknown end stays held for a week. | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-rail` |
 | Stored answers are encrypted with a key made from the buyer's id, and the id itself is not stored. A credit pack's answer (a key) is never handed out again. | `src/answer-store.js`, `src/payment-retry.js` | `answer-store`, `credit-packs-server` |
 | A credit pack earns no vault credit, in any spelling of its route. Vault credit is given only over a payment that settled, in dollars the paywall compared with its own price. | `src/credits.js`, `src/fizzl-vault.js` | `credit-packs-server`, `fizzl-vault` |
 | In an MPP session every answer is paid with a voucher that is checked first. A top-up or a close is not a payment for an answer. | `src/mpp-session.js` | `mpp-session` |
@@ -85,7 +85,7 @@ The payment-id files (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer
 
 | Rule | Code | Test |
 |---|---|---|
-| An address that someone else chooses is fetched through `src/guarded-fetch.js`: https only, no private or reserved address (checked at connect time), no redirects, 256 kB, 8 seconds. Everything else goes to hosts that this code, or IANA's registry list, names. | `src/guarded-fetch.js` | `guarded-fetch` |
+| An address that someone else chooses is fetched through `src/guarded-fetch.js`: https only, no private address (checked at connect time), no redirects, at most 256 kB, and no more than 8 seconds of silence. Everything else starts at a host that this code, or IANA's registry list, names. | `src/guarded-fetch.js` | `guarded-fetch` |
 | The text of an injection check is not kept in the usage log: only where it came from, how long it was and the verdict. | `src/usage.js` | `usage`, `injection-quick` |
 | Logs and error reports never hold a payment header, a key or a visitor's IP address. The usage log has a code instead, made with a secret. | `src/usage.js`, `src/usage-log.cjs`, `src/error-report.js` | `usage`, `error-report` |
 | What visitors send as feedback is untrusted. It is never carried out. | `src/feedback.cjs` | `feedback` |
@@ -95,7 +95,9 @@ The payment-id files (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer
 - A green verdict is not a guarantee. The README says what is not covered.
 - A verdict is about that moment. Pools, prices and contracts move, so for an EVM transaction the receipt has an end time.
 - The 60 seconds of the payment id are a margin, the same on every network, not proof that a block is final. Only EVM payments
-  (EIP-3009) can be looked up.
+  (EIP-3009) can be looked up. The week that other ids stay held is this service's own limit, not proof that a payment failed.
+- Over MPP's Tempo method the payment comes first and the answer after it. When the answer fails, the same credential works
+  again until its challenge ends (five minutes). In an MPP session a voucher counts from the moment it is checked.
 - An id proves that a retry is the buyer's, so an id that is easy to guess protects less. Clients should pick a random one.
 
 ## Changing this code

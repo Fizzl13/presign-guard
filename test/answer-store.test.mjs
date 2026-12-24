@@ -36,6 +36,8 @@ test('the store writes a payment id only once, and keeps ids apart from the byte
   assert.equal((await store.get('id')).body.toString(), 'shared', 'a few words about a payment that was made are never refused');
   assert.equal(await store.claim('sent', entry('mine'), { always: true }), null);
   assert.equal((await store.claim('sent', entry('yours'), { always: true })).body.toString(), 'mine');
+  await store.claim('an-id-of-the-buyer', entry('words'), { always: true });
+  assert.ok(![...redis.data].flat().some((x) => /an-id-of-the-buyer|words/.test(x)), 'Redis has neither the id nor what was written');
 });
 
 test('the store: no URL is no store; a Redis that does not answer is given up on; another key opens nothing', async () => {
