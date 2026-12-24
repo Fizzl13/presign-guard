@@ -1,8 +1,33 @@
 {
+  "permissions": {
+    "deny": [
+      "Read(//**/.env)",
+      "Read(//**/.env.local)",
+      "Read(//**/.env.*.local)",
+      "Read(//**/.env.production)",
+      "Read(//**/.env.development)",
+      "Read(//**/.env.staging)",
+      "Read(//**/.env.test)",
+      "mcp__Fizzl_wallet__pay_x402",
+      "mcp__Fizzl_wallet__swap_tokens",
+      "mcp__WalletConnect__send_transfer",
+      "mcp__WalletConnect__swap_execute",
+      "mcp__WalletConnect__swap_assets",
+      "mcp__WalletConnect__confirm_action",
+      "mcp__Coinbase__coinbase_transfer",
+      "mcp__Coinbase__coinbase_x402_pay",
+      "mcp__Coinbase__coinbase_orders_create",
+      "mcp__Coinbase__coinbase_convert_execute",
+      "mcp__Railway__list-variables",
+      "mcp__Railway__set-variables",
+      "mcp__Railway__railql-query",
+      "mcp__Render__update_environment_variables"
+    ]
+  },
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|mcp__.*",
+        "matcher": "Bash|Read|mcp__.*",
         "hooks": [
           {
             "type": "command",
