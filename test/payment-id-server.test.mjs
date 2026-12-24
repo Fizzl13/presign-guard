@@ -14,6 +14,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { keccak256, stringToHex } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
+import { nameOf, open } from "../src/answer-store.js";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = "eip155:8453", TX = `0x${"ab".repeat(32)}`;
@@ -206,14 +207,20 @@ test("the authorization was spent on something else: the id is free once that is
   const { code, reason, check } = await held.json();
   assert.deepEqual([held.status, code, reason], [409, "payment_open", "pending_finality"]);
   assert.deepEqual([check.branch, check.block, check.margin_seconds], ["other_transfer", 5_000_000, 60]);
-  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, block=5000000, /);
+  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
   assert.equal(w.settles, 1);
+  // The count is written after the answer.
+  const name = "verdict-evidence presign-guard", entry = () => w.kept.get(nameOf(name));
+  await until(() => entry() && JSON.parse(open(name, entry()).body).pending_finality.count === 1);
   await w.stop();
   w.back = 40;
   await w.start();
   const free = await again();
   assert.equal(free.status, 200);
-  assert.match(free.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=free, .*margin-seconds=60, observed-seconds=(79|80|81)$/);
+  assert.match(free.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=free, .*margin-seconds=60, observed-seconds=(79|80|81), evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
+  // Anyone can read the counts, and they outlive a restart.
+  const { payment_verdicts: seen } = await (await fetch(`${w.base}/health`)).json();
+  assert.deepEqual([seen.live_scope, ...["pending_finality", "free", "held"].map((v) => seen.verdicts[v].live_count)], ["presign-guard", 1, 1, 0]);
   assert.equal(w.settles, 2);
 });
 

@@ -1,6 +1,7 @@
 // src/payment-retry.js: x402's payment-identifier, end to end through @x402/express with a signed Base payment.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { AsyncResource } from "node:async_hooks";
 import express from "express";
 import { paymentMiddleware, x402ResourceServer } from "@x402/express";
@@ -13,6 +14,7 @@ import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, createUsedIds, paymentIdentifierExtension } from "../src/payment-retry.js";
 import { createRail } from "../src/payment-rail.js";
 import { createPaymentLock, keyOf } from "../src/payment-lock.js";
+import { createVerdictEvidence, VERDICTS } from "../src/verdict-evidence.js";
 
 const BASE = "eip155:8453";
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
@@ -1470,12 +1472,14 @@ test("an answer given on a payment in the chain's last blocks says so, also when
 });
 
 // A payment that landed though nobody said so, and its answer given while the chain could still take it back: read at `clock`,
-// 4 s after it landed. at(ms): the same request again, that much later; its two headers.
-async function provisional(options = {}) {
+// 4 s after it landed. at(ms): the same request again, that much later; its two headers. counts: a store for how often each verdict
+// was found before.
+async function provisional({ counts = null, ...options } = {}) {
   const from = 1_800_000_000_000, tx = `0x${"ab".repeat(32)}`;
   const s = { clock: from, tx, store: shared(() => s.clock), errors: [], decideBy: from / 1000 - 4 + 60 + 3600 };
   const log = { warn() {}, error: (m) => s.errors.push(m) };
-  const process = (more = {}) => boot({ settleOk: () => false, reason: "unexpected_settle_error", store: s.store, now: () => s.clock, log, rail: chain({ state: "landed", tx, check: checked("this_payment", "paid_provisional", 4) }), ...options, ...more });
+  const evidence = () => (s.evidence = counts && createVerdictEvidence({ store: counts, service: "seller", now: () => s.clock }));
+  const process = (more = {}) => boot({ settleOk: () => false, reason: "unexpected_settle_error", store: s.store, now: () => s.clock, log, evidence: evidence(), rail: chain({ state: "landed", tx, check: checked("this_payment", "paid_provisional", 4) }), ...options, ...more });
   s.one = await process();
   const url = `${s.one.base}/signal/BTC-USDT`;
   const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
@@ -1516,6 +1520,139 @@ test("an answer on a payment in the chain's last blocks is looked at again once 
       } finally { two.close(); }
     } finally { s.one.close(); }
   }
+});
+
+// The fields next to a verdict that say how often it was found before. From when that count is (live-as-of) is in
+// verdict-evidence.test.js: here it depends on when the counts were last written.
+const seen = (count, since = 1_800_000_000) => `, evidence=${count ? "live_observed" : "test_only"}, live-count=${count}, live-scope=seller, verdict-version=1, live-since=${since}`;
+const undated = (header) => header?.replace(/, live-as-of=\d+/, "") ?? null;
+
+test("next to each verdict goes how often it was found before: 0 the first time, and the same count when it is asked again", async () => {
+  const time = 1_800_000_070, gone = checked("expired", "free", 61, time);
+  const rest = field("expired", "free", 61, time).replace(/verdict=\w+, /, "");
+  const counts = shared(() => 1_800_000_000_000);
+  // Two payments that the chain takes back, one after the other.
+  for (const before of [0, 1]) {
+    const s = await provisional({ counts });
+    try {
+      const ask = async (...a) => { const r = await s.ask(...a); return { ...r, check: undated(r.check), recheck: undated(r.recheck) }; };
+      const by = `, decide-by=${s.decideBy}`, first = field("this_payment", "paid_provisional", 4) + seen(before);
+      assert.deepEqual(await ask(1000), { ...s.first, check: first, recheck: `verdict=pending${seen(before)}${by}` });
+      assert.deepEqual(await ask(2000), { ...s.first, check: first, recheck: `verdict=pending${seen(before)}${by}` }, "the same payment doesn't count twice");
+      s.one.rail.says = { state: "never", check: gone };
+      const decided = { ...s.first, check: first, recheck: `verdict=settlement_vanished, ${rest}${seen(before)}${by}` };
+      assert.deepEqual(await ask(63_001), decided);
+      await s.evidence.refresh();
+      const two = await s.another();
+      try {
+        s.clock = 1_800_005_000_000; // a long time later, so it has read them again
+        await s.evidence.refresh();
+        assert.deepEqual(await ask(5_000_000, two), decided, "another process says the same");
+      } finally { two.close(); }
+    } finally { s.one.close(); }
+  }
+});
+
+test("a refusal and a purchase say it too, in the header and in the JSON; a count that can't be read is unknown, never 0", async () => {
+  const at = 1_800_000_000, store = shared();
+  let clock = at, away = false;
+  const evidence = createVerdictEvidence({ store: { ...store, get: async (k) => { if (away) throw new Error("away"); return store.get(k); } }, service: "seller", now: () => clock * 1000, log: { warn() {} } });
+  await evidence.ready;
+  const s = await boot({ settleOk: () => false, evidence, rail: chain({ state: "open", until: at + 45, check: checked("cancelled", "pending_finality", 15) }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, eth = `${s.base}/signal/ETH-USDT`;
+    const ask = async (buyer, to = url) => { const r = await get(to, await pay(to, buyer, "pay_0123456789abcdef")); return [r.status, r.headers.get("x-payment-id-check"), (await r.json()).check]; };
+    const json = (evidence, live_count) => ({ ...checked("cancelled", "pending_finality", 15), evidence, ...(live_count === undefined ? {} : { live_count }), live_scope: "seller", verdict_version: 1, ...(live_count === undefined ? {} : { live_since: at, live_as_of: at }) });
+    const [a, b, c] = [1, 2, 3].map(() => privateKeyToAccount(generatePrivateKey()));
+    for (const buyer of [a, b, c]) assert.deepEqual(await ask(buyer), [402, null, undefined], "nothing was read for it");
+    const held = field("cancelled", "pending_finality", 15), as = `, live-as-of=${at}`;
+    assert.deepEqual(await ask(a), [409, held + seen(0) + as, json("test_only", 0)]);
+    assert.deepEqual(await ask(b), [409, held + seen(1) + as, json("live_observed", 1)]);
+    assert.deepEqual(await ask(a, eth), [409, held + seen(0) + as, json("test_only", 0)], "also when it is refused for another reason");
+    await evidence.refresh();
+    away = true;
+    clock += 1801;
+    assert.deepEqual(await ask(c), [409, `${held}, evidence=unknown, live-scope=seller, verdict-version=1`, json("unknown")]);
+    away = false;
+    await evidence.refresh();
+    s.rail.says = { state: "never", check: checked("cancelled", "free", 61) };
+    s.retry.forgetLooks();
+    const [status, check] = await ask(a);
+    assert.deepEqual([status, undated(check)], [402, field("cancelled", "free", 61) + seen(0)], "an ordinary purchase again");
+  } finally { s.close(); }
+});
+
+test("one signed payment counts once, whatever ids it comes with", async () => {
+  const at = 1_800_000_000, store = shared(), evidence = createVerdictEvidence({ store, service: "seller", now: () => at * 1000 });
+  await evidence.ready;
+  const s = await boot({ settleOk: () => false, evidence, rail: chain({ state: "never", check: checked("cancelled", "free", 61) }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, buyer = privateKeyToAccount(generatePrivateKey());
+    const ids = ["pay_0123456789abcde1", "pay_0123456789abcde2", "pay_0123456789abcde3"];
+    const signed = JSON.parse(Buffer.from(await pay(url, buyer, ids[0]), "base64").toString());
+    const under = (id, change = (a) => a) => {
+      const p = structuredClone(signed);
+      p.extensions["payment-identifier"].info.id = id;
+      p.payload.authorization = change(p.payload.authorization);
+      return Buffer.from(JSON.stringify(p)).toString("base64");
+    };
+    const count = (r) => undated(r.headers.get("x-payment-id-check"))?.match(/evidence=.*$/)[0];
+    for (const id of ids) {
+      assert.equal((await get(url, under(id))).status, 402);
+      s.retry.forgetLooks();
+      assert.equal(count(await get(url, under(id))), seen(0).slice(2), "nothing was seen before it but the payment itself");
+    }
+    // Written in another way it is still that payment.
+    s.retry.forgetLooks();
+    assert.equal(count(await get(url, under(ids[2], (a) => ({ ...a, nonce: a.nonce.toUpperCase().replace("0X", "0x") })))), seen(0).slice(2));
+    assert.equal(evidence.status().verdicts.free.live_count, 1);
+    const other = privateKeyToAccount(generatePrivateKey());
+    await get(url, await pay(url, other, ids[0]));
+    assert.equal(count(await get(url, await pay(url, other, ids[0]))), seen(1).slice(2), "another payment is");
+  } finally { s.close(); }
+});
+
+test("an answer never waits for the counts, and a slow store for them costs nobody an answer", async () => {
+  const slow = { get: () => new Promise(() => {}), claim: () => new Promise(() => {}), replace: () => new Promise(() => {}) };
+  const tx = `0x${"cd".repeat(32)}`, evidence = createVerdictEvidence({ store: slow, service: "seller" });
+  const s = await boot({ settleOk: () => false, reason: "unexpected_settle_error", store: shared(), evidence, rail: chain({ state: "landed", tx, check: checked("this_payment", "paid_provisional", 4) }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
+    assert.equal((await get(url, header)).status, 402);
+    const from = performance.now(), r = await get(url, header);
+    assert.deepEqual([r.status, (await r.json()).n], [200, 1]);
+    assert.ok(performance.now() - from < 1000);
+    for (const name of ["x-payment-id-check", "x-payment-id-recheck"]) assert.match(r.headers.get(name) ?? "none yet", /none yet|evidence=unknown, live-scope=seller, verdict-version=1/);
+    assert.match(r.headers.get("x-payment-id-check"), /evidence=unknown/);
+  } finally { s.close(); }
+});
+
+test("an id that is let go after its week, and a payment that somebody else sent, say it too", async () => {
+  const from = 1_800_000_000_000, day = 86_400_000, id = "pay_0123456789abcdef";
+  let clock = from;
+  const now = () => clock, store = shared(now), evidence = createVerdictEvidence({ store, service: "seller", now });
+  await evidence.ready;
+  const s = await boot({ settleOk: () => false, store, now, evidence, rail: chain({ state: "unknown" }) });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const ask = async (buyer) => { const r = await get(url, await pay(url, buyer, id)); return [r.status, undated(r.headers.get("x-payment-id-check"))]; };
+    for (const before of [0, 1]) {
+      const buyer = privateKeyToAccount(generatePrivateKey());
+      await ask(buyer);
+      const until = (clock += 7 * day) / 1000;
+      await evidence.refresh();
+      assert.deepEqual(await ask(buyer), [402, `verdict=expired_unknown, held-until=${until}${seen(before)}`]);
+    }
+  } finally { s.close(); }
+  let work = "fail";
+  const two = await boot({ evidence, now, onServe: async () => work, rail: chain({ state: "landed", tx: "0xabc", check: checked("this_payment", "paid", 90) }) });
+  try {
+    const url = `${two.base}/signal/BTC-USDT`, buyer = privateKeyToAccount(generatePrivateKey());
+    assert.equal((await get(url, await pay(url, buyer, id))).status, 502, "not sent by this service");
+    work = "";
+    const r = await get(url, await pay(url, buyer, id));
+    assert.deepEqual([r.status, (await r.json()).code, undated(r.headers.get("x-payment-id-check"))], [409, "payment_landed", field("this_payment", "paid", 90) + seen(0)]);
+  } finally { two.close(); }
 });
 
 test("not decided yet: the recheck says pending until decide-by, and then unresolved for good", async () => {
@@ -1712,7 +1849,8 @@ test("the recheck happens by itself, and goes on until it is decided or its time
     let away = 1;
     store.get = async (k) => { if (k.startsWith("recheck ") && away-- > 0) throw new Error("away"); return read(k); };
     // Exactly 60 s old, which isn't enough: a second later it is.
-    const s = await boot({ settleOk: () => false, reason: "unexpected_settle_error", store, log, lagMs: 0, recheckAgainMs: 20, decideMs: how === "vanished" ? 60_000 : 2000, rail: chain({ state: "landed", tx, check: checked("this_payment", "paid_provisional", 60, Math.floor(Date.now() / 1000)) }) });
+    const evidence = createVerdictEvidence({ service: "seller" });
+    const s = await boot({ settleOk: () => false, reason: "unexpected_settle_error", store, log, evidence, lagMs: 0, recheckAgainMs: 20, decideMs: how === "vanished" ? 60_000 : 2000, rail: chain({ state: "landed", tx, check: checked("this_payment", "paid_provisional", 60, Math.floor(Date.now() / 1000)) }) });
     try {
       const url = `${s.base}/signal/BTC-USDT`;
       const header = await pay(url, privateKeyToAccount(generatePrivateKey()), "pay_0123456789abcdef");
@@ -1729,7 +1867,9 @@ test("the recheck happens by itself, and goes on until it is decided or its time
       assert.match(said[0], how === "vanished" ? /the chain took back \(0xabab/ : /isn't known whether the chain kept it/);
       const records = [...store.kept.keys()].filter((k) => k.startsWith("recheck "));
       assert.equal(records.length, 1);
-      assert.equal(JSON.parse(store.kept.get(records[0]).body).verdict, how === "vanished" ? "settlement_vanished" : "unresolved");
+      const word = how === "vanished" ? "settlement_vanished" : "unresolved";
+      assert.equal(JSON.parse(store.kept.get(records[0]).body).verdict, word);
+      assert.equal(evidence.status().verdicts[word].live_count, 1, "counted, though nobody asked");
     } finally { s.close(); }
   }
 });
@@ -2475,4 +2615,9 @@ test("money that was sent back leaves the id free for the same request once its 
     assert.deepEqual([await ask("/b"), runs], [409, 1], "another request");
     assert.deepEqual([await ask("/a"), runs], [502, 2]);
   } finally { http.close(); }
+});
+
+test("test_only is true of every verdict: each of them comes by in these tests", () => {
+  const here = fs.readFileSync(process.argv[1], "utf8").split("test_only is true of every verdict")[0];
+  for (const verdict of Object.keys(VERDICTS)) assert.match(here, new RegExp(`verdict=${verdict}\\b|"${verdict}"`), verdict);
 });

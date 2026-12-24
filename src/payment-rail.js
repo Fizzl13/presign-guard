@@ -189,4 +189,4 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
   };
 }
 
-export { createRail, describePayment, authorizationOf, RPCS };
+export { createRail, describePayment, authorizationOf, RPCS, MARGIN };

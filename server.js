@@ -35,6 +35,7 @@ import { createAfuel } from "./src/afuel.js";
 import { createHolders } from "./src/afuel-holders.js";
 import { createPaymentRetry } from "./src/payment-retry.js";
 import { createPaymentLock } from "./src/payment-lock.js";
+import { createVerdictEvidence } from "./src/verdict-evidence.js";
 import { createRail } from "./src/payment-rail.js";
 import { redisAnswerStore } from "./src/answer-store.js";
 import { owsPaymentRequired } from "./src/ows.js";
@@ -193,6 +194,7 @@ setTokenPrice(afuel.mint, "AFUEL", () => afuel.usdPrice());
 // (src/payment-lock.js) or a payment id was used for.
 const answers = process.env.CREDITS_REDIS_URL ? redisAnswerStore(process.env.CREDITS_REDIS_URL) : null;
 const paymentLock = createPaymentLock({ store: answers });
+const verdictEvidence = createVerdictEvidence({ store: answers, service: "presign-guard" }); // of what is said about earlier payments
 // MPP (src/mpp-pay.cjs): the same Base USDC payment for agents that speak MPP, settled by
 // CDP like x402. Mainnet only, and only with its own MPP_SECRET. Prices come from ROUTES.
 const MPP = MAINNET && process.env.MPP_SECRET
@@ -260,7 +262,7 @@ if (NEAR) {
   refreshNear();
   setInterval(refreshNear, 10 * 60 * 1000).unref();
 }
-app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), walletAge: walletAgeStatus(), ofac: ofacStatus(), phishingList: phishingListStatus(), afuel: afuel.status(), afuel_holders: holders.status(), ...memoryStatus() }));
+app.get("/health", (_req, res) => res.json({ ok: true, network: NETWORK, ...(nearHealth ? { near: nearHealth } : {}), pg1Key: pg1KeyStatusNow(), jev: jevStatus(), simulation: simulationStatus(), addressHistory: historyStatus(), walletAge: walletAgeStatus(), ofac: ofacStatus(), phishingList: phishingListStatus(), afuel: afuel.status(), afuel_holders: holders.status(), payment_verdicts: verdictEvidence.status(), ...memoryStatus() }));
 // Which $AFUEL holder tier a wallet has and how many free calls it has left today (free).
 app.get("/v1/afuel/holder", holders.statusHandler());
 jevSelfTest().catch(() => {});
@@ -449,7 +451,7 @@ app.use(partnerKeys({ priceOf: routeUsd }));
 const injectionJson = express.json({ limit: "160kb" });
 app.post("/v1/injection", (req, res, next) => injectionJson(req, res, () => next())); // a bad body still gets its 402 first, then 400 once paid
 // An id whose payment went out without word of its end is given free only when the chain says so (src/payment-rail.js).
-const paymentRetry = createPaymentRetry({ store: answers, service: "presign-guard", rail: createRail(), lock: paymentLock });
+const paymentRetry = createPaymentRetry({ store: answers, service: "presign-guard", rail: createRail(), evidence: verdictEvidence, lock: paymentLock });
 paymentRetry.attach(resourceServer);
 // Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again. A used payment gets the same
 // refusal there.

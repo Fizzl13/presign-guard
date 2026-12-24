@@ -50,7 +50,9 @@ function open(key, sealed) {
 // written) | null (then it is written), always small, replace(key, is, answer | null) -> whether it did: only when what is
 // there passes is(), and nobody changed it since, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
-// After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each.
+// After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each. get,
+// claim and replace with { aside: true } are for what no buyer waits for (src/verdict-evidence.js): a late answer to one of
+// those pauses nothing.
 // null without a usable URL: the answers are then kept in memory only.
 function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2000, pauseMs = 5000, startMs = 30_000, maxDayBytes = 10 * 1024 * 1024, maxDayWaitingBytes = 5 * 1024 * 1024, maxDaySmallBytes = 2 * 1024 * 1024, now = () => Date.now() } = {}) {
   const url = normalizeRedisUrl(rawUrl);
@@ -71,11 +73,11 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     await client.connect();
     client.unref?.();
   })().catch((err) => log.warn(`[answers] redis connect: ${err.message}`));
-  const ask = async (call) => {
+  const ask = async (call, aside = false) => {
     if (!ready && now() - started >= startMs) throw new Error('answer store not connected');
     if (now() < pausedUntil) throw new Error('answer store did not answer a moment ago');
     let timer;
-    const late = new Promise((_, reject) => { timer = setTimeout(() => { pausedUntil = now() + pauseMs; reject(new Error('answer store did not answer')); }, timeoutMs); });
+    const late = new Promise((_, reject) => { timer = setTimeout(() => { if (!aside) pausedUntil = now() + pauseMs; reject(new Error('answer store did not answer')); }, timeoutMs); });
     try { return await Promise.race([first.then(() => call(client)), late]); } finally { clearTimeout(timer); }
   };
   const limits = { answer: maxDayBytes, waiting: maxDayWaitingBytes, small: maxDaySmallBytes };
@@ -88,7 +90,7 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     await c.expire(was.day, 2 * 86_400); // the count of an earlier day may be gone already, and this made a new one
   };
   const secondsOf = (answer) => Math.ceil((answer.until - now()) / 1000);
-  async function write(key, answer, { kind = 'answer', ifNew = false, always = false } = {}) {
+  async function write(key, answer, { kind = 'answer', ifNew = false, always = false, aside = false } = {}) {
     const seconds = secondsOf(answer);
     if (seconds <= 0) return true;
     const sealed = seal(key, answer);
@@ -105,27 +107,27 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
       written.set(name, { day, size: sealed.length });
       if (written.size > 5000) written.delete(written.keys().next().value);
       return true;
-    });
+    }, aside);
   }
-  const get = async (key) => {
-    const v = await ask((c) => c.get(nameOf(key)));
+  const get = async (key, { aside = false } = {}) => {
+    const v = await ask((c) => c.get(nameOf(key)), aside);
     return v ? open(key, v) : null;
   };
   return {
     get ready() { return ready; },
     get,
     async put(key, answer, options) { await write(key, answer, options); },
-    async claim(key, answer, { always = false } = {}) {
+    async claim(key, answer, { always = false, aside = false } = {}) {
       // What was there may be gone by the time it is read. Then it is not claimed yet: null means that it is written.
       for (let i = 0; i < CLAIMS; i++) {
-        if (await write(key, answer, { kind: 'small', ifNew: true, always })) return null;
-        const there = await get(key);
+        if (await write(key, answer, { kind: 'small', ifNew: true, always, aside })) return null;
+        const there = await get(key, { aside });
         if (there) return there;
       }
       throw new Error('an entry came and went');
     },
-    async replace(key, is, answer) {
-      const name = nameOf(key), was = await ask((c) => c.get(name));
+    async replace(key, is, answer, { aside = false } = {}) {
+      const name = nameOf(key), was = await ask((c) => c.get(name), aside);
       if (!was || !is(open(key, was))) return false;
       // It takes the place of one as small as itself, so the day's count stays as it is.
       const next = answer ? [seal(key, answer), String(Math.max(1, secondsOf(answer)))] : [];
@@ -133,7 +135,7 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
         const done = Number(await c.eval(REPLACE, { keys: [name], arguments: [was, ...next] })) === 1;
         if (done && !answer) await giveBack(c, name);
         return done;
-      });
+      }, aside);
     },
     async del(key) { await ask(async (c) => { if (await c.del(nameOf(key))) await giveBack(c, nameOf(key)); }); },
   };
