@@ -263,6 +263,7 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     const hold = {
       refused: null,
       key,
+      get over() { return over; },
       // Once, to code of the same request. It may have come here long after it was taken: this process may have stood still,
       // or the store was away. null: there is nothing to hand on.
       async lend() {
@@ -289,7 +290,8 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
   // How a payment stands: 'used' when it paid for an answer already, 'in_use' when another request has it now, null when neither,
   // or when nobody can say. Whether it may be sent is still take()'s to say.
   async function standing(key) {
-    if (context.getStore()?.key === key) return null; // the hold of the request that asks (within)
+    const own = context.getStore(); // the hold of the request that asks (within), while it lasts
+    if (own?.key === key && !own.over) return null;
     const there = held.get(key);
     if (there && there.until > now()) return refusal(there).refused;
     if (!store) return null;

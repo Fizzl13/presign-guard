@@ -118,28 +118,40 @@ const NO_SECOND = {
   payment_in_use: refusal({ error: "This payment is being used by another request right now. It was not sent for this one, and nothing was charged for it. That request gets the answer; to buy another one, start with a request without a payment.", code: "payment_in_use" }, { "retry-after": "10" }),
   payment_id_in_use: refusal({ error: "Another request with this payment id is being paid. This payment was not sent, and nothing was charged for it. Send the same request again in a few seconds.", code: "payment_id_in_use" }, { "retry-after": "10" }),
 };
-// Around a paid route: its 402 with such a reason goes out as that 409. (A paid MCP tool has no status: there the reason is all.)
+// Where answers aren't kept for a retry.
+const SPENT_FOR_GOOD = { payment_already_used: refusal({ error: "This payment was already used: it paid for an earlier request. It was not sent again, and nothing was charged for this one. If you lost what it paid for: an answer of this route isn't kept, so write to frits@fizzl.eu with that payment's transaction; for another route, when that request carried a payment id, repeat it exactly, with the same id. To buy again, start with a request without a payment.", code: "payment_already_used" }) };
+// This request had the payment sent as well, and that failed, or nobody knows how it ended: so nothing is said here about what
+// it cost.
+const takenOver = ({ status, headers, body }) => {
+  const { code } = JSON.parse(body);
+  return { status, headers, body: JSON.stringify({ error: `Settling this payment for this request failed, or it isn't known how that ended, and by now ${code === "payment_already_used" ? "it counts as used" : "another request is using it"}. There is no answer for this one. Look the payment up in your wallet before you sign a new one.`, code }) };
+};
+// Around a paid route: x402's 402 with such a reason goes out as that 409. A 402 without a header of x402 is MPP's (src/mpp-pay.cjs):
+// that one stays, whatever x402 payment came along. (A paid MCP tool has no status: there the reason is all.)
 // standing: how the payment that came with this request stands by now ("used", "in_use" or null). A facilitator refuses a payment
 // that another request sent a moment ago with a reason of its own, before or while it settles, and that is no reason to sign a
 // new one either.
-function notAgain(res, standing = null) {
+// own: other words for some of them.
+function notAgain(res, standing = null, own = null) {
   const send = res.send;
   let ask = standing;
-  const say = (why, body) => {
+  const say = (why, body, sent = false) => {
     if (!Object.hasOwn(NO_SECOND, why)) return send.call(res, body);
-    const no = NO_SECOND[why];
+    const no = sent ? takenOver(NO_SECOND[why]) : (own?.[why] ?? NO_SECOND[why]);
     res.locals.notSent = why; // for the usage log
     res.removeHeader("payment-required");
     res.status(no.status).set(no.headers);
     return send.call(res, no.body);
   };
   res.send = function (body) {
-    if (res.statusCode !== 402) return send.call(res, body);
-    const why = text(decodePayment(res.getHeader("payment-response"))?.errorReason) || text(decodePayment(res.getHeader("payment-required"))?.error) || "";
+    const asks = res.getHeader("payment-required"), settled = res.getHeader("payment-response");
+    if (res.statusCode !== 402 || !(asks || settled)) return send.call(res, body);
+    const failed = text(decodePayment(settled)?.errorReason); // a facilitator may leave it out
+    const why = failed || text(decodePayment(asks)?.error) || "";
     if (!ask) return say(why, body);
     const stands = ask;
     ask = null; // Express calls this again for a body that isn't text yet
-    stands().then((is) => say(is ? NOT_SENT[is].reason : why, body));
+    stands().then((is) => say(is ? NOT_SENT[is].reason : why, body, Boolean(settled) && !Object.hasOwn(NO_SECOND, failed ?? "")));
     return res;
   };
 }
@@ -826,17 +838,18 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
   }
 
   const paymentOf = (header) => (header ? decodePayment(header) : null);
-  // For a paid route whose answers aren't kept for a retry: only the refusals.
-  function refusals(req, res, next) {
+  function refuseUsed(req, res, next, own) {
     const payment = paymentOf(req.get("payment-signature") || req.get("x-payment")); // the paywall reads both
-    notAgain(res, payment && (() => used.standing(payment)));
+    notAgain(res, payment && (() => used.standing(payment)), own);
     return next();
   }
+  // For a paid route whose answers aren't kept for a retry: only the refusals.
+  const refusals = (req, res, next) => refuseUsed(req, res, next, SPENT_FOR_GOOD);
 
   function middleware(req, res, next) {
     const payment = paymentOf(req.get("payment-signature"));
     const id = payment ? extractPaymentIdentifier(payment) : null;
-    if (!id) return refusals(req, res, next);
+    if (!id) return refuseUsed(req, res, next);
     const input = req.body === undefined ? "" : sha(JSON.stringify(req.body));
     // A sealed answer (x402 Doctor's) only opens with the key it was sealed to: another key, or none, is
     // another answer, so the key is part of what a retry must repeat.

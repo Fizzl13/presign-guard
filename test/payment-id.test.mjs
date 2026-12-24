@@ -12,6 +12,7 @@ import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-id
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, createUsedIds, paymentIdentifierExtension } from "../src/payment-retry.js";
 import { createRail } from "../src/payment-rail.js";
+import { createPaymentLock, keyOf } from "../src/payment-lock.js";
 
 const BASE = "eip155:8453";
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
@@ -523,14 +524,16 @@ test("a payment known as used stays so when the store goes away right after", as
 });
 
 test("a settlement that failed while another request took the same payment over: that one has it now, so no new payment asked for", async () => {
-  for (const id of [null, "pay_0123456789abcdef"]) {
+  // The facilitator's word on it: none, one of its own, or a failure that it gives no reason for.
+  const says = { "timed out": {}, "": { settleOk: () => false, reason: "" }, funds: { settleOk: () => false, reason: "funds" } };
+  for (const [reason, id] of Object.keys(says).flatMap((r) => [[r, null], [r, "pay_0123456789abcdef"]])) {
     const store = shared();
     let go, busy, failed = false, second = null;
     const held = new Promise((r) => { go = r; }), settling = new Promise((r) => { busy = r; });
     const t = await boot({ store, onSettle: async () => { busy(); await held; } });
     // The other one comes in when the first one's settlement just failed, before its answer goes out.
     const get1 = async (k) => { if (failed && !second) { second = get(`${t.base}/signal/BTC-USDT`, other); await settling; } return store.get(k); };
-    const s = await boot({ store: { ...store, get: get1 }, onSettle: async () => { failed = true; throw new Error("timed out"); } });
+    const s = await boot({ store: { ...store, get: get1 }, ...says[reason], onSettle: async () => { failed = true; if (reason === "timed out") throw new Error(reason); } });
     let other;
     try {
       const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey()), id);
@@ -538,7 +541,11 @@ test("a settlement that failed while another request took the same payment over:
       if (id) p.extensions["payment-identifier"].info.id = "pay_fedcba9876543210";
       other = Buffer.from(JSON.stringify(p)).toString("base64");
       const first = await get(url, header);
-      assert.deepEqual([first.status, whyOf(first), (await first.json()).code], [409, "timed out", "payment_in_use"]);
+      const no = await first.json();
+      assert.deepEqual([first.status, whyOf(first), no.code], [409, reason, "payment_in_use"]);
+      // It did go out for this request: so it doesn't say that it wasn't sent, or what it cost.
+      assert.match(no.error, /for this request failed, or it isn't known how that ended/);
+      assert.doesNotMatch(no.error, /not sent|charged/);
       go();
       assert.deepEqual([(await second).status, s.counts().settled, t.counts().settled], [200, 0, 1]);
     } finally { go(); s.close(); t.close(); }
@@ -548,6 +555,60 @@ test("a settlement that failed while another request took the same payment over:
       const url = `${u.base}/signal/BTC-USDT`, no = await get(url, await pay(url, privateKeyToAccount(generatePrivateKey()), id));
       assert.deepEqual([no.status, whyOf(no), await no.text()], [402, "timed out", "{}"]);
     } finally { u.close(); }
+  }
+});
+
+// A route whose 402 is MPP's for who brings an MPP credential (no header of x402), and x402's for anyone else.
+const eitherWay = async (use) => {
+  const app = express();
+  app.use(use);
+  app.use((req, res) => (req.get("authorization") ? res.status(402).set("www-authenticate", 'Payment realm="t"').json({ mpp: true })
+    : res.status(402).set("payment-required", Buffer.from(JSON.stringify({ x402Version: 2, error: "nonce_already_used" })).toString("base64")).json({})));
+  const http = await new Promise((ok) => { const h = app.listen(0, "127.0.0.1", () => ok(h)); });
+  return { url: `http://127.0.0.1:${http.address().port}/signal/BTC-USDT`, close: () => http.close() };
+};
+const withId = (header, id) => { const p = JSON.parse(Buffer.from(header, "base64").toString()); p.extensions["payment-identifier"].info.id = id; return Buffer.from(JSON.stringify(p)).toString("base64"); };
+
+test("where answers aren't kept, a used payment is told so", async () => {
+  const s = await boot(), pack = await eitherWay(s.retry.refusals);
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey()));
+    assert.equal((await get(url, header)).status, 200);
+    const no = await get(pack.url, header), { code, error } = await no.json();
+    assert.deepEqual([no.status, code], [409, "payment_already_used"]);
+    assert.match(error, /an answer of this route isn't kept/);
+    assert.doesNotMatch((await (await get(`${s.base}/signal/ETH-USDT`, header)).json()).error, /isn't kept/, "where they are");
+  } finally { s.close(); pack.close(); }
+});
+
+test("a used x402 payment next to an MPP credential: MPP's own 402 stays, and where there is no MPP the credential changes nothing", async () => {
+  const s = await boot({ rail: null }), auth = { authorization: "Payment abc" };
+  const routes = await Promise.all([s.retry.middleware, s.retry.refusals].map(eitherWay));
+  try {
+    const url = `${s.base}/signal/BTC-USDT`, plain = await pay(url, privateKeyToAccount(generatePrivateKey())), named = withId(plain, "pay_0123456789abcdef");
+    assert.equal((await get(url, plain)).status, 200);
+    for (const header of [plain, named]) {
+      for (const r of routes) {
+        const [both, alone] = [await fetch(r.url, { headers: { "payment-signature": header, ...auth } }), await get(r.url, header)];
+        assert.deepEqual([both.status, both.headers.get("www-authenticate"), await both.json()], [402, 'Payment realm="t"', { mpp: true }]);
+        assert.deepEqual([alone.status, (await alone.json()).code, alone.headers.get("payment-required")], [409, "payment_already_used", null]);
+      }
+      const here = await fetch(`${s.base}/signal/ETH-USDT`, { headers: { "payment-signature": header, ...auth } });
+      assert.deepEqual([here.status, (await here.json()).code, here.headers.get("payment-required")], [409, "payment_already_used", null], "a route without MPP");
+    }
+  } finally { s.close(); routes.forEach((r) => r.close()); }
+});
+
+test("a payment another request is using, refused by the facilitator with its own reason: a 409 next to an MPP credential too, where there is no MPP", async () => {
+  for (const id of [null, "pay_0123456789abcdef"]) {
+    const store = shared(), elsewhere = createPaymentLock({ store });
+    const s = await boot({ store, onVerify: async () => ({ isValid: false, invalidReason: "invalid_exact_evm_nonce_already_used" }) });
+    try {
+      const url = `${s.base}/signal/BTC-USDT`, header = await pay(url, privateKeyToAccount(generatePrivateKey()), id);
+      assert.equal((await elsewhere.take(keyOf(JSON.parse(Buffer.from(header, "base64").toString())))).refused, null);
+      const no = await fetch(url, { headers: { "payment-signature": header, authorization: "Payment abc" } });
+      assert.deepEqual([no.status, (await no.json()).code, no.headers.get("retry-after"), no.headers.get("payment-required")], [409, "payment_in_use", "10", null]);
+    } finally { s.close(); }
   }
 });
 

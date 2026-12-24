@@ -72,11 +72,20 @@ test("standing: used or in use, for as long as that counts, also when another pr
   assert.deepEqual(await all(), ["in_use", "in_use", "in_use"]);
   assert.deepEqual(await a.within(x, () => Promise.all([a.standing(KEY), a.standing("another")])), [null, null], "not for the request that has it");
   assert.deepEqual([(await b.take(KEY)).refused, x.refused], ["in_use", null]);
-  await Promise.all([x.done(true), y.done(true)]);
+  // Its hold ended, and another request took the payment since: that counts for it as well.
+  await a.within(x, async () => {
+    await x.done(false);
+    await pause(5);
+    assert.equal(await a.standing(KEY), null);
+    const z = await b.take(KEY);
+    assert.deepEqual([z.refused, await a.standing(KEY)], [null, "in_use"]);
+    await z.done(true);
+  });
+  await y.done(true);
   await pause(5);
   assert.deepEqual(await all(), ["used", "used", "used"]);
   store.broken.add("get");
-  assert.deepEqual(await all(), ["used", null, "used"], "the store doesn't say");
+  assert.deepEqual(await all(), [null, "used", "used"], "the store doesn't say");
   store.broken.clear();
   clock += 1000;
   assert.deepEqual(await all(), [null, null, null]);

@@ -59,6 +59,7 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
       const res = await pay(path, undefined, 1);
       const said = await res.text();
       assert.deepEqual([res.status, JSON.parse(said).code], [409, "payment_already_used"], path);
+      assert.match(said, /an answer of this route isn't kept/);
       assert.doesNotMatch(said, /credit_key/);
     }
     assert.equal(settles, paid);
