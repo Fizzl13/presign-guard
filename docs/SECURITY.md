@@ -41,7 +41,7 @@ Presign Guard never holds a user's key, never asks for one, and never signs or s
 
 ## Rules that always hold
 
-Each one with the code that keeps it and the test file that breaks when it doesn't.
+Each one with the code that keeps it and the test files that try it. The words count: what a rule doesn't say isn't promised.
 
 ### The verdict
 
@@ -78,7 +78,7 @@ The payment-id files (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer
 | Rule | Code | Test |
 |---|---|---|
 | No key here can move the income: every payment goes to the payout wallets, whose keys are not on the server. The receipt key holds no money, the NEAR relayer only pays network fees, and the MPP session key can settle only to the payee. | `src/receipt.js`, `src/near-pay.js`, `src/mpp-session.js` | `receipt`, `near-payments`, `mpp-session` |
-| The internal and partner keys are compared in constant time, and only a long one switches that access on. A wrong partner key is a 401, never a free answer. | `src/internal.js`, `src/partner-keys.js` | `internal`, `partner-keys` |
+| The internal and partner keys are compared in constant time (to be read in the code: a test can't show it), and only a long one switches that access on. A wrong partner key is a 401, never a free answer. | `src/internal.js`, `src/partner-keys.js` | `internal`, `partner-keys` |
 | Credit keys are stored as a hash. | `src/credits.js` | `credits` |
 
 ### The server and what people send in
