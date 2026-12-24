@@ -135,10 +135,10 @@ const NO_SECOND = {
   settlement_unclear: refusal({ error: "This payment was sent, and it isn't known whether it went through. There is no answer for this request. Look the payment up in your wallet before you sign a new one: if it went through and you got no answer for it, write to frits@fizzl.eu with its transaction. To buy, start with a request without a payment.", code: "payment_unknown", reason: "settlement_unclear" }),
   used_on_chain: refusal({ error: "The facilitator says that the chain has this payment already, and this service doesn't know what for. It was not sent again, and nothing was charged for this request. Look it up on chain before you sign a new one: if it paid this service and you got no answer for it, write to frits@fizzl.eu with its transaction. To buy, start with a request without a payment.", code: "payment_already_used", reason: "used_on_chain" }),
 };
-// What facilitators call that.
-const CHAIN_HAS_IT = /nonce_(already_)?used$|^permit2_invalid_nonce$/;
+// What facilitators call that. One may put its own words after the reason ("…_nonce_already_used: authorization is used").
+const CHAIN_HAS_IT = /nonce_(already_)?used(:|$)|^permit2_invalid_nonce(:|$)/;
 // And that they are settling it already, or did so a moment ago.
-const SETTLES_IT = /^duplicate_settlement$|^already_settling$/;
+const SETTLES_IT = /^(duplicate_settlement|already_settling)(:|$)/;
 // Where answers aren't kept for a retry.
 const SPENT_FOR_GOOD = { payment_already_used: refusal({ error: "This payment was already used: it paid for an earlier request. It was not sent again, and nothing was charged for this one. If you lost what it paid for: an answer of this route isn't kept, so write to frits@fizzl.eu with that payment's transaction; for another route, when that request carried a payment id, repeat it exactly, with the same id. To buy again, start with a request without a payment.", code: "payment_already_used" }) };
 // This request had the payment sent as well, and that failed, or nobody knows how it ended: so nothing is said here about what
@@ -203,7 +203,7 @@ const landedLater = ({ tx, check }, why = "but its answer can't be looked up jus
 const landedShared = (is) => landedAlone(is, "but it may also have been sent for something else, or by someone else, so this service can't tell whether it already had an answer");
 // Reasons of a facilitator that say it had trouble: the payment may be on its way. Any other says that it was not sent, or
 // failed.
-const TROUBLE = /^settle_failed$|unexpected|pending|time[_ ]?d?[_ ]?out|unavailable|internal|network_error|node|rpc|rate[_ ]?limit|congest/i;
+const TROUBLE = /^settle_failed(:|$)|unexpected|pending|time[_ ]?d?[_ ]?out|unavailable|internal|network_error|node|rpc|rate[_ ]?limit|congest/i;
 // Why a payment is not sent (src/payment-lock.js).
 const NOT_SENT = {
   ambiguous: { reason: "invalid_payload", message: "This payment's authorization can't be read. It was not sent." },
@@ -215,7 +215,7 @@ const NOT_SENT = {
 // Reasons after which the payment may have gone through all the same. Libraries say no more than that it failed also when they sent
 // it and heard nothing back (@x402/evm, svm, avm, near, stellar, xrpl), when the chain refused it because it was there already, or
 // when it went through and its receipt isn't what they looked for. The XRP Ledger's own no has a code that starts with tec.
-const NO_WORD = /(^|_)unknown(_\w*error)?$|not_confirmed|submission|receipt|event_mismatch|block_height_exceeded|failed_to_execute|(transaction|settlement|confirmation|deployment)_failed(?!: tec)/;
+const NO_WORD = /(^|_)unknown(_\w*error)?(:|$)|not_confirmed|submission|receipt|event_mismatch|block_height_exceeded|failed_to_execute|(transaction|settlement|confirmation|deployment)_failed(?!: tec)/;
 const unheard = (why) => !why || TROUBLE.test(why) || NO_WORD.test(why) || SETTLES_IT.test(why);
 // Or it did: a facilitator that is asked a second time may say only that the chain has it.
 const mayHavePaid = (why) => unheard(why) || CHAIN_HAS_IT.test(why);
@@ -410,11 +410,17 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
     retention: (answerMs, idMs = holdMs) => retentionOf(lock.keepMs, idMs, answerMs),
     attach(resourceServer) {
       resourceServer.onBeforeVerify(api.beforeVerify);
+      resourceServer.onVerifyFailure(api.notVerified);
       resourceServer.onBeforeSettle(api.beforeSettle);
       resourceServer.onAfterSettle(api.settled);
       resourceServer.onVerifiedPaymentCanceled(api.notSent);
       resourceServer.onSettleFailure(api.failed);
       return api;
+    },
+    // A facilitator may refuse a payment with an HTTP error, or not answer. Over HTTP the 402 says so; the MCP library makes
+    // "Internal Server Error" of it (@x402/mcp). Handed over as a payment that isn't valid, the reason stays there too.
+    async notVerified({ error }) {
+      if (mcpCall.getStore()) return { recovered: true, result: { isValid: false, invalidReason: text(error?.message) } };
     },
     // How this payment stands: "used" when it gave its answer already, here or at another Fizzl service on this store, "in_use"
     // when another request has it now, "forgotten" when it ran out so long ago that nobody here would know, else null. A slow
