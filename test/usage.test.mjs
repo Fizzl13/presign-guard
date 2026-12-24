@@ -174,3 +174,31 @@ test("usage log: a text checked over MCP is logged as its source and length, nev
     assert.doesNotMatch(JSON.stringify(d), /secret plans/);
   }
 });
+
+test("usage log: whatever a payment header holds, the call is logged; and what can't be logged stops nothing", async () => {
+  const written = [], said = [];
+  const fetchFn = async (url, opts = {}) => {
+    if ((opts.method || "GET") === "GET") return new Response("{}", { status: 404 });
+    written.push(Buffer.from(JSON.parse(opts.body).content, "base64").toString("utf8"));
+    return Response.json({}, { status: 201 });
+  };
+  const log = createUsageLog({ service: "presign", env: { USAGE_LOG_TOKEN: "t" }, fetchFn, log: { warn() {}, error: (m) => said.push(m) } });
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+  const app = express();
+  app.use(log.middleware((req) => ({ route: "call", get input() { if (req.path === "/odd") throw new Error("not today"); return {}; } })));
+  app.use((_req, res) => res.set("PAYMENT-REQUIRED", b64({ x402Version: 2, error: "no", accepts: [] })).status(402).json({}));
+  const server = await new Promise((r) => { const s = app.listen(0, "127.0.0.1", () => r(s)); });
+  const call = async (path, p) => assert.equal((await fetch(`http://127.0.0.1:${server.address().port}${path}`, { headers: { "payment-signature": b64(p) } })).status, 402);
+  const odd = [{ toString: 1 }, { a: 1 }, ["x"], 7, true, null, "__proto__", "eip155:8453"];
+  for (const network of odd) for (const p of [{ accepted: { network } }, { requirements: { network } }, { network }]) await call("/", p);
+  for (const p of [null, 7, "x", [], { accepted: 7 }, { accepted: { toString: 1 } }]) await call("/", p);
+  await call("/odd", {});
+  await call("/", { network: "eip155:8453" });
+  await new Promise((r) => setTimeout(r, 30));
+  await log.flush();
+  server.close();
+  const lines = written.join("").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(lines.length, odd.length * 3 + 6 + 1);
+  assert.deepEqual([...new Set(lines.map((l) => l.network))], [undefined, "__proto__", "base"], "only a network that is a name");
+  assert.deepEqual(said, ["[usage-log] a call was not logged: not today"]);
+});

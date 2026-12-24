@@ -116,7 +116,11 @@ function signedPart(network, payload) {
 }
 // An address or a nonce with or without 0x: some facilitators read both.
 const with0x = (v, digits) => (new RegExp(`^[0-9a-f]{${digits}}$`, 'i').test(v) ? `0x${v}` : v);
+// Anyone can put anything in a header: what can't even be read has no name of its own.
 function keyOf(p, network) {
+  try { return named(p, network); } catch { return `:${AMBIGUOUS}`; }
+}
+function named(p, network) {
   const payload = p && p.payload;
   if (!payload || typeof payload !== 'object') return null;
   network = network || (p.accepted && p.accepted.network) || p.network || '';
@@ -140,6 +144,7 @@ function keyOf(p, network) {
 // word counts. When the store can't be told it is tried again later (againMs, the first three
 // within storeMs, while others still see that it is in use); but a strict done(true) then gives false, as
 // it does when another process holds the payment by now: no answer may be given, and the payment is let go.
+// standing(key): 'used' or 'in_use', without taking it.
 // within(hold, fn): code that fn runs may take the same payment once more, and gets this hold, when the store still says that
 // it is this one's.
 // storeMs: a hold counts this long for other processes, as this one may have stopped; while it goes on that is renewed four
@@ -258,6 +263,7 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     const hold = {
       refused: null,
       key,
+      get over() { return over; },
       // Once, to code of the same request. It may have come here long after it was taken: this process may have stood still,
       // or the store was away. null: there is nothing to hand on.
       async lend() {
@@ -281,8 +287,22 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     };
     return hold;
   }
+  // How a payment stands: 'used' when it paid for an answer already, 'in_use' when another request has it now, null when neither,
+  // or when nobody can say. Whether it may be sent is still take()'s to say.
+  async function standing(key) {
+    const own = context.getStore(); // the hold of the request that asks (within), while it lasts
+    if (own?.key === key && !own.over) return null;
+    const there = held.get(key);
+    if (there && there.until > now()) return refusal(there).refused;
+    if (!store) return null;
+    try {
+      const found = await asked(store.get(nameOf(key)), { writes: false });
+      return found && found.until > now() && !leaving.has(read(found).run) ? refusal(read(found)).refused : null;
+    } catch (err) { warn(err); return null; }
+  }
   return {
     take,
+    standing,
     within: (hold, fn) => context.run(hold, fn),
     shared: Boolean(store),
     get up() {

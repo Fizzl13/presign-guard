@@ -65,6 +65,8 @@ function memoBinds(memo, realm, challengeId) {
 const topicAddress = (topic) => getAddress(`0x${String(topic).slice(-40)}`);
 
 class RpcRefused extends Error {}
+// The node says that it has the transaction already: it was sent before, and is on its way or in a block.
+const HAS_IT = /\b(already (known|imported|exists)|known transaction)/i;
 // Broadcasts a signed transaction. A JSON-RPC error is the node refusing it (RpcRefused); anything else is an outage.
 async function rpcSend(rpc, raw) {
   const res = await fetch(rpc, {
@@ -323,15 +325,14 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     return { raw, hash: keccak256(raw).toLowerCase(), source: from, canonical: false };
   }
 
-  // Pull mode: broadcasts the checked transaction and waits for its receipt. Sent before (and so refused as
-  // known now), it may already be on chain: then its receipt is enough. Throws PaymentError when Tempo refuses it.
+  // Pull mode: broadcasts the checked transaction and waits for its receipt. Sent before, it may be on its way (the node has it
+  // already) or on chain: then its receipt is waited for, or enough. Throws PaymentError when Tempo refuses it.
   async function broadcastTempo(paid) {
     try {
       await tempoCfg.sendRaw(paid.raw);
     } catch (err) {
       if (!(err instanceof RpcRefused)) throw err;
-      if (!(await tempoCfg.getReceipt(paid.hash))) throw new PaymentError(`Tempo refused the transaction: ${err.message}`);
-      return;
+      if (!HAS_IT.test(err.message) && !(await tempoCfg.getReceipt(paid.hash))) throw new PaymentError(`Tempo refused the transaction: ${err.message}`);
     }
     const until = Date.now() + tempoCfg.waitMs;
     while (!(await tempoCfg.getReceipt(paid.hash))) {

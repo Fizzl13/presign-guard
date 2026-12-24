@@ -451,8 +451,12 @@ app.post("/v1/injection", (req, res, next) => injectionJson(req, res, () => next
 // An id whose payment went out without word of its end is given free only when the chain says so (src/payment-rail.js).
 const paymentRetry = createPaymentRetry({ store: answers, service: "presign-guard", rail: createRail(), lock: paymentLock });
 paymentRetry.attach(resourceServer);
-// Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again.
-app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal || isPackRoute(req) ? next() : paymentRetry.middleware(req, res, next)));
+// Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again. A used payment gets the same
+// refusal there.
+app.use((req, res, next) => {
+  if (req.fizzlCredits || req.fizzlInternal) return next();
+  return paymentRetry[isPackRoute(req) ? "refusals" : "middleware"](req, res, next);
+});
 // Challenges (and so the Bazaar listing) name presign-guard.fizzl.eu, also when called on the Render address.
 const paywall = unlessInternal((req) => req.fizzlInternal === true, onPublicHost(PUBLIC_URL, paymentMiddleware(PAYWALL_ROUTES, resourceServer, undefined, undefined, false /* no start-up exit: src/facilitator-start.cjs fetches the kinds */)));
 if (MPP_SESSION) app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal ? next() : MPP_SESSION.middleware(req, res, next)));

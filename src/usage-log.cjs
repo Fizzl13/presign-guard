@@ -74,6 +74,7 @@ const NETWORK_NAMES = {
   'eip155:43114': 'avalanche',
   'eip155:42220': 'celo',
 };
+const nameOf = (network) => (Object.hasOwn(NETWORK_NAMES, network) ? NETWORK_NAMES[network] : null);
 const RLUSD_HEX = '524C555344000000000000000000000000000000';
 
 // Tokens that are not dollars ($AFUEL): the service registers each with a live price (setTokenPrice), so a payment
@@ -126,7 +127,7 @@ function paymentOf(req, res) {
   return {
     usd: usdOf(accepted),
     ...(token ? { token: token.symbol, token_amount: token.amount } : {}),
-    network: NETWORK_NAMES[network] || network,
+    network: nameOf(network) || network,
     payer: settlement.payer || null,
     tx: settlement.transaction || null,
   };
@@ -138,7 +139,7 @@ function attemptedNetwork(req) {
   const payload = decodeBase64Json(req.headers['payment-signature'] || req.headers['x-payment']);
   const accepted = payload && (payload.accepted || payload.requirements);
   const network = (accepted && accepted.network) || (payload && payload.network);
-  if (network) return NETWORK_NAMES[network] || clip(String(network), 60);
+  if (network && typeof network === 'string') return nameOf(network) || clip(network, 60);
   const m = /(?:^|,)\s*Payment\s+([A-Za-z0-9_-]+)/i.exec(String(req.headers.authorization || ''));
   if (!m) return null;
   try {
@@ -342,7 +343,9 @@ function createUsageLog({ service, env = process.env, fetchFn = globalThis.fetch
       const end = res.end.bind(res);
       res.write = (chunk, ...rest) => { keep(chunk, rest[0]); return write(chunk, ...rest); };
       res.end = (chunk, ...rest) => { keep(chunk, rest[0]); return end(chunk, ...rest); };
-      res.on('finish', () => {
+      // Nothing a caller sends may stop the service from here: this runs after the answer, where nobody catches.
+      res.on('finish', () => { try { logCall(); } catch (err) { log.error?.(`[usage-log] a call was not logged: ${err.message}`); } });
+      const logCall = () => {
         const quote = res.statusCode === 402;
         if (body === undefined && chunks.length) {
           try {
@@ -364,6 +367,8 @@ function createUsageLog({ service, env = process.env, fetchFn = globalThis.fetch
         const mppOffered = /(?:^|,)\s*Payment\s/i.test(String(req.headers.authorization || ''));
         const offered = Boolean(req.headers['payment-signature'] || req.headers['x-payment']) || mppOffered;
         const refusal = quote && offered && !mppOffered ? x402Refusal(res) : null;
+        // Not sent because of another request (src/payment-retry.js): a 409, and no quote.
+        const notSent = res.statusCode === 409 && res.locals && res.locals.notSent;
         record({
           route: described.route,
           via: described.via || 'http',
@@ -372,12 +377,13 @@ function createUsageLog({ service, env = process.env, fetchFn = globalThis.fetch
           paid: Boolean(payment),
           ...(payment || {}),
           ...(quote ? { quote: true, ...(offered ? { payment_failed: true, ...(mppOffered ? { protocol: 'mpp', ...(res.locals && res.locals.mppRefused ? { reason: res.locals.mppRefused } : {}) } : refusal ? { reason: refusal } : {}), ...(attemptedNetwork(req) ? { network: attemptedNetwork(req) } : {}) } : {}) } : {}),
+          ...(notSent ? { payment_failed: true, reason: notSent, ...(attemptedNetwork(req) ? { network: attemptedNetwork(req) } : {}) } : {}),
           agent: agentOf(req.headers['user-agent']),
           visitor: visitorOf(req.ip || (req.socket && req.socket.remoteAddress), visitorSecret),
           input: described.input,
           result: quote ? undefined : described.result,
         });
-      });
+      };
       next();
     };
   }
@@ -406,7 +412,7 @@ function mcpPayment(requestBody, responseBody) {
   return {
     usd: usdOf(accepted),
     ...(token ? { token: token.symbol, token_amount: token.amount } : {}),
-    network: NETWORK_NAMES[network] || network,
+    network: nameOf(network) || network,
     payer: settlement.payer || null,
     tx: settlement.transaction || null,
   };
