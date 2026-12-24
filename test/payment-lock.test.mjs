@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import Module from "node:module";
 const { createRequire } = Module;
 import { xdr, Address, Keypair, Contract, Account, TransactionBuilder, Networks, Operation } from "@stellar/stellar-sdk";
-import { createPaymentLock, keyOf } from "../src/payment-lock.js";
+import { createPaymentLock, keyOf, endOf } from "../src/payment-lock.js";
 
 const quiet = { warn() {} };
 const KEY = "eip155:8453:0xabc:1";
@@ -59,6 +59,31 @@ test("a payment made to break whoever reads it is refused, and stands in nobody'
     assert.match(key, /:ambiguous$/);
     assert.deepEqual([(await lock.take(key)).refused, (await lock.take(key)).refused, await lock.standing(key)], ["ambiguous", "ambiguous", null]);
   }
+});
+
+test("a used payment stays known until keepMs after it was used and after it ran out, in the store too", async () => {
+  const from = 1_800_000_000_000, keepMs = 1000, year = 366 * 86_400_000;
+  for (const [end, runsOut] of [[undefined, 0], [null, 0], [from - 1, 0], [from + 300, 300], [from + year, year], [from + year + 1, year], [253_402_300_799_000, year]]) {
+    let clock = from;
+    const now = () => clock, store = shared(now);
+    const [a, b] = [1, 2].map(() => createPaymentLock({ store, now, keepMs, log: quiet })), alone = createPaymentLock({ now, keepMs, log: quiet });
+    assert.deepEqual([a.keepMs, a.usedUntil(end)], [keepMs, from + runsOut + keepMs], String(end));
+    for (const l of [a, alone]) await (await l.take(KEY, { end })).done(true);
+    await pause(5);
+    const all = () => Promise.all([a, b, alone].map((l) => l.standing(KEY)));
+    clock = from + runsOut + keepMs - 1;
+    assert.deepEqual(await all(), ["used", "used", "used"], String(end));
+    clock += 1;
+    assert.deepEqual(await all(), [null, null, null], String(end));
+  }
+});
+
+test("until when a payment can go through: as its payer signed it, else nothing", () => {
+  const evm = (validBefore) => ({ payload: { authorization: { from: "0x1", nonce: "0x2", validBefore } } });
+  const ccd = { version: 1, header: { sender: "4xCCD", nonce: 7, expiry: 1_800_000_000 } };
+  for (const payment of [evm("1800000000"), evm(1_800_000_000), { payload: { permit2Authorization: { deadline: "1800000000" } } }, { payload: { signedTransaction: ccd } }, { payload: { transaction: JSON.stringify(ccd) } }, { payload: { transaction: ccd } }]) assert.equal(endOf(payment), 1_800_000_000_000, JSON.stringify(payment));
+  assert.equal(endOf(evm("0")), 0);
+  for (const payment of [null, {}, { payload: null }, { payload: "x" }, evm(), evm(null), evm(""), evm("-1"), evm("1.5"), evm("0x6b49d200"), evm(NaN), evm({ toString: 1, valueOf: 1 }), evm(["1", "2"]), evm("9".repeat(13)), { payload: { transaction: "AQAB" } }, { payload: { signedTransaction: {} } }, { payload: { submittedTransaction: { hash: "aa".repeat(32) } } }, { payload: { signedTxBlob: "12" } }]) assert.equal(endOf(payment), null, JSON.stringify(payment));
 });
 
 test("standing: used or in use, for as long as that counts, also when another process says so; it takes nothing", async () => {

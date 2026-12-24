@@ -138,18 +138,31 @@ function named(p, network) {
   return `${network}:${sha(JSON.stringify(payload))}`;
 }
 
-// take(key, { strict }) -> a hold on that payment, { refused: null, key, done(settled, until) }, or
+// Until when a payment can still go through (ms), as its payer signed it, or null where that isn't a time that can be read here:
+// Solana, Stellar, Algorand, XRPL and NEAR count in blocks.
+function endOf(p) {
+  try {
+    const { authorization, permit2Authorization, signedTransaction, transaction } = p.payload;
+    const ccd = signedTransaction ?? transaction;
+    const seconds = permit2Authorization?.deadline ?? authorization?.validBefore ?? (typeof ccd === 'string' ? JSON.parse(ccd) : ccd)?.header?.expiry;
+    return /^\d{1,12}$/.test(String(seconds)) ? Number(seconds) * 1000 : null;
+  } catch { return null; }
+}
+
+// take(key, { strict, end }) -> a hold on that payment, { refused: null, key, done(settled) }, or
 // { refused: 'in_use' | 'used' | 'ambiguous' | 'unknown' } ('unknown': strict, and the store doesn't say).
-// done(true): it paid for an answer, and stays used until then (keepMs from now). done(false): it is free again. The first
-// word counts. When the store can't be told it is tried again later (againMs, the first three
-// within storeMs, while others still see that it is in use); but a strict done(true) then gives false, as
-// it does when another process holds the payment by now: no answer may be given, and the payment is let go.
-// standing(key): 'used' or 'in_use', without taking it.
+// done(true): it paid for an answer, and that stays known for keepMs after it was used and after its end (endOf): so of a payment
+// that ran out less than keepMs ago "not used" can be said, and of an older one nothing. An end more than LONGEST_END away counts
+// as that far. done(false): it is free again. The first word counts. When the store can't be told it is tried again later
+// (againMs, the first three within storeMs, while others still see that it is in use); but a strict done(true) then gives false,
+// as it does when another process holds the payment by now: no answer may be given, and the payment is let go.
+// usedUntil(end): until when that is. standing(key): 'used' or 'in_use', without taking it.
 // within(hold, fn): code that fn runs may take the same payment once more, and gets this hold, when the store still says that
 // it is this one's.
 // storeMs: a hold counts this long for other processes, as this one may have stopped; while it goes on that is renewed four
 // times as often, so three renewals in a row must fail before another process may take the payment. stuckMs: a hold that nobody ends counts no longer than this.
 // up: whether the store can be written to, as far as is known: asked again every upMs, and downMs after it failed.
+const LONGEST_END = 366 * 86_400_000;
 function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_000, keepMs = 7 * 86_400_000, waitMs = 2500, againMs = [6_000, 20_000, 40_000, 120_000, 600_000, 3_600_000], upMs = 5 * 60_000, downMs = 15_000, max = 20_000, now = () => Date.now(), log = console } = {}) {
   const held = new Map(); // key -> { run, used, until, heard: only the store said so }
   const leaving = new Map(); // run -> { until }: holds that were let go here, and that the store may still have
@@ -187,7 +200,9 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     }
   }
 
-  async function take(key, { strict = false } = {}) {
+  const usedUntil = (end) => Math.min(Math.max(now(), end || 0), now() + LONGEST_END) + keepMs;
+
+  async function take(key, { strict = false, end: runsOut = null } = {}) {
     if (key.endsWith(`:${AMBIGUOUS}`)) return { refused: 'ambiguous' };
     const own = context.getStore();
     const lent = own?.key === key ? await own.lend() : null;
@@ -273,8 +288,9 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
         if (over) return null;
         return still ? hold : refusal(other);
       },
-      async done(settled, until = now() + keepMs) {
+      async done(settled) {
         if (over) return false;
+        const until = usedUntil(runsOut);
         over = true;
         clearInterval(beat);
         if (!settled) return letGo(now() + storeMs);
@@ -304,6 +320,8 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     take,
     standing,
     within: (hold, fn) => context.run(hold, fn),
+    keepMs,
+    usedUntil,
     shared: Boolean(store),
     get up() {
       if (!store) return true;
@@ -316,4 +334,4 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
   };
 }
 
-export { createPaymentLock, keyOf, AMBIGUOUS };
+export { createPaymentLock, keyOf, endOf, AMBIGUOUS };

@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { x402Client } from "@x402/core/client";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
@@ -158,6 +160,13 @@ test("the server stops while a payment settles, and it landed: the next one give
 });
 
 // One authorization, as a payment over x402 with an id and as one over MPP.
+// A refusal without anything new to sign: its code, and when to come back. Over MPP it has no challenge either.
+async function refused(res) {
+  const { code } = await res.json();
+  return [res.status, code, res.headers.get("retry-after"), res.headers.get("www-authenticate"), res.headers.get("payment-required")];
+}
+const USED = [409, "payment_already_used", null, null, null], IN_USE = [409, "payment_in_use", "10", null, null];
+
 async function signBoth(w, buyer) {
   const first = (await send(w, CHECK)).headers.get("www-authenticate");
   const part = (name) => new RegExp(`${name}="([^"]*)"`).exec(first)[1];
@@ -243,9 +252,7 @@ test("the other way round: its answer over x402 came first, on the chain's word,
   assert.equal((await send(w, CHECK, encode(payment))).status, 402);
   w.mode = "ok"; // the facilitator would say "settled" now
   assert.equal((await send(w, CHECK, encode(payment))).status, 200);
-  const no = await overMpp();
-  assert.equal(no.status, 402);
-  assert.match((await no.json()).detail, /already went through for another request/);
+  assert.deepEqual(await refused(await overMpp()), USED);
   assert.equal(w.settles, 1);
 });
 
@@ -255,23 +262,18 @@ test("one payment over MPP while it is being settled over x402, at another proce
   w.mode = "silent"; // the settlement is under way until the test answers it
   const first = send(w, CHECK, encode(payment));
   await until(() => w.answer);
-  const same = await overMpp();
-  assert.equal(same.status, 402);
-  assert.match((await same.json()).detail, /already being used/, "the same process");
+  assert.deepEqual(await refused(await overMpp()), IN_USE, "the same process");
   const answer = w.answer, base = w.base;
   await w.start(); // a second process, next to the first
-  const other = await overMpp();
-  assert.equal(other.status, 402);
-  assert.match((await other.json()).detail, /already being used/, "another process");
+  assert.deepEqual(await refused(await overMpp()), IN_USE, "another process");
   assert.equal(w.settles, 1);
   answer({ success: true, transaction: TX, network: BASE, payer: payment.payload.authorization.from });
   assert.equal((await first).status, 200);
   assert.notEqual(w.base, base);
   // The first process writes "used" just after its answer left; until then this one says that it is being used.
-  const said = async () => (await (await overMpp()).json()).detail;
-  let detail;
-  for (let i = 0; i < 100 && /already being used/.test(detail = await said()); i++) await new Promise((r) => setTimeout(r, 20));
-  assert.match(detail, /already went through for another request/);
+  let said;
+  for (let i = 0; i < 100 && (said = await refused(await overMpp()))[1] === "payment_in_use"; i++) await wait(20);
+  assert.deepEqual(said, USED);
   assert.equal(w.settles, 1);
 });
 
@@ -283,9 +285,31 @@ test("Redis is away: within one process a payment is still sent once, over x402 
   w.mode = "silent";
   const first = send(w, CHECK, encode(payment));
   await until(() => w.answer);
-  assert.match((await (await overMpp()).json()).detail, /already being used/);
+  assert.deepEqual(await refused(await overMpp()), IN_USE);
   w.answer({ success: true, transaction: TX, network: BASE, payer: payment.payload.authorization.from });
   assert.equal((await first).status, 200);
-  assert.match((await (await overMpp()).json()).detail, /already went through for another request/);
+  assert.deepEqual(await refused(await overMpp()), USED);
+  assert.equal(w.settles, 1);
+});
+
+test("a payment that was used already: every paid MCP tool says so as a code its own schema takes, and offers nothing new to sign", { timeout: 60_000 }, async (t) => {
+  const w = await world(t);
+  const client = new Client({ name: "test", version: "1.0.0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${w.base}/mcp`)));
+  t.after(() => client.close());
+  const { tools } = await client.listTools(); // from here on the client checks each answer against the tool's own schema
+  const paid = tools.filter((x) => !/quick|feedback/.test(x.name)).map((x) => [x.name, x._meta.examples[0]]);
+  assert.ok(paid.length >= 6 && paid.some(([name]) => name === "presign_check"), String(paid));
+  const call = ([name, input], _meta) => client.callTool({ name, arguments: input, ...(_meta && { _meta }) });
+  const first = ["presign_check", CHECK.body], asked = (await call(first)).structuredContent;
+  const payment = await new x402Client().register(BASE, new ExactEvmScheme(privateKeyToAccount(generatePrivateKey()))).createPaymentPayload({ ...asked, accepts: asked.accepts.filter((a) => a.network === BASE) });
+  assert.ok(!(await call(first, { "x402/payment": payment })).isError);
+  for (const one of paid) {
+    const again = await call(one, { "x402/payment": payment });
+    const { error, ...says } = again.structuredContent;
+    assert.deepEqual([again.isError, says], [true, { code: "payment_already_used", retention: { used_payment_seconds: 604_800, payment_id_seconds: 0, answer_seconds: 0 } }], one[0]);
+    assert.match(error, /already used/);
+    assert.deepEqual(JSON.parse(again.content[0].text), again.structuredContent);
+  }
   assert.equal(w.settles, 1);
 });

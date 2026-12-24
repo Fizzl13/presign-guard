@@ -7,11 +7,23 @@ import express from "express";
 import { getAddress, keccak256, stringToHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createPaymentLock } from "../src/payment-lock.js";
+import { createPaymentRetry } from "../src/payment-retry.js";
 
 const require = createRequire(import.meta.url);
 const { createMppPay, unlessMppPaid } = require("../src/mpp-pay.cjs");
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 const agent = privateKeyToAccount(generatePrivateKey());
+// What a buyer hears instead of being asked for a new payment (src/payment-retry.js).
+const { refusalOf } = createPaymentRetry({ log: { warn() {}, error() {} } });
+// A refusal without a new challenge to pay: its code and reason, and when to come back.
+async function refused(res) {
+  const body = await res.json();
+  assert.equal(res.headers.get("www-authenticate"), null, "no challenge to pay");
+  assert.match(res.headers.get("content-type"), /^application\/problem\+json/);
+  assert.deepEqual([body.type, body.title, body.status, typeof body.detail], ["about:blank", "Conflict", 409, "string"]);
+  assert.doesNotMatch(JSON.stringify(body), /verdict|green/);
+  return [res.status, body.code, body.reason, res.headers.get("retry-after")];
+}
 
 async function serve({ status = 200, settle = () => ({ success: true, transaction: "0xabc" }), refused = () => null } = {}) {
   const calls = { verify: 0, settle: 0, noted: [], ended: [] };
@@ -19,7 +31,7 @@ async function serve({ status = 200, settle = () => ({ success: true, transactio
     async verify() { calls.verify++; return { isValid: true }; },
     async settle() { calls.settle++; return settle(); },
   };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, noteSent: (payment, option) => { calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]); return { refused: refused(), done: (settled) => calls.ended.push(settled) }; }, log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, refusalOf, noteSent: (payment, option) => { calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]); return { refused: refused(), done: (settled) => calls.ended.push(settled) }; }, log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -109,13 +121,13 @@ test("openapi.json gets a tempo session offer when sessions are on", async () =>
 // Tested end to end on testnet with the SDK's own client (25 Oct 2026); here with a stand-in facilitator.
 const XRPL_TO = "r9xmBsRr8Ao7jRgjjxreMiAwGiCK2FGwqw";
 const PAYER = "rUVHd9p3uKPqJGshyfcLtE195MhDmwSwMZ";
-async function serveXrpl({ status = 200, settle = () => ({ success: true, transaction: "57CF68FC", payer: PAYER }), noteSent } = {}) {
+async function serveXrpl({ status = 200, settle = () => ({ success: true, transaction: "57CF68FC", payer: PAYER }), noteSent, now, refusalOf: hears = refusalOf } = {}) {
   const calls = { verify: [], settle: [] };
   const facilitator = {
     async verify(payload, req) { calls.verify.push({ payload, req }); return { isValid: true, payer: PAYER }; },
     async settle(payload, req) { calls.settle.push({ payload, req }); return settle(); },
   };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, xrpl: { recipient: XRPL_TO, facilitator }, noteSent, log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, xrpl: { recipient: XRPL_TO, facilitator }, noteSent, refusalOf: hears, now, log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -168,26 +180,29 @@ test("xrpl: push mode, a tampered challenge, another signer and a failed answer 
 
 test("xrpl: a payment that already gave its answer isn't sent, and an ending nobody knows isn't called a failure", async (t) => {
   const ended = [], noted = [];
-  let refused = "used", reason = null;
+  let stands = "used", reason = null;
   const s = await serveXrpl({
-    noteSent: (payment, option) => { noted.push([payment.payload.signedTxBlob, option.network]); return { refused, done: (settled) => ended.push(settled) }; },
+    noteSent: (payment, option) => { noted.push([payment.payload.signedTxBlob, option.network]); return { refused: stands, done: (settled) => ended.push(settled) }; },
     settle: () => (reason ? { success: false, transaction: "57CF68FC", errorReason: reason } : { success: true, transaction: "57CF68FC", payer: PAYER }),
   });
   t.after(s.close);
-  const send = async () => { const res = await post(s.base, { authorization: xrplCredential(challengeOf(await post(s.base)), { type: "transaction", blob: "12" }) }); return [res.status, (await res.json()).detail]; };
-  const [status, detail] = await send();
-  assert.equal(status, 402);
-  assert.match(detail, /already went through for another request/);
-  refused = "in_use";
-  assert.match((await send())[1], /already being used/);
+  const send = async () => post(s.base, { authorization: xrplCredential(challengeOf(await post(s.base)), { type: "transaction", blob: "12" }) });
+  assert.deepEqual(await refused(await send()), [409, "payment_already_used", undefined, null]);
+  stands = "in_use";
+  assert.deepEqual(await refused(await send()), [409, "payment_in_use", undefined, "10"]);
   assert.deepEqual([s.calls.settle.length, ended, noted], [0, [], [["12", "xrpl:0"], ["12", "xrpl:0"]]]);
-  refused = null;
-  assert.equal((await send())[0], 200);
-  for (const [why, says] of [["transaction_failed: tecPATH_DRY", /Settlement failed/], ["transaction_failed: Connection closed", /did not confirm this payment/], ["transaction_failed: tesSUCCESS", /did not confirm this payment/], ["duplicate_settlement", /Settlement failed/]]) {
+  stands = null;
+  assert.equal((await send()).status, 200);
+  for (const [why, code, more] of [["transaction_failed: Connection closed", "payment_unknown", "settlement_unclear"], ["transaction_failed: tesSUCCESS", "payment_unknown", "settlement_unclear"], ["transaction_failed: tefPAST_SEQ", "payment_unknown", "settlement_unclear"], ["duplicate_settlement", "payment_already_used", "used_on_chain"]]) {
     reason = why;
-    assert.match((await send())[1], says, why);
+    assert.deepEqual(await refused(await send()), [409, code, more, null], why);
   }
-  assert.deepEqual(ended, [true, false, false, false, false]);
+  reason = "transaction_failed: tecPATH_DRY"; // the ledger's own no
+  const no = await send();
+  assert.equal(no.status, 402);
+  assert.ok(no.headers.get("www-authenticate"));
+  assert.match((await no.json()).detail, /Settlement failed: transaction_failed: tecPATH_DRY/);
+  assert.deepEqual(ended, [true, false, false, false, false, false]);
 });
 
 test("openapi.json gets an xrpl offer priced in RLUSD when the xrpl method is on", async () => {
@@ -203,43 +218,47 @@ test("openapi.json gets an xrpl offer priced in RLUSD when the xrpl method is on
   assert.deepEqual(info.protocols.at(-1), { mpp: { method: "xrpl", intent: "charge", currency: s.mpp.xrpl.currency } });
 });
 
-test("a settlement that fails, stays pending or can't be reached: a 402 without the verdict", async (t) => {
-  for (const [settle, says] of [
-    [() => ({ success: false, errorReason: "insufficient_funds" }), /Settlement failed: insufficient_funds/],
-    [() => ({ success: false, errorReason: "transaction_pending" }), /did not confirm this payment/],
-    [() => { throw new Error("no answer"); }, /did not confirm this payment/],
+test("a settlement that fails, stays pending or can't be reached: no verdict, and a new challenge only when it surely failed", async (t) => {
+  for (const [settle, status] of [
+    [() => ({ success: false, errorReason: "insufficient_funds" }), 402],
+    [() => ({ success: false, errorReason: "transaction_pending" }), 409],
+    [() => ({ success: false, errorReason: "invalid_exact_evm_transaction_failed" }), 409],
+    [() => { throw new Error("no answer"); }, 409],
   ]) {
     const s = await serve({ settle }); t.after(s.close);
     const res = await post(s.base, { authorization: await credential(challengeOf(await post(s.base))) });
-    const body = await res.text();
-    assert.equal(res.status, 402);
+    assert.equal(res.status, status);
     assert.equal(s.calls.settle, 1);
-    assert.match(JSON.parse(body).detail, says);
-    assert.doesNotMatch(body, /verdict|green/);
     assert.equal(res.headers.get("payment-receipt"), null);
+    if (status === 409) {
+      assert.deepEqual(await refused(res), [409, "payment_unknown", "settlement_unclear", null]);
+      continue;
+    }
+    assert.ok(res.headers.get("www-authenticate"));
+    const body = await res.text();
+    assert.match(JSON.parse(body).detail, /Settlement failed: insufficient_funds/);
+    assert.doesNotMatch(body, /verdict|green/);
   }
 });
 
 test("noteSent says that a payment already gave its answer: it is not sent; a settlement nobody confirms is not called free", async (t) => {
-  let refused = "used", settle = () => ({ success: true, transaction: "0xabc" });
-  const s = await serve({ refused: () => refused, settle: () => settle() }); t.after(s.close);
-  const send = async () => { const res = await post(s.base, { authorization: await credential(challengeOf(await post(s.base))) }); return { status: res.status, ...(await res.json()) }; };
-  const no = await send();
-  assert.equal(no.status, 402);
-  assert.match(no.detail, /already went through for another request/);
-  refused = "in_use";
-  assert.match((await send()).detail, /already being used/);
+  let stands = "used", settle = () => ({ success: true, transaction: "0xabc" });
+  const s = await serve({ refused: () => stands, settle: () => settle() }); t.after(s.close);
+  const send = async () => post(s.base, { authorization: await credential(challengeOf(await post(s.base))) });
+  const no = await send(), body = await no.clone().json();
+  assert.deepEqual(await refused(no), [409, "payment_already_used", undefined, null]);
+  assert.deepEqual(body.retention, { used_payment_seconds: 604_800, payment_id_seconds: 0, answer_seconds: 0 });
+  stands = "in_use";
+  assert.deepEqual(await refused(await send()), [409, "payment_in_use", undefined, "10"]);
   assert.equal(s.calls.settle, 0);
-  refused = null;
+  stands = null;
   assert.equal((await send()).status, 200);
   assert.deepEqual(s.calls.ended, [true], "it hears that the payment settled");
-  settle = () => { throw new Error("timed out"); };
-  const lost = await send();
-  assert.equal(lost.status, 402);
-  assert.match(lost.detail, /did not confirm this payment/);
-  assert.doesNotMatch(lost.detail, /Nothing was charged/);
-  settle = () => ({ success: false, errorReason: "settlement_pending", transaction: "0x1" });
-  assert.match((await send()).detail, /did not confirm this payment/, "sent, and not yet in a block");
+  for (settle of [() => { throw new Error("timed out"); }, () => ({ success: false, errorReason: "settlement_pending", transaction: "0x1" })]) {
+    const lost = await send();
+    assert.doesNotMatch((await lost.clone().json()).detail, /[Nn]othing was charged/);
+    assert.deepEqual(await refused(lost), [409, "payment_unknown", "settlement_unclear", null]);
+  }
   assert.deepEqual(s.calls.ended, [true, false, false], "or that it did not");
 });
 
@@ -253,9 +272,9 @@ const pad = (addr) => `0x${addr.slice(2).toLowerCase().padStart(64, "0")}`;
 const memoFor = (id) => `0x${keccak256(stringToHex("mpp")).slice(2, 10)}01${keccak256(stringToHex("presign.test")).slice(2, 22)}${"0".repeat(20)}${keccak256(stringToHex(id)).slice(2, 16)}`;
 const paidBy = (c) => ({ status: "0x1", from: agent.address, logs: [{ address: TEMPO_USDC.toLowerCase(), topics: [keccak256(stringToHex("TransferWithMemo(address,address,uint256,bytes32)")), pad(agent.address), pad(TEMPO_PAY_TO), memoFor(c.id)], data: `0x${(5000n).toString(16).padStart(64, "0")}` }] });
 
-async function serveTempo({ lock = createPaymentLock(), receipts = new Map(), status = () => 200, work = async () => {} } = {}) {
+async function serveTempo({ now, lock = createPaymentLock(), receipts = new Map(), status = () => 200, work = async () => {} } = {}) {
   const calls = { handler: 0 };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, tempo: { recipient: TEMPO_PAY_TO, getReceipt: async (hash) => receipts.get(hash) || null }, lock, log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, tempo: { recipient: TEMPO_PAY_TO, getReceipt: async (hash) => receipts.get(hash) || null }, lock, now, log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -264,10 +283,9 @@ async function serveTempo({ lock = createPaymentLock(), receipts = new Map(), st
   const server = await new Promise((r) => { const s = http.createServer(app).listen(0, () => r(s)); });
   return { base: `http://127.0.0.1:${server.address().port}`, calls, mpp, receipts, close: () => server.close() };
 }
-const tempoSend = async (s, c) => {
-  const res = await post(s.base, { authorization: `Payment ${Buffer.from(JSON.stringify({ challenge: c, payload: { hash: HASH, type: "hash" }, source: `did:pkh:eip155:4217:${agent.address}` })).toString("base64url")}` });
-  return { status: res.status, detail: (await res.json()).detail };
-};
+const tempoPost = (s, c) => post(s.base, { authorization: `Payment ${Buffer.from(JSON.stringify({ challenge: c, payload: { hash: HASH, type: "hash" }, source: `did:pkh:eip155:4217:${agent.address}` })).toString("base64url")}` });
+const tempoSend = async (s, c) => { const res = await tempoPost(s, c); return { status: res.status, detail: (await res.json()).detail }; };
+const tempoRefused = async (s, c) => refused(await tempoPost(s, c));
 // Redis as src/answer-store.js offers it, for more than one process. away: it doesn't answer.
 const sharedStore = () => {
   const kept = new Map(), s = { ready: true, away: false };
@@ -343,6 +361,31 @@ test("an answer only goes out once it is written down that its Tempo payment is 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal((await tempoSend(b, c)).status, 200, "let go: the same credential pays, at any process");
   assert.match((await tempoSend(a, c)).detail, /already paid/);
+});
+
+test("a payment for a challenge that ran out: used stays used, then nobody says either way, and one that may have moved money gets no new challenge", async (t) => {
+  let clock = Date.now();
+  const now = () => clock, day = 86_400_000;
+  const s = await serveTempo({ now, lock: createPaymentLock({ now }) }); t.after(s.close);
+  const { c } = challengeOf(await post(s.base)), { c: other } = challengeOf(await post(s.base));
+  s.receipts.set(HASH, paidBy(c));
+  assert.equal((await tempoSend(s, c)).status, 200);
+  const end = Math.max(...[c, other].map((x) => Date.parse(x.expires)));
+  for (const [at, reasons] of [[end + 1000, [["payment_already_used", undefined], ["payment_unknown", "challenge_expired"]]], [end + 7 * day, Array(2).fill(["payment_unknown", "retention_expired"])]]) {
+    clock = at;
+    for (const [i, one] of [c, other].entries()) assert.deepEqual(await tempoRefused(s, one), [409, ...reasons[i], null], String(at - end));
+  }
+  assert.equal(s.calls.handler, 1);
+  // The same over xrpl, which settles after the answer: one that was never sent gets a new challenge.
+  clock = Date.now();
+  const x = await serveXrpl({ now, refusalOf: createPaymentRetry({ now, lock: createPaymentLock({ now }) }).refusalOf }); t.after(x.close);
+  const late = xrplCredential(challengeOf(await post(x.base)), { type: "transaction", blob: "12" });
+  clock += 301_000;
+  const no = await post(x.base, { authorization: late });
+  assert.equal(no.status, 402);
+  assert.ok(no.headers.get("www-authenticate"));
+  assert.match((await no.json()).detail, /has expired/);
+  assert.equal(x.calls.verify.length, 0);
 });
 
 test("a failed answer frees a Tempo hash; no two 402s have the same challenge; tempo without a lock is a mistake in the set-up", async (t) => {

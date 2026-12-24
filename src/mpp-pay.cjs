@@ -25,6 +25,9 @@
 // x402's xrpl:0 payments (src/xrpl-facilitator.js), after a 2xx answer like evm. The challenge names the InvoiceID
 // the Payment must carry (sha256 of realm, "mpp" and the challenge's reference), so one signed Payment pays one
 // challenge only.
+//
+// A credential that isn't taken gets a 402 with a new challenge, and a client pays for that. So one that may have paid already
+// (used, in use, sent with an unknown end, too old to know) gets a 409 with the reason and no challenge.
 const crypto = require('crypto');
 const { keccak256, stringToHex, getAddress, decodeFunctionData } = require('viem');
 // viem/tempo reads a signed Tempo transaction (type 0x76) for pull mode; loaded when first needed.
@@ -120,10 +123,11 @@ function atomicUsdc(price) {
 
 const quote = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 
-class PaymentError extends Error {}
-const UNCONFIRMED = 'The facilitator did not confirm this payment. Look it up on chain before you pay again.'; // it may be on its way
-// Nobody knows how it ended: not in a block yet, or (XRPL) no word from the ledger, whose own no is a tec, tef or tem code.
-const unknownEnd = (reason) => /pending/i.test(reason) || /^transaction_failed: (?!te[cfm])/.test(reason);
+// paid: the payment itself, when its challenge came too late or the price changed: it may have been made, or used, all the same.
+class PaymentError extends Error { constructor(message, paid = null) { super(message); this.paid = paid; } }
+// A Tempo payment moves the money before the answer. So a buyer whose payment may be fine isn't asked for a new one: that is a
+// 409 without a challenge, because a client pays for each 402 it gets.
+class TempoOpen extends Error { constructor(error, code, reason, again = true) { super(error); this.says = { error, code, reason }; this.again = again; } }
 
 // facilitator: { verify(paymentPayload, requirements), settle(paymentPayload, requirements) } (x402 v2),
 // for the evm method. tempo: { recipient, chainId = 4217, currency, rpc, getReceipt(hash), sendRaw(raw),
@@ -131,10 +135,11 @@ const unknownEnd = (reason) => /pending/i.test(reason) || /^transaction_failed: 
 // "mainnet", issuer } turns on the xrpl method (RLUSD; the facilitator is an x402 XRPL one, src/xrpl-facilitator.js).
 // noteSent(payment, requirements): called before a payment settles through the facilitator; { refused } when it may not be
 // sent, else a hold on it whose done(settled) is told how it ended. The same authorization can also come in over x402, where
-// a payment id could ask for the answer a second time (src/payment-retry.js).
+// a payment id could ask for the answer a second time (src/payment-retry.js). refusalOf(payment, { why, sent }), from there
+// too: the 409 for a payment that was used, is being used, is too old to know or may have gone through, else null.
 // lock (src/payment-lock.js): tempo needs it. That payment was made before the request, so nothing but the lock keeps it from
 // paying a second answer. While its store is away tempo isn't offered, and a payment that is sent all the same waits.
-function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent = () => null, lock = null, tempo = null, xrpl = null, now = () => Date.now(), log = console }) {
+function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent = () => null, refusalOf = async () => null, lock = null, tempo = null, xrpl = null, now = () => Date.now(), log = console }) {
   if (!secret) throw new Error('MPP needs a secret');
   const payTo = recipient ? getAddress(recipient) : null;
   if (facilitator && !payTo) throw new Error('MPP evm needs a recipient');
@@ -249,8 +254,9 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     try { bound = JSON.parse(fromB64u(c.opaque)).route; } catch { bound = null; }
     if (bound !== route) throw new PaymentError('That challenge is for another route.');
     if (!methods.includes(c.method) || c.intent !== INTENT) throw new PaymentError(`Only intent "charge" with method ${methods.map((m) => `"${m}"`).join(' or ')} is accepted here.`);
-    if (canonical(request) !== canonical(requestFor[c.method](prices.get(route), request && request.methodDetails && request.methodDetails.reference))) throw new PaymentError('The price changed. Ask again for a fresh 402.');
-    if (!(Date.parse(c.expires) > now())) throw new PaymentError('That challenge has expired. Ask again for a fresh 402.');
+    const late = canonical(request) !== canonical(requestFor[c.method](prices.get(route), request && request.methodDetails && request.methodDetails.reference)) ? 'The price changed. Ask again for a fresh 402.'
+      : !(Date.parse(c.expires) > now()) ? 'That challenge has expired. Ask again for a fresh 402.' : null;
+    const read = (paid) => { if (late) throw new PaymentError(late, paid); return paid; };
     if (c.method === TEMPO) {
       if (p.type !== 'hash' && p.type !== 'transaction') throw new PaymentError('Only a "hash" (push mode) or "transaction" (pull mode) credential is accepted for tempo.');
       let source = null;
@@ -259,10 +265,10 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
         if (!s || Number(s[1]) !== tempoCfg.chainId) throw new PaymentError(`source must be did:pkh:eip155:${tempoCfg.chainId}:<your address>.`);
         source = getAddress(s[2]);
       }
-      const paid = { method: TEMPO, source, amount: request.amount, challengeId: c.id, until: Date.parse(c.expires) + 60000 };
-      if (p.type === 'transaction') return { ...paid, ...readTempoTransaction(p.signature, request, c.id, source) };
+      const paid = { method: TEMPO, source, amount: request.amount, challengeId: c.id, end: Date.parse(c.expires) };
+      if (p.type === 'transaction') return read({ ...paid, ...readTempoTransaction(p.signature, request, c.id, source) });
       if (!/^0x[0-9a-fA-F]{64}$/.test(String(p.hash || ''))) throw new PaymentError('The hash must be a 32-byte transaction hash.');
-      return { ...paid, hash: p.hash.toLowerCase() };
+      return read({ ...paid, hash: p.hash.toLowerCase() });
     }
     if (c.method === XRPL) {
       if (p.type !== 'transaction') throw new PaymentError('Only a "transaction" credential (pull mode) is accepted for xrpl: send the signed Payment blob, we submit it.');
@@ -280,7 +286,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
         extra: { issuer: xrplCfg.issuer, invoiceId: xrplBinding(request.methodDetails.reference), areFeesSponsored: false },
       };
       const paymentPayload = { x402Version: 2, accepted: requirements, payload: { signedTxBlob: p.blob.toUpperCase() } };
-      return { method: XRPL, paymentPayload, requirements, facilitator: xrplCfg.facilitator, from: source, nonce: `xrpl ${request.methodDetails.reference}`, amount: request.amount, usd: Number(request.amount), network: xrplCfg.label };
+      return read({ method: XRPL, paymentPayload, requirements, facilitator: xrplCfg.facilitator, from: source, nonce: `xrpl ${request.methodDetails.reference}`, amount: request.amount, usd: Number(request.amount), network: xrplCfg.label });
     }
     if (p.type !== 'authorization') throw new PaymentError('Only an "authorization" (EIP-3009) credential is accepted.');
     let from, to;
@@ -295,7 +301,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
       accepted: requirementsFor(request),
       payload: { authorization: { from, to, value: String(p.value), validAfter: String(p.validAfter), validBefore: String(p.validBefore), nonce: p.nonce }, signature: p.signature },
     };
-    return { method: METHOD, paymentPayload, requirements: paymentPayload.accepted, facilitator, from, nonce: p.nonce, amount: request.amount, usd: Number(request.amount) / 1e6, network: 'Base' };
+    return read({ method: METHOD, paymentPayload, requirements: paymentPayload.accepted, facilitator, from, nonce: p.nonce, amount: request.amount, usd: Number(request.amount) / 1e6, network: 'Base' });
   }
 
   // Pull mode: a signed Tempo transaction whose one call is transferWithMemo(our recipient, the amount, the MPP memo
@@ -322,7 +328,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     if (!args || getAddress(args[0]) !== tempoCfg.recipient || String(args[1]) !== request.amount || !memoBinds(args[2], realm, challengeId)) {
       throw new PaymentError(`The Tempo transaction must hold one call: transferWithMemo of ${request.amount} units of ${tempoCfg.currency} to ${tempoCfg.recipient} with the MPP memo for this challenge.`);
     }
-    return { raw, hash: keccak256(raw).toLowerCase(), source: from, canonical: false };
+    return { raw, source: from };
   }
 
   // Pull mode: broadcasts the checked transaction and waits for its receipt. Sent before, it may be on its way (the node has it
@@ -345,7 +351,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
   // recipient, from the payer, with the MPP memo for this realm and challenge. Throws PaymentError.
   async function checkTempo(paid) {
     const receipt = await tempoCfg.getReceipt(paid.hash);
-    if (!receipt) throw new PaymentError(`That transaction isn't on ${tempoCfg.name} (yet). Send the same credential again in a moment.`);
+    if (!receipt) throw new TempoOpen(`That transaction isn't on ${tempoCfg.name} (yet). Send the same credential again in a moment.`, 'payment_open', 'not_on_chain_yet');
     if (receipt.status !== '0x1' && receipt.status !== 'success') throw new PaymentError('That transaction failed on Tempo.');
     const payer = paid.source || getAddress(receipt.from);
     const hit = (receipt.logs || []).find((l) => {
@@ -361,22 +367,36 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     return payer;
   }
 
-  const LATER = 'The Tempo payment could not be checked right now. Send the same credential again in a moment.';
+  const LATER = new TempoOpen('The Tempo payment could not be checked right now. Send the same credential again in a moment.', 'payment_unknown', 'not_checked');
+  const REFUSED = {
+    used: new TempoOpen('That transaction has already paid for an answer. Nothing was charged for this request. To buy again, start with a request without a payment.', 'payment_already_used', undefined, false),
+    in_use: new TempoOpen('That transaction is paying for another request right now. If that one gives no answer, send the same credential again.', 'payment_in_use'),
+  };
+  // One transfer pays one challenge, and its memo names that one (checkTempo): with the hash, which is public, but another
+  // challenge, nobody keeps it busy.
+  const nameOf = (paid) => `tempo ${tempoCfg.chainId} ${paid.hash} ${fingerprint(paid.challengeId, 7)}`;
+  // Pull mode: the node hashes the canonical envelope, so that one is broadcast and claimed.
+  async function canonicalTempo(paid) {
+    if (!paid.raw) return paid;
+    const { Transaction } = tempoTx();
+    let raw;
+    try { raw = await Transaction.serialize(Transaction.deserialize(paid.raw)); } catch { throw new PaymentError("That Tempo transaction can't be read."); }
+    return { ...paid, raw, hash: keccak256(raw).toLowerCase() };
+  }
+  // A payment for a challenge that isn't good any more. It gives no answer, but its money may have moved.
+  async function tooLate(paid) {
+    const is = await lock.standing(nameOf(await canonicalTempo(paid)));
+    if (is) return REFUSED[is];
+    return now() >= paid.end + lock.keepMs
+      ? new TempoOpen("That challenge ran out longer ago than this service remembers used payments (retention.used_payment_seconds), so it can't tell any more whether this transaction paid for an answer. Look it up on Tempo before you pay again. To buy, start with a request without a payment.", 'payment_unknown', 'retention_expired', false)
+      : new TempoOpen('That challenge is no longer valid, so this transaction gets no answer. Look it up on Tempo before you pay again: if it went through and you got no answer for it, write to frits@fizzl.eu with it. To buy, start with a request without a payment.', 'payment_unknown', 'challenge_expired', false);
+  }
   // Serves a request paid on Tempo: the transaction is claimed first, and let go when the answer fails. That it paid is written
   // down before the answer goes out; when that can't be done, the answer doesn't.
   async function serveTempo(req, res, next, route, paid) {
-    // Pull mode: the node hashes the canonical envelope, so broadcast and claim that one (serialize is async).
-    if (paid.raw && !paid.canonical) {
-      const { Transaction } = tempoTx();
-      return Promise.resolve().then(() => Transaction.serialize(Transaction.deserialize(paid.raw))).then(
-        (raw) => serveTempo(req, res, next, route, { ...paid, raw, hash: keccak256(raw).toLowerCase(), canonical: true }),
-        () => refuse(req, res, route, "That Tempo transaction can't be read."),
-      );
-    }
-    // One transfer pays one challenge, and its memo names that one (checkTempo): with the hash, which is public, but another
-    // challenge, nobody keeps it busy.
-    const hold = await lock.take(`tempo ${tempoCfg.chainId} ${paid.hash} ${fingerprint(paid.challengeId, 7)}`, { strict: true });
-    if (hold.refused) return refuse(req, res, route, { used: 'That transaction has already paid for an answer.', in_use: 'That transaction is paying for another request right now. If that one gives no answer, send the same credential again.' }[hold.refused] || LATER);
+    paid = await canonicalTempo(paid);
+    const hold = await lock.take(nameOf(paid), { strict: true, end: paid.end });
+    if (hold.refused) return stop(res, REFUSED[hold.refused] || LATER);
     const free = () => hold.done(false);
     Promise.resolve().then(() => (paid.raw ? broadcastTempo(paid) : null)).then(() => checkTempo(paid)).then((payer) => {
       req.mppPaid = { payer, amount: paid.amount };
@@ -387,13 +407,13 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
         if (res.headersSent) return end.apply(this, args);
         free();
         log.warn(`MPP: ${route} answered without res.send; refused`);
-        return refuse(req, res, route, 'This answer could not be served over MPP. Your payment stays valid: send the same credential again.');
+        return stop(res, new TempoOpen('This answer could not be served over MPP. Your payment stays valid: send the same credential again.', 'payment_open', 'not_served'));
       };
       res.send = function (body) {
         restore();
         if (res.statusCode < 200 || res.statusCode >= 300) { free(); return send.call(this, body); }
-        hold.done(true, paid.until).then((kept) => {
-          if (!kept) return refuse(req, res, route, LATER);
+        hold.done(true).then((kept) => {
+          if (!kept) return stop(res, LATER);
           res.set('Payment-Receipt', b64u(JSON.stringify({ method: TEMPO, reference: paid.hash, status: 'success', timestamp: new Date(now()).toISOString() })));
           res.locals.mppPayment = { usd: Number(paid.amount) / 1e6, network: tempoCfg.name, payer, tx: paid.hash, protocol: 'mpp' };
           return send.call(res, body);
@@ -404,9 +424,23 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     }, (err) => {
       free();
       if (err instanceof PaymentError) return refuse(req, res, route, err.message);
+      if (err instanceof TempoOpen) return stop(res, err);
       log.warn(`MPP tempo check failed on ${route}: ${err.message}`);
-      refuse(req, res, route, LATER);
+      stop(res, LATER);
     });
+  }
+
+  // The 409: a TempoOpen, or what refusalOf gave.
+  function stop(res, { says: { error, ...says }, headers, again }) {
+    res.locals.notSent = says.reason || says.code; // for the usage log
+    res.set({ 'Cache-Control': 'no-store', ...(again ? { 'Retry-After': '10' } : headers?.['retry-after'] && { 'Retry-After': headers['retry-after'] }) });
+    const retention = lock && { used_payment_seconds: Math.floor(lock.keepMs / 1000), payment_id_seconds: 0, answer_seconds: 0 };
+    res.status(409).type('application/problem+json').send(JSON.stringify({ type: 'about:blank', title: 'Conflict', status: 409, detail: error, retention, ...says }));
+  }
+  // For an evm payment that wasn't taken: a new challenge, unless paying that could be paying twice.
+  async function notTaken(req, res, route, paid, message, how) {
+    const no = await refusalOf(paid.paymentPayload, how);
+    return no ? stop(res, no) : refuse(req, res, route, message);
   }
 
   function refuse(req, res, route, reason) {
@@ -436,16 +470,18 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
       return next();
     }
     let paid;
+    const no = (err) => (err instanceof PaymentError ? refuse(req, res, route, err.message) : next(err));
     try { paid = readCredential(auth, route); } catch (err) {
-      if (err instanceof PaymentError) return refuse(req, res, route, err.message);
-      return next(err);
+      if (!err.paid) return no(err);
+      return (err.paid.method === TEMPO ? tooLate(err.paid).then((open) => stop(res, open)) : notTaken(req, res, route, err.paid, err.message)).catch(no);
     }
-    if (paid.method === TEMPO) return serveTempo(req, res, next, route, paid).catch(next);
-    if (inFlight.has(paid.nonce)) return refuse(req, res, route, 'This authorization is already being used.');
+    if (paid.method === TEMPO) return serveTempo(req, res, next, route, paid).catch(no);
+    if (inFlight.has(paid.nonce)) return notTaken(req, res, route, paid, 'This authorization is already being used.', { why: 'payment_in_use' }).catch(next);
     inFlight.add(paid.nonce);
     const done = () => inFlight.delete(paid.nonce);
-    Promise.resolve(paid.facilitator.verify(paid.paymentPayload, paid.requirements)).then((v) => {
-      if (!v || !v.isValid) { done(); return refuse(req, res, route, `Payment not accepted: ${(v && (v.invalidMessage || v.invalidReason)) || 'invalid'}.`); }
+    refusalOf(paid.paymentPayload).then((no) => no || paid.facilitator.verify(paid.paymentPayload, paid.requirements)).then((v) => {
+      if (v?.says) { done(); return stop(res, v); }
+      if (!v || !v.isValid) { done(); return notTaken(req, res, route, paid, `Payment not accepted: ${(v && (v.invalidMessage || v.invalidReason)) || 'invalid'}.`, { why: v?.invalidReason }); }
       // xrpl: the payer is the Payment's account; a credential that names another source is someone else's Payment.
       if (paid.method === XRPL && paid.from && v.payer && v.payer !== paid.from) { done(); return refuse(req, res, route, 'The Payment is signed by another account than the credential\'s source.'); }
       req.mppPaid = { payer: paid.from || v.payer, amount: paid.amount };
@@ -453,6 +489,8 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
       // res.send; anything that bypasses it (res.end, streams) is refused, never served unpaid.
       const send = res.send, end = res.end;
       const restore = () => { res.send = send; res.end = end; };
+      // What the facilitator said of it, or threw.
+      const failed = (said) => notTaken(req, res, route, paid, `Settlement failed: ${said?.errorMessage || said?.errorReason || 'the facilitator did not confirm it. Look it up on chain before you pay again'}.`, { why: said?.errorReason, sent: true });
       res.end = function (...args) {
         restore(); done();
         if (res.headersSent) return end.apply(this, args);
@@ -472,18 +510,17 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
           } finally { hold?.done(settled); }
         }).then((s) => {
           done();
-          if (s?.refused) return refuse(req, res, route, s.refused === 'in_use' ? 'This authorization is already being used.' : 'This payment already went through for another request. It was not sent again.');
-          if (s && !s.success && unknownEnd(s.errorReason)) return refuse(req, res, route, UNCONFIRMED);
-          if (!s || !s.success) return refuse(req, res, route, `Settlement failed: ${(s && (s.errorMessage || s.errorReason)) || 'unknown'}.`);
+          if (s?.refused) return notTaken(req, res, route, paid, 'This payment was not sent: another request has it.', { why: s.refused === 'in_use' ? 'payment_in_use' : 'payment_already_used' });
+          if (!s?.success) return failed(s);
           const timestamp = new Date(now()).toISOString();
           res.set('Payment-Receipt', b64u(JSON.stringify({ method: paid.method, reference: s.transaction, status: 'success', timestamp })));
           res.locals.mppPayment = { usd: paid.usd, network: paid.network, payer: s.payer || paid.from, tx: s.transaction || null, protocol: 'mpp' };
           send.call(res, body);
-        }, (err) => { done(); log.warn(`MPP settle failed on ${route}: ${err.message}`); refuse(req, res, route, UNCONFIRMED); });
+        }, (err) => { done(); log.warn(`MPP settle failed on ${route}: ${err.message}`); return failed(err); }).catch(next);
         return res;
       };
       next();
-    }, (err) => { done(); log.warn(`MPP verify failed on ${route}: ${err.message}`); refuse(req, res, route, 'The payment could not be checked right now. Try again.'); });
+    }, (err) => { done(); log.warn(`MPP verify failed on ${route}: ${err.message}`); refuse(req, res, route, 'The payment could not be checked right now. Try again.'); }).catch(next);
   }
 
   return { middleware, challengeFor, header, readCredential, methods, tempo: tempoCfg && { chainId: tempoCfg.chainId, network: tempoCfg.name, currency: tempoCfg.currency, recipient: tempoCfg.recipient }, xrpl: xrplCfg && { network: xrplCfg.network, currency: JSON.stringify({ currency: RLUSD_HEX, issuer: xrplCfg.issuer }), recipient: xrplCfg.recipient } };
