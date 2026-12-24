@@ -146,7 +146,8 @@ export async function redisStore(rawUrl, { timeoutMs = 10_000, answerMs = 2000, 
       if (r < -1) return { ok: false, reason: "insufficient", credits: -2 - r };
       return { ok: true, credits: r };
     },
-    // Not need(): once it knows that Redis is away, node-redis keeps this and sends it when it is back. Nobody waits for that.
+    // Not need(): when Redis can't be reached, node-redis keeps this and sends it once it can. Nobody waits for that. A
+    // connection that breaks after it was sent loses it, and the log says so.
     async refund(hash, n) {
       const asked = giveBack(hash, n);
       asked.catch(unknownBack(hash, n));
@@ -184,7 +185,7 @@ export function packRoutes(network, payTo, solana = null, xrpl = null, algorand 
 export const isPackRoute = (req) => {
   let path = String(req.path);
   try { path = decodeURIComponent(path); } catch { /* as it is */ }
-  return /^\/+v1\/+credits\//i.test(path);
+  return /^\/+v1\/+credits\/+[^/]/i.test(path);
 };
 
 const UNAVAILABLE = { error: "credits_unavailable", message: "Credit packs are not on sale right now; pay per call instead." };

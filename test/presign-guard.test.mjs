@@ -993,7 +993,11 @@ test("a Treasury list that couldn't be refreshed for days is still used, but the
       assert.match(said(old).why, /couldn't be refreshed for days.*published 2026-10-09/);
       assert.deepEqual([said(old).because, old.checks_complete], ["unavailable", false]);
     }
-    assert.equal((await check({ type: "approval", chainId: 8453, token: TOKEN, spender: SANCTIONED, amount: "1" })).body.verdict, "red");
+    for (const body of [{ type: "approval", token: TOKEN, spender: SANCTIONED, amount: "1" }, { type: "authorization", address: SANCTIONED }]) {
+      const listed = await ask(body);
+      assert.deepEqual([listed.verdict, listed.reasons.find((x) => x.code === "SANCTIONED_ADDRESS").details.stale], ["red", true]);
+      assert.match(said(listed).why, /couldn't be refreshed for days/);
+    }
     await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
     assert.equal(said(await ask()), undefined);
   } finally { resetOfac(); }

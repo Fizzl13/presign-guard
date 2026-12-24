@@ -186,7 +186,7 @@ test("refresh: a 304 keeps the list, a failed refresh keeps the last good list, 
 test("a file that is cut off or much shorter doesn't replace the list; one that stays that short for a day does", async () => {
   let t = Date.UTC(2026, 9, 10);
   const more = (n) => SDN_XML.replace("</sdnList>", `${Array.from({ length: n }, (_, i) => `<sdnEntry><uid>${i}</uid><lastName>MORE</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList><idList><id><uid>1</uid><idType>Digital Currency Address - ETH</idType><idNumber>0x${String(i).padStart(40, "0")}</idNumber></id></idList></sdnEntry>`).join("\n")}\n</sdnList>`);
-  const load = (xml) => loadSdn({ now: () => t, fetchImpl: async () => new Response(xml) });
+  const load = (xml) => loadSdn({ now: () => t, fetchImpl: async () => new Response(xml, { headers: { "last-modified": "Fri, 09 Oct 2026 14:01:28 GMT" } }) });
   await load(more(133));
   assert.equal(ofacStatus().addresses, 650);
   await load(more(160).slice(0, -60));
@@ -195,12 +195,12 @@ test("a file that is cut off or much shorter doesn't replace the list; one that 
   assert.equal(ofacStatus().addresses, 520);
   await load(more(133));
   await load(more(2));
-  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [650, "only 519 addresses in the file, 650 in our list"]);
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [650, "519 addresses of 2026-10-09 in the file, 650 of 2026-10-09 in our list"]);
   t += 23 * 3600_000;
   await load(more(133)); // whole again: counting starts over
   t += 2 * 3600_000;
   await load(more(2));
-  t += 23 * 3600_000;
+  t += 20 * 3600_000;
   await loadSdn({ now: () => t, fetchImpl: async () => new Response(null, { status: 304 }) }); // and so it does when nothing changed
   t += 2 * 3600_000;
   await load(more(2));
@@ -214,15 +214,17 @@ test("a file that is cut off or much shorter doesn't replace the list; one that 
 
 test("the file is asked for every hour, and read whole once a day: a wrong one can have a later date than the right one", async (c) => {
   c.mock.timers.enable({ apis: ["setInterval"] });
-  let t = Date.UTC(2026, 9, 10), file = SDN_XML, dated = "Sat, 10 Oct 2026 12:00:00 GMT";
+  const start = Date.UTC(2026, 9, 10);
+  let t = start, hours = 0, file = SDN_XML, dated = "Sat, 10 Oct 2026 12:00:00 GMT";
   const asked = [];
   const fetchImpl = async (_url, { headers }) => {
     const since = headers["if-modified-since"];
     asked.push(since ?? null);
     if (since && Date.parse(since) >= Date.parse(dated)) return new Response(null, { status: 304 });
+    t += 60_000; // a whole file takes a while
     return new Response(file, { headers: { "last-modified": dated } });
   };
-  const hour = async () => { t += 3600_000; c.mock.timers.tick(3600_000); await loadSdn(); };
+  const hour = async () => { t = start + ++hours * 3600_000; c.mock.timers.tick(3600_000); await loadSdn(); };
   startOfacSync({ fetchImpl, now: () => t });
   await loadSdn();
   c.mock.timers.tick(3599_999);
@@ -230,7 +232,7 @@ test("the file is asked for every hour, and read whole once a day: a wrong one c
   c.mock.timers.tick(1);
   await loadSdn();
   assert.deepEqual(asked, [null, dated]);
-  t += 3600_000;
+  hours = 1;
   const right = SDN_XML.replace("</sdnList>", `<sdnEntry><uid>1</uid><lastName>LEFT OUT</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList><idList><id><uid>1</uid><idType>Digital Currency Address - ETH</idType><idNumber>${CLEAN_EVM}</idNumber></id></idList></sdnEntry>\n</sdnList>`);
   file = right; dated = "Fri, 09 Oct 2026 12:00:00 GMT"; // the right file, dated before the wrong one
   for (let i = 0; i < 22; i++) await hour();
@@ -241,6 +243,35 @@ test("the file is asked for every hour, and read whole once a day: a wrong one c
   assert.equal(asked.length, 25);
   await hour();
   assert.equal(asked.at(-1), dated, "the day starts over");
+});
+
+test("a file that was published before ours isn't believed for a day", async () => {
+  let t = Date.UTC(2026, 9, 10);
+  const load = (published) => loadSdn({ now: () => t, fetchImpl: async () => new Response(SDN_XML.replace("10/09/2026", published)) });
+  await load("10/09/2026");
+  await load("10/01/2026");
+  assert.deepEqual([ofacStatus().published, ofacStatus().lastError], ["2026-10-09", "517 addresses of 2026-10-01 in the file, 517 of 2026-10-09 in our list"]);
+  t += 23 * 3600_000;
+  await load("10/01/2026");
+  assert.equal(ofacStatus().published, "2026-10-09");
+  t += 3600_000;
+  await load("10/01/2026");
+  assert.deepEqual([ofacStatus().published, ofacStatus().lastError], ["2026-10-01", undefined]);
+  await load("10/12/2026");
+  assert.equal(ofacStatus().published, "2026-10-12");
+});
+
+test("only an answer to 'changed since?' can say that nothing changed, and a clock that ran ahead doesn't keep a list fresh", async () => {
+  const t = Date.UTC(2026, 9, 10);
+  await loadSdn({ now: () => t, fetchImpl: async () => new Response(SDN_XML) }); // no date with it, so the next request can't ask
+  await loadSdn({ now: () => t + 3600_000, fetchImpl: async () => new Response(null, { status: 304 }) });
+  assert.deepEqual([ofacStatus({ now: () => t }).checkedAt, ofacStatus({ now: () => t }).lastError], [new Date(t).toISOString(), "HTTP 304"]);
+  resetOfac();
+  await loadSdn({ now: () => t + 365 * 86400_000 });
+  const asked = [];
+  await loadSdn({ now: () => t, fetchImpl: async (_u, { headers }) => { asked.push(headers); return new Response("down", { status: 503 }); } });
+  assert.deepEqual(asked, [{}], "read whole");
+  assert.equal(ofacStatus({ now: () => t }).stale, true);
 });
 
 test("the open list (GET /v1/sanctions): every address with its entries, sorted; null before the first load", async () => {
