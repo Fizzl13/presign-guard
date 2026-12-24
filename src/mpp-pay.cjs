@@ -66,7 +66,7 @@ const topicAddress = (topic) => getAddress(`0x${String(topic).slice(-40)}`);
 
 class RpcRefused extends Error {}
 // The node says that it has the transaction already: it was sent before, and is on its way or in a block.
-const HAS_IT = /already (known|imported|exists)|known transaction/i;
+const HAS_IT = /\b(already (known|imported|exists)|known transaction)/i;
 // Broadcasts a signed transaction. A JSON-RPC error is the node refusing it (RpcRefused); anything else is an outage.
 async function rpcSend(rpc, raw) {
   const res = await fetch(rpc, {

@@ -52,25 +52,41 @@ test("one hold at a time; let go it is free, paid it stays used until its time",
   assert.equal((await a.take("eip155:8453:ambiguous")).refused, "ambiguous");
 });
 
-test("spent: only what paid, for as long as it counts, also when another process says so; it takes nothing", async () => {
+test("a payment made to break whoever reads it is refused, and stands in nobody's way", async () => {
+  const lock = createPaymentLock(), odd = { toString: 1, valueOf: 1 }, authorization = { from: "0x1", nonce: "0x2" };
+  for (const p of [{ accepted: { network: odd }, payload: { authorization } }, { accepted: { network: "eip155:8453" }, payload: { authorization: { ...authorization, from: odd } } }]) {
+    const key = keyOf(p);
+    assert.match(key, /:ambiguous$/);
+    assert.deepEqual([(await lock.take(key)).refused, (await lock.take(key)).refused, await lock.standing(key)], ["ambiguous", "ambiguous", null]);
+  }
+});
+
+test("standing: used or in use, for as long as that counts, also when another process says so; it takes nothing", async () => {
   let clock = 1_000_000;
   const now = () => clock, store = shared(now);
   const [a, b] = [1, 2].map(() => createPaymentLock({ store, now, keepMs: 1000, log: quiet }));
   const alone = createPaymentLock({ now, keepMs: 1000, log: quiet });
-  const all = () => Promise.all([a, b, alone].map((l) => l.spent(KEY)));
-  assert.deepEqual(await all(), [false, false, false]);
+  const all = () => Promise.all([a, b, alone].map((l) => l.standing(KEY)));
+  assert.deepEqual(await all(), [null, null, null]);
   const [x, y] = [await a.take(KEY), await alone.take(KEY)];
-  assert.deepEqual(await all(), [false, false, false], "in use isn't used");
+  assert.deepEqual(await all(), ["in_use", "in_use", "in_use"]);
+  assert.deepEqual(await a.within(x, () => Promise.all([a.standing(KEY), a.standing("another")])), [null, null], "not for the request that has it");
   assert.deepEqual([(await b.take(KEY)).refused, x.refused], ["in_use", null]);
   await Promise.all([x.done(true), y.done(true)]);
   await pause(5);
-  assert.deepEqual(await all(), [true, true, true]);
+  assert.deepEqual(await all(), ["used", "used", "used"]);
   store.broken.add("get");
-  assert.deepEqual(await all(), [true, false, true], "the store doesn't say");
+  assert.deepEqual(await all(), ["used", null, "used"], "the store doesn't say");
   store.broken.clear();
   clock += 1000;
-  assert.deepEqual(await all(), [false, false, false]);
+  assert.deepEqual(await all(), [null, null, null]);
   assert.deepEqual(await states(a, b, alone), [null, null, null]);
+  // Let go here, while the store could not hear it: free for this process.
+  const z = await a.take("let-go");
+  store.broken.add("replace");
+  await z.done(false);
+  await pause(5);
+  assert.deepEqual([await a.standing("let-go"), await b.standing("let-go")], [null, "in_use"]);
 });
 
 test("many at once, over three processes: one gets it", async () => {

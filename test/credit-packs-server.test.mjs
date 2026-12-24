@@ -57,8 +57,9 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
     const paid = settles;
     for (const path of ["/v1/credits/100", "/V1/credits/1000"]) {
       const res = await pay(path, undefined, 1);
-      assert.equal(res.status, 402, path);
-      assert.doesNotMatch(await res.text(), /credit_key/);
+      const said = await res.text();
+      assert.deepEqual([res.status, JSON.parse(said).code], [409, "payment_already_used"], path);
+      assert.doesNotMatch(said, /credit_key/);
     }
     assert.equal(settles, paid);
 
