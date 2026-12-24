@@ -101,13 +101,66 @@ test("the store is away: nobody waits, a count is said for as long as it is fres
   clock += 1;
   assert.deepEqual(e.of("paid", "c"), unknown, "too old: never a zero, and never test_only");
   assert.deepEqual(e.of("paid", "a"), said("test_only", 0), "said before, and still so");
+  assert.deepEqual(e.status().verdicts.paid, { evidence: "unknown", verdict_version: 1 }, "the page for everyone says so too");
   await e.refresh();
   assert.ok(warned.length);
   store.away = false;
   await e.refresh();
   assert.deepEqual(e.of("paid", "d"), said("live_observed", 3, { live_as_of: clock }), "b and c were counted");
-  assert.deepEqual(e.of("paid", "c").live_count, 2);
+  assert.deepEqual(e.of("paid", "c"), said("live_observed", 2, { live_as_of: clock }), "from when it could be counted, and not from when it was asked");
   assert.equal(e.status().live_as_of, clock);
+});
+
+test("a payment that came while the count wasn't known counts once too, however many come after it", async () => {
+  let clock = T;
+  const store = shared(() => clock * 1000), e = make({ store, now: () => clock * 1000 });
+  assert.equal(e.of("held", "x").evidence, "unknown", "not read yet");
+  clock += 60;
+  await e.ready;
+  for (let i = 0; i < 40; i++) e.of("held", `payment ${i}`);
+  await e.refresh();
+  const { live_since, live_as_of, ...x } = e.of("held", "x");
+  assert.deepEqual([x, live_as_of], [{ evidence: "test_only", live_count: 0, live_scope: "x402-doctor", verdict_version: 1 }, T + 60]);
+  assert.ok(live_since <= live_as_of);
+  await e.refresh();
+  assert.equal(e.status().verdicts.held.live_count, 41);
+  // Nor does one that is there from before a restart.
+  const two = make({ store, now: () => clock * 1000 });
+  assert.equal(two.of("held", "payment 39").evidence, "unknown");
+  await two.refresh();
+  assert.equal(two.of("held", "payment 39").live_count, 40);
+  assert.equal(two.status().verdicts.held.live_count, 41);
+});
+
+test("a write that is answered too late, and is there after all, is not counted again", async () => {
+  for (const many of [5, 40, 100]) {
+    const store = shared(), { replace } = store, e = make({ store });
+    await e.ready;
+    store.replace = async function (...a) { await replace.apply(this, a); throw new Error("too late"); };
+    for (let i = 0; i < many; i++) e.of("held", `payment ${i}`);
+    for (let i = 0; i < 3; i++) await e.refresh();
+    // Others count in the meantime.
+    const other = make({ store: { ...store, replace } });
+    await other.ready;
+    for (let i = 0; i < 20; i++) other.of("held", `other ${i}`);
+    await other.refresh();
+    store.replace = replace;
+    await e.refresh();
+    assert.equal(e.status().verdicts.held.live_count, many + 20);
+  }
+});
+
+test("what a payment heard is what it hears after a restart, also when another process counted in between", async () => {
+  const store = shared(), one = make({ store }), other = make({ store });
+  await Promise.all([one.ready, other.ready]);
+  for (const payment of ["b", "c"]) other.of("free", payment);
+  assert.deepEqual(one.of("free", "a"), said("test_only", 0), "it doesn't know of those yet");
+  await other.refresh();
+  await one.refresh();
+  const two = make({ store });
+  await two.ready;
+  assert.deepEqual(two.of("free", "a"), said("test_only", 0));
+  assert.equal(two.of("free", "d").live_count, 3);
 });
 
 test("it tries again by itself, and reads now and then what other processes found", async () => {
