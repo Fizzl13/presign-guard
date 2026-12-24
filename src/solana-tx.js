@@ -11,6 +11,7 @@
 // the agent's wallet signed it, and the simulation follows the agent wallet's token accounts too. Mint-and-register
 // is just a Core asset; DelegateExecution (Metaplex's agent tools program) gives an executive a standing right to run
 // Execute for the agent, as Metaplex's Mech does for instant x402 payments: that grant is called out.
+import { answered } from "./answered.js";
 import { address, getAddressEncoder, getBase64Encoder, getCompiledTransactionMessageDecoder, getProgramDerivedAddress, getTransactionDecoder } from "@solana/kit";
 import { tokenInstructions } from "./solana-x402.js";
 import { decodeV1V2, isV1OrV2, typedSigners, EDGENET, EDGENET_RPC_URL, MAX_V2_BYTES, SolanaV2Error } from "./solana-v2.js";
@@ -363,7 +364,7 @@ async function rpc(method, params, { fetchImpl = globalThis.fetch, timeoutMs = S
   if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
   const body = await res.json();
   if (body.error) throw new Error(`Solana RPC ${body.error.message ?? "error"}`);
-  return body.result;
+  return answered("solana-rpc", body.result);
 }
 
 const late = (err) => err.name === "TimeoutError";

@@ -14,8 +14,8 @@
 //
 // checkBinding(tx, signedAnswer) runs in the wallet, offline, right before it signs, and answers:
 //   MATCH      same transaction, still valid, signed by us: sign if the verdict is green
-//   CHANGED    a field changed since the check; `changed` names it (to, value, data, or decoded: spender, amount,
-//              recipient, amountOutMin, path, deadline, operator, ...)
+//   CHANGED    a field changed since the check; `changed` names it (to, value, data, authorizationList, or decoded: spender,
+//              amount, recipient, amountOutMin, path, deadline, operator, ...)
 //   EXPIRED    the verdict is older than valid_until: ask for a fresh one
 //   UNTRUSTED  not signed by presign-guard, the signature does not match, or no binding in it
 // Standard wallet fields (gas, nonce, maxFeePerGas, type, ...) are ignored, not refused: they don't change what the
@@ -136,6 +136,8 @@ export async function checkBinding(tx, signedAnswer, { signers = [], now = Date.
   if (actual.to !== b.tx.to) changed.push("to");
   if (actual.value !== b.tx.value) changed.push("value");
   changed.push(...changedData(b.tx.data, actual.data));
+  // An EIP-7702 list hands accounts to contracts, and a check refuses a transaction with one: nobody looked at this list.
+  if (tx.authorizationList !== undefined && tx.authorizationList !== null && !(Array.isArray(tx.authorizationList) && !tx.authorizationList.length)) changed.push("authorizationList");
   const expired = !(now < Date.parse(b.valid_until));
   const result = changed.length ? "CHANGED" : expired ? "EXPIRED" : "MATCH";
   return {

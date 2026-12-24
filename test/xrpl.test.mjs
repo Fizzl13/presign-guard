@@ -370,6 +370,8 @@ test("origin: a site on MetaMask's phishing list is red, a look-alike name orang
   const from = async (origin) => { const r = await run({ TransactionType: "Payment", Destination: OTHER, Amount: "5000000" }, {}, { origin }); return { codes: codes(r).filter((c) => /SITE/.test(c)), sources: r.sources }; };
   resetPhishingList();
   assert.deepEqual((await from("https://drainer.xyz")).codes, ["info:SITE_REPUTATION_UNAVAILABLE"]);
+  const noRegistry = await run({ TransactionType: "Payment", Destination: OTHER, Amount: "5000000" }, {}, { origin: "https://some-new-app.example.com" });
+  assert.ok(codes(noRegistry).includes("info:DOMAIN_AGE_UNAVAILABLE"), "nor is the site's age passed over");
   await loadPhishingList({ fetchImpl: async () => Response.json({ blacklist: ["drainer.xyz"] }), minHosts: 1 });
   const listed = await from("https://app.drainer.xyz./claim");
   assert.deepEqual(listed.codes, ["red:PHISHING_SITE"]);

@@ -774,6 +774,24 @@ test("a GoPlus is_proxy with no proxy layout on-chain (like DEGEN) is not shown"
   assert.ok(!r.body.reasons.some((x) => x.code === "UPGRADEABLE_PROXY"), JSON.stringify(r.body.reasons));
 });
 
+test("a source is named only when it said something", async () => {
+  const LIST = "0x5eeded0000000000000000000000000000000006";
+  const sources = async (body) => (await check(body)).body.sources;
+  const delegate = (address) => ({ type: "authorization", chainId: 8453, address });
+  rpcDown = true;
+  assert.ok(!(await sources(delegate(LIST))).includes("chain-rpc"));
+  rpcDown = false;
+  for (const again of [1, 2]) assert.ok((await sources(delegate(LIST))).includes("chain-rpc"), again === 2 ? "also when it was asked a moment ago" : "asked");
+  const transfer = { type: "approval", chainId: 8453, token: TOKEN, spender: REAL_PROXY, amount: "1000000" };
+  assert.ok((await sources(transfer)).includes("chain-rpc"));
+  // A message is judged by rules; GoPlus is only asked about the site.
+  const message = (origin) => ({ type: "message", message: "Sign in", ...(origin && { origin }) });
+  assert.deepEqual((await sources(message())).filter((s) => s === "goplus"), []);
+  assert.ok((await sources(message("app-one.example.com"))).includes("goplus"));
+  goplusDown = true;
+  assert.ok(!(await sources(message("app-two.example.com"))).includes("goplus"));
+});
+
 test("chain RPC down: the GoPlus proxy flag stays, marked unconfirmed, and the check still answers", async () => {
   rpcDown = true;
   try {
@@ -1262,10 +1280,11 @@ test("Jev second opinion: a signature whose contract calls itself Uniswap is ora
   } finally { delete process.env.TYPESAFE_API_KEY; jevAnswers = {}; }
 });
 
-test("intent check: signing that does more than the agent says is orange INTENT_MISMATCH; a match is info; off without a key", async () => {
+test("intent check: signing that does more than the agent says is orange INTENT_MISMATCH; a match is info; without a key the answer says so", async () => {
   try {
     const plain = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", intent: "pay 1 USDC for a price API" });
-    assert.ok(!codes(plain).some((c) => c.startsWith("INTENT_")), "no key: not asked");
+    assert.deepEqual(codes(plain).filter((c) => c.startsWith("INTENT_")), ["INTENT_UNAVAILABLE"], "no key: not asked");
+    assert.deepEqual(plain.body.not_checked.filter((n) => n.check === "intent").map((n) => n.because), ["unavailable"]);
     process.env.TYPESAFE_API_KEY = "ts-test";
     jevAnswers = { intent_mismatch: 0.93 };
     jevCalls.length = 0;
@@ -1501,6 +1520,11 @@ test("simulation: without an Alchemy key, or when Alchemy fails, the chain's pub
   const fallback = await withSim(result, () => swap());
   assert.deepEqual(simCalls.map((c) => new URL(c.url).hostname), ["base-mainnet.g.alchemy.com", "base-rpc.publicnode.com"]);
   assert.equal(fallback.body.simulation.source, "rpc");
+  alchemyDown = false; rpcDown = true; // it simulates, and answers nothing else about an address it never saw
+  try {
+    const only = await withSim(result, () => check({ type: "transaction", chainId: 8453, from: SENDER, to: "0x5eeded0000000000000000000000000000000007", data: "0x12345678" }), { key: null });
+    assert.deepEqual([only.body.simulation?.source, only.body.sources.includes("chain-rpc")], ["rpc", true]);
+  } finally { rpcDown = false; }
 });
 
 test("simulation: an approval the call doesn't show, an NFT leaving, or a failing transaction is orange", async () => {

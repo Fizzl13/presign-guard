@@ -34,3 +34,15 @@ test("Express: a 5xx is reported and answered as JSON", async () => {
     assert.equal(sent.length, 1);
   } finally { console.error = quiet; server.close(); }
 });
+
+test("Express: a body that isn't JSON gets a 400 that doesn't repeat it", async () => {
+  const app = express();
+  app.post("/x", express.json({ limit: 100 }), (_req, res) => res.json({}));
+  app.use(createErrorReporter({ service: "presign-guard" }).expressHandler());
+  const server = await new Promise((ok) => { const s = app.listen(0, "127.0.0.1", () => ok(s)); });
+  const send = async (body) => { const res = await fetch(`http://127.0.0.1:${server.address().port}/x`, { method: "POST", headers: { "content-type": "application/json" }, body }); return [res.status, (await res.json()).error]; };
+  try {
+    assert.deepEqual(await send("my private note"), [400, "the request body isn't valid JSON"]);
+    assert.deepEqual(await send(JSON.stringify("x".repeat(200))), [413, "request entity too large"], "other reasons are still said");
+  } finally { server.close(); }
+});

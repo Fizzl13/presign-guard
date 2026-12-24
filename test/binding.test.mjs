@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { encodeFunctionData, parseAbi } from "viem";
-import { createSigner } from "../src/receipt.js";
+import { createSigner, verifyReceipt } from "../src/receipt.js";
 import { bindingFor, checkBinding, txSha256 } from "../src/binding.js";
 
 const signer = createSigner({ RECEIPT_SIGNER_SECRET: "binding-test-secret-long-enough-0123456789" });
@@ -54,6 +54,12 @@ test("checkBinding: MATCH for the same tx (wallet fields ignored), CHANGED names
   const chain = await checkBinding({ ...input, chainId: 1 }, signed, { signers: pinned });
   assert.deepEqual(chain.changed, ["chainId"]);
 
+  // An EIP-7702 list on the same call: that hands the wallet to a contract nobody checked.
+  const list = await checkBinding({ ...input, type: 4, authorizationList: [{ address: ROUTER, chainId: 8453, nonce: 0 }] }, signed, { signers: pinned });
+  assert.deepEqual([list.result, list.changed, list.sign_ok], ["CHANGED", ["authorizationList"], false]);
+  for (const none of [[], null, undefined]) assert.equal((await checkBinding({ ...input, authorizationList: none }, signed, { signers: pinned })).result, "MATCH");
+  assert.equal((await checkBinding({ ...input, authorizationList: {} }, signed, { signers: pinned })).result, "CHANGED", "nor one that isn't a list");
+
   const swapIn = request(ROUTER, swap(FROM, 2_000_000n));
   const swapSigned = await checked(swapIn);
   const recipient = await checkBinding({ ...swapIn, data: swap("0x7777777777777777777777777777777777777777", 2_000_000n) }, swapSigned, { signers: pinned });
@@ -92,4 +98,14 @@ test("checkBinding: EXPIRED after valid_until; UNTRUSTED when tampered, not ours
   // A red verdict on the same tx is a MATCH but never sign_ok.
   const redMatch = await checkBinding(input, red, { signers: pinned });
   assert.deepEqual([redMatch.result, redMatch.sign_ok], ["MATCH", false]);
+});
+
+test("verifyReceipt says until when a transaction check holds, and when it doesn't any more", async () => {
+  const signed = await checked(request(USDC, approve(ROUTER, 1n)));
+  const until = signed.receipt.binding.valid_until, at = Date.parse(until);
+  const now = async (t) => { const r = await verifyReceipt(signed, { signers: pinned, now: t }); return [r.valid, r.binding]; };
+  assert.deepEqual(await now(at - 1), [true, { valid_until: until, expired: false }]);
+  assert.deepEqual(await now(at), [true, { valid_until: until, expired: true }], "still ours, no longer one to sign on");
+  const other = await signer.sign({ verdict: "green" }, { route: "GET /v1/screen", input: { address: FROM } });
+  assert.equal((await verifyReceipt(other, { signers: pinned })).binding, undefined);
 });

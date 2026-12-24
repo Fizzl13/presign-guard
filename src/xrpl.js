@@ -787,6 +787,7 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
     if (rep.verdict === "listed") add("PHISHING_SITE", "red", req.origin, { flaggedBy: ["eth-phishing-detect"], list: "MetaMask eth-phishing-detect", matchType: rep.matchType });
     else if (rep.verdict === "lookalike") add("LOOKALIKE_SITE", "orange", req.origin, { lookalikeOf: rep.lookalikeOf, match: rep.match });
     if (!rep.list) add("SITE_REPUTATION_UNAVAILABLE", "info", req.origin, { sources: ["eth-phishing-detect"] });
+    if (!domain) add("DOMAIN_AGE_UNAVAILABLE", "info", req.origin);
     if (domain?.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
     else if (domain && !domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
     siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep.list ? ["eth-phishing-detect"] : [])];

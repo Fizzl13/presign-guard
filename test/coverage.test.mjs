@@ -36,10 +36,19 @@ test("a source that didn't answer makes checks_complete false and names the addr
 });
 
 test("simulated, with history, origin and intent: those move to checked", () => {
-  const cov = evmCoverage({ ...approval, from: ME, origin: "app.uniswap.org", intent: "swap" }, [], { simulation: { ok: true, changes: [] }, history: true, intentSources: ["typesafe-jev"] });
+  const cov = evmCoverage({ ...approval, from: ME, origin: "app.uniswap.org", intent: "swap" }, [{ code: "INTENT_MATCHES", severity: "info", subject: TOKEN }], { simulation: { ok: true, changes: [] }, history: true });
   for (const c of ["simulation", "site", "intent"]) assert.ok(checks(cov.checked).includes(c), c);
   assert.match(cov.checked.find((x) => x.check === "lookalikes").what, /paid before/);
   assert.deepEqual(cov.not_checked, []);
+});
+
+test("an opinion that was asked for and didn't come: not checked, for every request type", () => {
+  const reasons = [{ code: "SECOND_OPINION_UNAVAILABLE", severity: "info", subject: null, details: { not_judged: ["AI_LURE_SITE"] } }, { code: "INTENT_UNAVAILABLE", severity: "info", subject: TOKEN }];
+  for (const cov of [evmCoverage({ ...approval, from: ME, origin: "app.uniswap.org", intent: "swap" }, reasons, { simulation: { ok: true, changes: [] }, history: true }), genericCoverage({ reasons, sources: ["solana-rpc"] })]) {
+    assert.deepEqual(cov.not_checked.map((x) => [x.check, x.because]), [["second_opinion", "unavailable"], ["intent", "unavailable"]]);
+    assert.equal(cov.checks_complete, false);
+    assert.ok(!checks(cov.checked).includes("intent"));
+  }
 });
 
 test("a signature is never simulated; a chain without eth_simulateV1 is out of scope, not a failure", () => {

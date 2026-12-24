@@ -15,6 +15,8 @@ const UNAVAILABLE = {
   DOMAIN_AGE_UNAVAILABLE: ["site", "The site's domain age couldn't be looked up."],
   WALLET_AGE_UNAVAILABLE: ["wallet_age", "How long this wallet has existed couldn't be looked up."],
   SIMULATION_UNAVAILABLE: ["simulation", "The simulation didn't answer."],
+  SECOND_OPINION_UNAVAILABLE: ["second_opinion", "The second opinion on the names of the site, the tokens and the contract didn't answer, or wasn't sure: only the fixed rules judged them."],
+  INTENT_UNAVAILABLE: ["intent", "The intent check didn't answer, or wasn't sure: whether signing does what the agent meant is not known."],
   ALGORAND_NODE_UNAVAILABLE: ["chain", "The Algorand node didn't answer: on-chain facts (accounts, assets) are missing."],
   STELLAR_NODE_UNAVAILABLE: ["chain", "The Stellar node didn't answer: on-chain facts (accounts, assets) are missing."],
   XRPL_LEDGER_UNAVAILABLE: ["chain", "The XRP Ledger didn't answer: on-chain facts (accounts, trust lines) are missing."],
@@ -72,7 +74,7 @@ function unavailableFrom(reasons) {
 
 // EVM transactions, approvals and signatures (analyzeAny in presign-guard.js), from what the check had in hand.
 // facts: { simulation (the answer or null), simulationReason ("not_sent" | "out_of_scope" | "unavailable" | "off"),
-//          history (true when this wallet's past recipients were read), intentSources }
+//          history (true when this wallet's past recipients were read) }
 export function evmCoverage(req, reasons, facts = {}) {
   const checked = [];
   const not = unavailableFrom(reasons);
@@ -132,8 +134,7 @@ export function evmCoverage(req, reasons, facts = {}) {
   }
 
   if (req.intent) {
-    if (facts.intentSources?.length) checked.push({ check: "intent", what: "The agent's stated intent against what signing does." });
-    else not.push({ check: "intent", because: "unavailable", why: "The intent check didn't answer." });
+    if (has(reasons, "INTENT_MATCHES") || has(reasons, "INTENT_MISMATCH")) checked.push({ check: "intent", what: "The agent's stated intent against what signing does." });
   } else {
     not.push({ check: "intent", because: "not_sent", send: "intent", why: "No intent: whether signing does what the agent meant wasn't checked." });
   }

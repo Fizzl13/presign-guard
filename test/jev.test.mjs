@@ -49,20 +49,30 @@ test("Jev sure: orange by jev; in between: Claude decides; low: nothing", async 
   assert.deepEqual(Object.keys(JSON.parse(s.calls[1].body.messages[0].content).questions), ["site_lure"]); // only the in-between one
 });
 
-test("Claude says no or is down: the in-between case adds nothing", async () => {
+test("Claude says no: the in-between case adds nothing; Claude is off or down: the answer says that nobody judged it", async () => {
   const s = stub({ jev: { site_imitates_brand: 0.7 }, claude: { site_imitates_brand: false } });
   assert.deepEqual((await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: s.fetch })).reasons, []);
   const noClaude = stub({ jev: { site_imitates_brand: 0.7 } });
-  assert.deepEqual((await secondOpinion({ chainId: 8453, origin: "a.test" }, { env: { TYPESAFE_API_KEY: "k" }, fetch: noClaude.fetch })).reasons, []);
+  assert.deepEqual((await secondOpinion({ chainId: 8453, origin: "a.test" }, { env: { TYPESAFE_API_KEY: "k" }, fetch: noClaude.fetch })).reasons, [{ code: "SECOND_OPINION_UNAVAILABLE", severity: "info", subject: null, details: { not_judged: ["AI_LOOKALIKE_SITE"] } }]);
   assert.equal(noClaude.calls.length, 1);
 });
 
-test("TypeSafe failing (429, 529, network) is skipped silently", async () => {
+test("TypeSafe failing (429, 529, network): the rules stand, and an info reason names what nobody judged", async () => {
+  const missed = { reasons: [{ code: "SECOND_OPINION_UNAVAILABLE", severity: "info", subject: null, details: { not_judged: ["AI_LOOKALIKE_SITE", "AI_LURE_SITE"] } }], sources: [] };
   for (const status of [401, 429, 529]) {
-    assert.deepEqual(await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: stub({ jevStatus: status }).fetch }), { reasons: [], sources: [] });
+    assert.deepEqual(await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: stub({ jevStatus: status }).fetch }), missed);
   }
   const broken = async () => { throw new TypeError("fetch failed"); };
-  assert.deepEqual(await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: broken }), { reasons: [], sources: [] });
+  assert.deepEqual(await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: broken }), missed);
+  // One answer of the two: that one counts, the other is named.
+  const half = await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: async () => Response.json({ answers: { site_lure: { noul: 0.95 } } }) });
+  assert.deepEqual(half.reasons.map((r) => [r.code, r.details.not_judged]), [["AI_LURE_SITE", undefined], ["SECOND_OPINION_UNAVAILABLE", ["AI_LOOKALIKE_SITE"]]]);
+  assert.deepEqual(half.sources, ["typesafe-jev"]);
+  // An answer without any judgement: nobody is named for it.
+  assert.deepEqual(await secondOpinion({ chainId: 8453, origin: "a.test" }, { env, fetch: async () => Response.json({ answers: {} }) }), missed);
+  // What a rule already decided isn't missing.
+  const ruled = await secondOpinion({ chainId: 8453, origin: "pump-fun.io" }, { env, fetch: broken });
+  assert.deepEqual(ruled.reasons.map((r) => [r.code, r.details.not_judged]), [["AI_LOOKALIKE_SITE", undefined], ["SECOND_OPINION_UNAVAILABLE", ["AI_LURE_SITE"]]]);
 });
 
 test("self-test for /health: off without a key, ok with an answer, failed on an error", async () => {
@@ -112,11 +122,11 @@ test("code rules: a dapp domain with a hyphen or another TLD, a signature named 
   assert.deepEqual(both.sources, ["rules", "typesafe-jev"]);
 });
 
-test("intentCheck: sure mismatch is orange, in between Claude decides, a clear match is info; nothing without intent or key", async () => {
+test("intentCheck: sure mismatch is orange, in between Claude decides, a clear match is info; no answer, no key or no word from Claude is said", async () => {
   const { intentCheck } = await import("../src/jev.js");
   const effects = { action: "approve a token allowance", target: USDC_BASE, grants: [{ to: FAKE, "may spend": "UNLIMITED USDC" }] };
   assert.deepEqual(await intentCheck({ intent: "", effects }, { env, fetch: stub().fetch }), { reasons: [], sources: [] });
-  assert.deepEqual(await intentCheck({ intent: "pay", effects }, { env: {}, fetch: stub().fetch }), { reasons: [], sources: [] });
+  assert.deepEqual(await intentCheck({ intent: "pay", effects }, { env: {}, fetch: stub().fetch }), { reasons: [{ code: "INTENT_UNAVAILABLE", severity: "info", subject: USDC_BASE, details: { intent: "pay" } }], sources: [] });
   const sure = await intentCheck({ intent: "pay $0.01 for a price API", effects }, { env, fetch: stub({ jev: { intent_mismatch: 0.91 } }).fetch });
   assert.deepEqual(sure.reasons.map((r) => [r.code, r.severity, r.details.decidedBy]), [["INTENT_MISMATCH", "orange", "jev"]]);
   const s = stub({ jev: { intent_mismatch: 0.7 }, claude: { intent_mismatch: true } });
@@ -126,7 +136,9 @@ test("intentCheck: sure mismatch is orange, in between Claude decides, a clear m
   const ok = await intentCheck({ intent: "approve unlimited USDC for this spender", effects }, { env, fetch: stub({ jev: { intent_mismatch: 0.1 } }).fetch });
   assert.deepEqual(ok.reasons.map((r) => [r.code, r.severity]), [["INTENT_MATCHES", "info"]]);
   const failing = await intentCheck({ intent: "pay", effects }, { env, fetch: stub({ jevStatus: 529 }).fetch });
-  assert.deepEqual(failing.reasons, []);
+  assert.deepEqual(failing.reasons.map((r) => r.code), ["INTENT_UNAVAILABLE"]);
+  const unsure = await intentCheck({ intent: "pay", effects }, { env: { TYPESAFE_API_KEY: "k" }, fetch: stub({ jev: { intent_mismatch: 0.7 } }).fetch });
+  assert.deepEqual(unsure.reasons.map((r) => [r.code, r.details.probability]), [["INTENT_UNAVAILABLE", 0.7]]);
 });
 
 test("Claude: Haiku 5.5 with thinking off and effort low; another CLAUDE_MODEL gets the plain request; a thinking block is skipped", async () => {
