@@ -34,8 +34,10 @@ export function loadPhishingList({ fetchImpl = fetch, now = () => Date.now(), mi
   loading = (async () => {
     try {
       const res = await fetchImpl(LIST_URL(), { headers: state?.etag ? { "if-none-match": state.etag } : {}, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-      if (res.status === 304 && state) state = { ...state, checkedAt: now() };
-      else {
+      if (res.status === 304 && state) {
+        state = { ...state, checkedAt: now() };
+        shrunkSince = null; // it is still the list we have
+      } else {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const parsed = parseList(await res.json());
         if (parsed.blocked.size < minHosts) throw new Error(`only ${parsed.blocked.size} hosts in the file`);

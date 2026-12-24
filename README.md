@@ -341,7 +341,7 @@ Every approval with an orange or red code has `revoke: true`. The grades are the
 |---|---|
 | red | `SANCTIONED_ADDRESS` (the delegate is on the OFAC SDN list) |
 | orange | `APPROVAL_TO_WALLET` (the delegate is a plain wallet: owned by the System Program, or no account at all), `UNLIMITED_APPROVAL` (2^63 and up; wallets write u64 max) |
-| info | a limited delegation to a program's account (no code), `PERMANENT_DELEGATE` (a Token-2022 token you hold whose mint has a permanent delegate: it can move every holder's balance and can't be revoked; listed in `permanentDelegates`), `SANCTIONS_SCREEN_UNAVAILABLE`, `NO_APPROVALS` |
+| info | a limited delegation to a program's account (no code), `PERMANENT_DELEGATE` (a Token-2022 token you hold whose mint has a permanent delegate: it can move every holder's balance and can't be revoked; listed in `permanentDelegates`), `SANCTIONS_SCREEN_UNAVAILABLE`, `SANCTIONS_LIST_STALE` (Solana: the list couldn't be refreshed for days; the last good one was used), `NO_APPROVALS` |
 
 There is no revoke.cash for Solana: `revokeUrl` is null and `revokeHint` says how (an SPL Token `Revoke` on the listed `tokenAccount`, signed by the wallet; most wallets have it in the token's settings). If the RPC is down there is no verdict (503, not charged).
 

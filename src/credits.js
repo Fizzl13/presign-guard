@@ -121,6 +121,7 @@ export async function redisStore(rawUrl, { timeoutMs = 10_000, answerMs = 2000, 
   const k = (hash) => `credits:${hash}`;
   const need = () => { if (client.isReady === false) throw new Error("credits store not connected"); return client; };
   const giveBack = (hash, n) => client.eval("if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('INCRBY', KEYS[1], ARGV[1]) end return 0", { keys: [k(hash)], arguments: [String(n)] });
+  const unknownBack = (hash, n) => (lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: given back or not is unknown (${lost.message})`);
   return {
     persistent: true,
     get ready() { return client.isReady !== false; },
@@ -138,7 +139,7 @@ export async function redisStore(rawUrl, { timeoutMs = 10_000, answerMs = 2000, 
       try { r = Number(await within(asked, answerMs)); } catch (err) {
         // The call goes on without them. When Redis says later that it took them after all, they are given back; when its
         // connection breaks before it says anything, nobody knows, and the log is all there is.
-        asked.then((late) => { if (Number(late) >= 0) giveBack(hash, n).catch(() => {}); }, (lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: taken or not is unknown (${lost.message})`));
+        asked.then((late) => { if (Number(late) >= 0) giveBack(hash, n).catch(unknownBack(hash, n)); }, (lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: taken or not is unknown (${lost.message})`));
         throw err;
       }
       if (r === -1) return { ok: false, reason: "unknown" };
@@ -148,7 +149,7 @@ export async function redisStore(rawUrl, { timeoutMs = 10_000, answerMs = 2000, 
     // Not need(): once it knows that Redis is away, node-redis keeps this and sends it when it is back. Nobody waits for that.
     async refund(hash, n) {
       const asked = giveBack(hash, n);
-      asked.catch((lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: given back or not is unknown (${lost.message})`));
+      asked.catch(unknownBack(hash, n));
       await within(asked, answerMs);
     },
     close: () => client.quit(),
@@ -178,8 +179,13 @@ export function packRoutes(network, payTo, solana = null, xrpl = null, algorand 
   return routes;
 }
 
-// A credit pack's route (GET /v1/credits/100), in any letter case, as Express and the paywall match it.
-export const isPackRoute = (req) => String(req.path).toLowerCase().startsWith("/v1/credits/");
+// A credit pack's route (GET /v1/credits/100), in any spelling that Express or the paywall takes for it: another letter
+// case, a letter written with %, a slash too many.
+export const isPackRoute = (req) => {
+  let path = String(req.path);
+  try { path = decodeURIComponent(path); } catch { /* as it is */ }
+  return /^\/+v1\/+credits\//i.test(path);
+};
 
 const UNAVAILABLE = { error: "credits_unavailable", message: "Credit packs are not on sale right now; pay per call instead." };
 

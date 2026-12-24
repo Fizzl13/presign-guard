@@ -3,7 +3,7 @@
 // OFAC publishes the addresses of sanctioned persons as "Digital Currency Address - <XBT|ETH|TRX|USDT|SOL|XRP|…>"
 // ids on their SDN entries. This module downloads the full SDN list (SDN.XML, ~30 MB), keeps only those
 // addresses, and answers exact-match lookups from memory. It re-checks every hour with If-Modified-Since,
-// so an unchanged list costs a 304. The last good list stays in use when a refresh fails, or gives a file that
+// so an unchanged list costs a 304, and reads the whole file once a day. The last good list stays in use when a refresh fails, or gives a file that
 // is cut off or much shorter.
 //
 // Why our own copy and not only PG1/GoPlus: GoPlus answers sanctioned=0 for OFAC-listed Tron, Solana and XRPL
@@ -13,9 +13,10 @@ import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/ki
 
 const SDN_URL = () => process.env.OFAC_SDN_URL || "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML";
 const REFRESH_MS = 60 * 60 * 1000;          // OFAC publishes irregularly, often several times a week
+const WHOLE_MS = 24 * 60 * 60 * 1000;        // the whole file this often, whatever its date says: a wrong file can have a later one than the right one
 const FETCH_TIMEOUT_MS = 90 * 1000;          // a ~30 MB file
 export const STALE_MS = 3 * 24 * 60 * 60 * 1000; // no successful check for this long: the answer says so
-const MIN_ADDRESSES = 100;                   // fewer means a broken file, not a shorter list (over 1,000 in 2026)
+const MIN_ADDRESSES = 500;                   // fewer means a broken file, not a shorter list (over 1,000 in 2026)
 export const MIN_SHARE = 0.8;                // a file with less than this part of the addresses we have is not believed
 export const SHRUNK_MS = 24 * 60 * 60 * 1000; // until it has said so for this long
 
@@ -26,7 +27,7 @@ const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const STABLECOIN_MINTS = { USDC: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", USDT: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" };
 
-let state = null;    // { index: Map<key, entry[]>, tokenAccounts: Map<key, { USDC, USDT }>, addresses, published, checkedAt, lastModified }
+let state = null;    // { index: Map<key, entry[]>, tokenAccounts: Map<key, { USDC, USDT }>, addresses, published, checkedAt, readAt, lastModified }
 let loading = null;  // the running load, shared by everyone who waits for it
 let lastError = null;
 let shrunkSince = null; // since when the file is much shorter than our list
@@ -111,12 +112,12 @@ export function loadSdn({ fetchImpl = fetch, now = () => Date.now() } = {}) {
   if (loading) return loading;
   lastAttempt = now();
   loading = (async () => {
-    const headers = state?.lastModified ? { "if-modified-since": state.lastModified } : {};
+    const headers = state?.lastModified && now() - state.readAt < WHOLE_MS ? { "if-modified-since": state.lastModified } : {};
     try {
       const res = await fetchImpl(SDN_URL(), { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (res.status === 304 && state) {
         state = { ...state, checkedAt: now() };
-        lastError = null;
+        shrunkSince = lastError = null; // it is still the file we have
         return state;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -129,7 +130,7 @@ export function loadSdn({ fetchImpl = fetch, now = () => Date.now() } = {}) {
         if (now() - shrunkSince < SHRUNK_MS) throw new Error(`only ${parsed.addresses} addresses in the file, ${state.addresses} in our list`);
       }
       shrunkSince = null;
-      state = { ...parsed, tokenAccounts: await solanaTokenAccounts(parsed.index), checkedAt: now(), lastModified: res.headers.get("last-modified") };
+      state = { ...parsed, tokenAccounts: await solanaTokenAccounts(parsed.index), checkedAt: now(), readAt: now(), lastModified: res.headers.get("last-modified") };
       lastError = null;
       console.log(`[ofac] SDN list loaded: ${parsed.addresses} addresses, published ${parsed.published}`);
     } catch (err) {
@@ -148,8 +149,8 @@ export function startOfacSync(opts) {
 }
 
 // For /health: never waits.
-export function ofacStatus() {
-  if (state) return { addresses: state.addresses, published: state.published, checkedAt: new Date(state.checkedAt).toISOString(), ...(lastError && { lastError }) };
+export function ofacStatus({ now = () => Date.now() } = {}) {
+  if (state) return { addresses: state.addresses, published: state.published, checkedAt: new Date(state.checkedAt).toISOString(), ...(isStale(state, now) && { stale: true }), ...(lastError && { lastError }) };
   return loading ? "loading" : lastError ? `unavailable (${lastError})` : "off";
 }
 
@@ -181,6 +182,8 @@ export function partySanctionsReasons(addresses, { exclude = [], now } = {}) {
   return { reasons, used: true };
 }
 
+const isStale = (s, now) => now() - s.checkedAt > STALE_MS;
+
 function lookup(s, address, now = () => Date.now()) {
   const matches = s.index.get(addressKey(address)) ?? [];
   return {
@@ -189,7 +192,7 @@ function lookup(s, address, now = () => Date.now()) {
     published: s.published,
     checkedAt: new Date(s.checkedAt).toISOString(),
     addresses: s.addresses,
-    stale: now() - s.checkedAt > STALE_MS,
+    stale: isStale(s, now),
   };
 }
 

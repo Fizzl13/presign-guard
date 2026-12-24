@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { loadPhishingList, resetPhishingList, hostnameReputation, phishingListStatus, STALE_MS } from "../src/phishing-list.js";
+import { loadPhishingList, resetPhishingList, hostnameReputation, phishingListStatus, STALE_MS, startPhishingListSync } from "../src/phishing-list.js";
 import { originHost } from "../src/pg1.js";
 import { siteOf } from "../src/message.js";
 import { siteLookalike } from "../src/lookalike.js";
@@ -73,11 +73,27 @@ test("a much shorter list doesn't replace the one we have, until it has been tha
   t += 2 * 3600_000;
   await read(7);
   t += 23 * 3600_000;
+  await loadPhishingList({ fetchImpl: async () => new Response(null, { status: 304 }), now: () => t }); // and so it does when nothing changed
+  t += 2 * 3600_000;
+  await read(7);
+  t += 23 * 3600_000;
   await read(7);
   assert.equal(phishingListStatus().hosts, 10);
   t += 3600_000;
   await read(7);
   assert.deepEqual([phishingListStatus().hosts, phishingListStatus().lastError], [7, undefined]);
+});
+
+test("the list is asked for again every hour", async (c) => {
+  c.mock.timers.enable({ apis: ["setInterval"] });
+  let asked = 0;
+  startPhishingListSync({ minHosts: 1, fetchImpl: async () => { asked++; return Response.json(CONFIG); } });
+  await loadPhishingList();
+  c.mock.timers.tick(3599_999);
+  assert.equal(asked, 1);
+  c.mock.timers.tick(1);
+  assert.equal(asked, 2);
+  await loadPhishingList();
 });
 
 test("no list: says so, still judges the name, and asks again at most once a minute", async () => {
