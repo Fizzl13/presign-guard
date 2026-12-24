@@ -163,6 +163,7 @@ test("no pack is sold while the store is away or doesn't answer, and none is giv
       assert.deepEqual([status, body.error], [503, "credits_unavailable"], path);
       assert.match(body.message, /not on sale right now/);
     }
+    assert.match((await get("/v1/credits/"))[1].packs["100"].buy, /credits\/100$/, "what there is to buy isn't a sale");
     const balance = () => get("/v1/credits", { [CREDIT_HEADER]: credit_key });
     const [unread, why] = await balance();
     assert.deepEqual([unread, why.error], [503, "credits_unavailable"]);

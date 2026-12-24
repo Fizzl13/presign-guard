@@ -1,5 +1,6 @@
 // The parties of a Solana, XRPL or Algorand check against the OFAC SDN list (src/ofac.js partySanctionsReasons), with
 // the list loaded from the test fixture: no network, no money.
+import { withCoverage } from "../src/coverage.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import * as k from "@solana/kit";
@@ -51,7 +52,9 @@ test("a list that couldn't be refreshed for days still screens, and the answer s
   try {
     await loadSdn({ now: () => old, fetchImpl: async () => new Response(XML) });
     assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, true);
-    assert.equal(partySanctionsReasons([XRP]).reasons[0].severity, "red", "and a listed one is still red");
+    const listed = withCoverage(await xrpl({ TransactionType: "Payment", Destination: XRP, Amount: "1000000" }));
+    assert.deepEqual([listed.verdict, listed.checks_complete], ["red", false], "and a listed one is still red");
+    assert.match(listed.not_checked.find((n) => n.check === "sanctions").why, /couldn't be refreshed for days/);
     await loadSdn({ fetchImpl: async () => new Response(XML) });
     assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, undefined);
   } finally {

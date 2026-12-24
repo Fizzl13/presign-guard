@@ -59,7 +59,7 @@ test("an unchanged list costs a 304; a broken or short file never replaces the l
 });
 
 test("a much shorter list doesn't replace the one we have, until it has been that short for a day", async () => {
-  const hosts = (n) => async () => Response.json({ blacklist: Array.from({ length: n }, (_, i) => `drainer${i}.xyz`) });
+  const hosts = (n) => async () => Response.json({ blacklist: Array.from({ length: n }, (_, i) => `drainer${i}.xyz`) }, { headers: { etag: '"v1"' } });
   let t = 1_000_000_000;
   const read = (n) => loadPhishingList({ fetchImpl: hosts(n), minHosts: 3, now: () => t });
   await read(10);
@@ -121,6 +121,18 @@ test("a list not read for days still flags, but no longer counts as checked", as
   await load(CONFIG, { now: () => Date.now() - STALE_MS - 1000 });
   const r = await hostnameReputation("drainer.xyz");
   assert.deepEqual([r.verdict, r.list], ["listed", false]);
+  assert.equal(phishingListStatus().stale, true, "/health says it too");
+  await load(CONFIG, { now: () => Date.now() + STALE_MS + 60_000 }); // our clock ran ahead
+  assert.equal((await hostnameReputation("drainer.xyz")).list, false);
+  await load();
+  assert.equal(phishingListStatus().stale, undefined);
+});
+
+test("only an answer to 'changed since?' can say that nothing changed", async () => {
+  const t = Date.now() - 3600_000;
+  await loadPhishingList({ fetchImpl: async () => Response.json(CONFIG), minHosts: 1, now: () => t }); // no etag with it, so the next request can't ask
+  await loadPhishingList({ fetchImpl: async () => new Response(null, { status: 304 }), minHosts: 1 });
+  assert.deepEqual([phishingListStatus().checkedAt, phishingListStatus().lastError], [new Date(t).toISOString(), "HTTP 304"]);
 });
 
 test("names that copy a known crypto site", () => {

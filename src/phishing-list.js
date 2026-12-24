@@ -13,7 +13,7 @@ const RETRY_MS = 60 * 1000;
 export const STALE_MS = 3 * 24 * 60 * 60 * 1000; // no successful read for this long: the answer says so
 const MIN_HOSTS = 50_000;             // fewer means a broken file, not a shorter list
 const MIN_SHARE = 0.8;                // a list with less than this part of the hosts we have is not believed
-const SHRUNK_MS = 24 * 60 * 60 * 1000; // until it has been that short for this long
+const SHRUNK_MS = 24 * 60 * 60 * 1000; // until this long after the first time
 
 let state = null;    // { blocked: Set, allowed: Set, hosts, checkedAt, etag }
 let loading = null;
@@ -33,8 +33,9 @@ export function loadPhishingList({ fetchImpl = fetch, now = () => Date.now(), mi
   lastAttempt = now();
   loading = (async () => {
     try {
-      const res = await fetchImpl(LIST_URL(), { headers: state?.etag ? { "if-none-match": state.etag } : {}, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-      if (res.status === 304 && state) {
+      const headers = state?.etag ? { "if-none-match": state.etag } : {};
+      const res = await fetchImpl(LIST_URL(), { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (res.status === 304 && headers["if-none-match"]) {
         state = { ...state, checkedAt: now() };
         shrunkSince = null; // it is still the list we have
       } else {
@@ -67,9 +68,12 @@ export function startPhishingListSync(opts) {
 
 // For /health: never waits.
 export function phishingListStatus() {
-  if (state) return { hosts: state.blocked.size, checkedAt: new Date(state.checkedAt).toISOString(), ...(lastError && { lastError }) };
+  if (state) return { hosts: state.blocked.size, checkedAt: new Date(state.checkedAt).toISOString(), ...(isStale(state) && { stale: true }), ...(lastError && { lastError }) };
   return loading ? "loading" : lastError ? `unavailable (${lastError})` : "off";
 }
+
+// Longer ago than STALE_MS. Also when it is that far ahead: then our clock was wrong at the time.
+const isStale = (s) => Math.abs(Date.now() - s.checkedAt) > STALE_MS;
 
 // The entry that names this host or a domain above it, or null.
 function entryFor(set, host) {
@@ -90,7 +94,7 @@ export async function hostnameReputation(host) {
     }
   }
   const s = process.env.PHISHING_LIST === "off" ? null : state;
-  const base = { list: Boolean(s) && Date.now() - s.checkedAt <= STALE_MS, matchType: null, lookalikeOf: null, match: null, listSynced: s ? new Date(s.checkedAt).toISOString() : null };
+  const base = { list: Boolean(s) && !isStale(s), matchType: null, lookalikeOf: null, match: null, listSynced: s ? new Date(s.checkedAt).toISOString() : null };
   const as = (entry) => (entry === host ? "exact" : "subdomain");
   const allowed = s && entryFor(s.allowed, host);
   if (allowed) return { ...base, verdict: "allowlisted", matchType: as(allowed) };
