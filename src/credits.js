@@ -7,8 +7,8 @@
 //
 // Balances live in Redis (CREDITS_REDIS_URL, a persistent instance such as
 // Upstash; Render only). Without it, packs are not sold at all, so nobody can
-// buy credits that would vanish on a restart. Only a SHA-256 of each key is
-// stored, never the key itself.
+// buy credits that would vanish on a restart; and while Redis is away no pack
+// is sold either (503). Only a SHA-256 of each key is stored, never the key itself.
 import { createHash, randomBytes } from "node:crypto";
 import { nearAccept } from "./near-pay.js";
 import { xrplAccept } from "./xrpl-facilitator.js";
@@ -52,6 +52,8 @@ export function memoryStore({ now = () => Date.now() } = {}) {
   };
   return {
     persistent: false,
+    ready: true,
+    async up() { return true; },
     async issue(hash, credits, ttlDays) { balances.set(hash, { credits, expiresAt: now() + ttlDays * 86400_000 }); },
     async balance(hash) { const e = live(hash); return e ? { credits: e.credits, expiresAt: e.expiresAt } : null; },
     async take(hash, n) {
@@ -91,12 +93,21 @@ export function normalizeRedisUrl(raw) {
 // For logs: protocol and host only, never the password.
 export const describeRedisUrl = (url) => { try { const u = new URL(url); return `${u.protocol}//${u.hostname}:${u.port || 6379}${u.password ? " (with password)" : " (NO password)"}`; } catch { return "unparseable"; } };
 
-export async function redisStore(rawUrl, { timeoutMs = 10_000 } = {}) {
+// What a promise gives, or an error when that takes longer than ms.
+const within = (promise, ms) => {
+  let timer;
+  return Promise.race([promise, new Promise((_, no) => { timer = setTimeout(() => no(new Error("credits store did not answer")), ms); })]).finally(() => clearTimeout(timer));
+};
+
+// ready is whether the connection works now, also after it dropped; while it doesn't, take, issue and balance throw at once.
+// up() asks Redis itself: a connection can look fine for a while after the other side is gone. Nothing waits longer than
+// answerMs. connect: another createClient, for tests.
+export async function redisStore(rawUrl, { timeoutMs = 10_000, answerMs = 2000, connect = null, log = console } = {}) {
   const url = normalizeRedisUrl(rawUrl);
   if (!url) throw new Error("CREDITS_REDIS_URL is not a redis:// or rediss:// URL (expected rediss://default:<password>@<host>:6379)");
-  const { createClient } = await import("redis");
+  const createClient = connect ?? (await import("redis")).createClient;
   const client = createClient({ url, socket: { reconnectStrategy: (tries) => Math.min(tries * 200, 5000) } });
-  client.on("error", (err) => console.warn(`[credits] redis: ${err.message}`));
+  client.on("error", (err) => log.warn(`[credits] redis: ${err.message}`));
   // Never hold up the server's start: give up after timeoutMs.
   let timer;
   try {
@@ -106,23 +117,41 @@ export async function redisStore(rawUrl, { timeoutMs = 10_000 } = {}) {
     client.destroy?.();
     throw err;
   } finally { clearTimeout(timer); }
-  console.log(`[credits] on: ${describeRedisUrl(url)}`);
+  log.log(`[credits] on: ${describeRedisUrl(url)}`);
   const k = (hash) => `credits:${hash}`;
+  const need = () => { if (client.isReady === false) throw new Error("credits store not connected"); return client; };
+  const giveBack = (hash, n) => client.eval("if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('INCRBY', KEYS[1], ARGV[1]) end return 0", { keys: [k(hash)], arguments: [String(n)] });
+  const unknownBack = (hash, n) => (lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: given back or not is unknown (${lost.message})`);
   return {
     persistent: true,
+    get ready() { return client.isReady !== false; },
+    async up() { try { await within(need().ping(), answerMs); return true; } catch { return false; } },
     client, // shared with MPP sessions (src/mpp-session.js)
-    async issue(hash, credits, ttlDays) { await client.set(k(hash), String(credits), { EX: ttlDays * 86400 }); },
+    async issue(hash, credits, ttlDays) { await within(need().set(k(hash), String(credits), { EX: ttlDays * 86400 }), answerMs); },
     async balance(hash) {
-      const [credits, ttl] = await Promise.all([client.get(k(hash)), client.ttl(k(hash))]);
+      const c = need();
+      const [credits, ttl] = await within(Promise.all([c.get(k(hash)), c.ttl(k(hash))]), answerMs);
       return credits === null ? null : { credits: Number(credits), expiresAt: ttl > 0 ? Date.now() + ttl * 1000 : null };
     },
     async take(hash, n) {
-      const r = Number(await client.eval(TAKE, { keys: [k(hash)], arguments: [String(n)] }));
+      const asked = need().eval(TAKE, { keys: [k(hash)], arguments: [String(n)] });
+      let r;
+      try { r = Number(await within(asked, answerMs)); } catch (err) {
+        // The call goes on without them. When Redis says later that it took them after all, they are given back; when its
+        // connection breaks before it says anything, nobody knows, and the log is all there is.
+        asked.then((late) => { if (Number(late) >= 0) giveBack(hash, n).catch(unknownBack(hash, n)); }, (lost) => log.warn(`[credits] ${n} of ${hash.slice(0, 12)}: taken or not is unknown (${lost.message})`));
+        throw err;
+      }
       if (r === -1) return { ok: false, reason: "unknown" };
       if (r < -1) return { ok: false, reason: "insufficient", credits: -2 - r };
       return { ok: true, credits: r };
     },
-    async refund(hash, n) { await client.eval("if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('INCRBY', KEYS[1], ARGV[1]) end return 0", { keys: [k(hash)], arguments: [String(n)] }); },
+    // Not need(): once it knows that Redis is away, node-redis keeps this and sends it when it is back. Nobody waits for that.
+    async refund(hash, n) {
+      const asked = giveBack(hash, n);
+      asked.catch(unknownBack(hash, n));
+      await within(asked, answerMs);
+    },
     close: () => client.quit(),
   };
 }
@@ -150,27 +179,50 @@ export function packRoutes(network, payTo, solana = null, xrpl = null, algorand 
   return routes;
 }
 
-// A credit pack's route (GET /v1/credits/100), in any letter case, as Express and the paywall match it.
-export const isPackRoute = (req) => String(req.path).toLowerCase().startsWith("/v1/credits/");
+// A credit pack's route (GET /v1/credits/100), in any spelling that Express or the paywall takes for it: another letter
+// case, a letter written with %, a slash too many.
+export const isPackRoute = (req) => {
+  let path = String(req.path);
+  try { path = decodeURIComponent(path); } catch { /* as it is */ }
+  return /^\/+v1\/+credits\//i.test(path);
+};
+
+const UNAVAILABLE = { error: "credits_unavailable", message: "Credit packs are not on sale right now; pay per call instead." };
+
+// Before the paywall: no pack sale while the store is away. It is asked for each sale. A pack that can't be stored after
+// that is an error answer, and an error answer isn't settled.
+export function packGate(store) {
+  return async (req, res, next) => {
+    if (!isPackRoute(req) || (store.ready && (await store.up()))) return next();
+    res.status(503).json(UNAVAILABLE);
+  };
+}
 
 // Free: how many credits a key has left.
-export function creditsRouter(express, { store, costs, publicUrl }) {
+export function creditsRouter(express, { store, costs, publicUrl, log = console }) {
   const router = express.Router();
   const info = { costs, header: CREDIT_HEADER, packs: Object.fromEntries(Object.entries(PACKS).map(([s, p]) => [s, { credits: p.credits, price_usd: p.price, buy: `${publicUrl}/v1/credits/${s}` }])) };
   router.get("/v1/credits", async (req, res) => {
     const key = req.get(CREDIT_HEADER);
-    if (!key) return res.json({ ...info, credits: null });
+    if (!key) return res.json({ ...info, on_sale: store.ready, credits: null });
     if (!isKey(key)) return res.status(400).json({ error: "invalid_key", message: `${CREDIT_HEADER} is not a credit key` });
-    const b = await store.balance(hashKey(key));
+    let b;
+    try { b = await store.balance(hashKey(key)); } catch (err) {
+      log.warn(`[credits] balance failed: ${err.message}`);
+      return res.status(503).json({ error: "credits_unavailable", message: "The balance can't be read right now. Your credits are kept; ask again in a minute." });
+    }
     if (!b) return res.status(404).json({ error: "unknown_key", message: "No credits for this key (never bought, used up and expired, or mistyped)." });
-    res.json({ ...info, credits: b.credits, expires_at: b.expiresAt ? new Date(b.expiresAt).toISOString() : null });
+    res.json({ ...info, on_sale: store.ready, credits: b.credits, expires_at: b.expiresAt ? new Date(b.expiresAt).toISOString() : null });
   });
   // Runs after the paywall: the payment for the pack is verified by now.
   router.get("/v1/credits/:size", async (req, res, next) => {
     const pack = Object.hasOwn(PACKS, req.params.size) ? PACKS[req.params.size] : null;
     if (!pack) return next();
     const key = newKey();
-    await store.issue(hashKey(key), pack.credits, CREDIT_TTL_DAYS);
+    try { await store.issue(hashKey(key), pack.credits, CREDIT_TTL_DAYS); } catch (err) {
+      log.warn(`[credits] pack of ${pack.credits} not issued: ${err.message}`);
+      return res.status(503).json({ error: "credits_unavailable", message: "The credits could not be stored, so this pack was not sold and nothing was charged. Pay per call instead." });
+    }
     res.json({
       credit_key: key,
       credits: pack.credits,

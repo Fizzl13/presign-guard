@@ -164,7 +164,9 @@ async function solanaApprovals(address, now) {
   if (read.permanentDelegates.length) {
     reasons.push({ code: "PERMANENT_DELEGATE", severity: "info", details: { count: read.permanentDelegates.length, tokens: read.permanentDelegates.slice(0, 5).map((p) => p.mint) } });
   }
-  if (approvals.length && !ofacStatus().addresses) reasons.push({ code: "SANCTIONS_SCREEN_UNAVAILABLE", severity: "info", details: { list: "OFAC SDN" } });
+  const list = ofacStatus({ now: () => now });
+  if (approvals.length && !list.addresses) reasons.push({ code: "SANCTIONS_SCREEN_UNAVAILABLE", severity: "info", details: { list: "OFAC SDN" } });
+  else if (approvals.length && list.stale) reasons.push({ code: "SANCTIONS_LIST_STALE", severity: "info", details: { checkedAt: list.checkedAt } });
   reasons.sort((a, b) => ORDER[a.severity] - ORDER[b.severity]);
   const { verdict, grade } = gradeOf(reasons);
   const toRevoke = approvals.filter((a) => a.revoke).length;

@@ -5,7 +5,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import { walletApprovals, parseApprovalsRequest, validateApprovalsQuery, createApprovalsRouter } from "../src/approvals.js";
-import { loadSdn, resetOfac } from "../src/ofac.js";
+import { loadSdn, ofacStatus, resetOfac } from "../src/ofac.js";
 import { SDN_XML, SOL as SANCTIONED } from "./fixtures/sdn.mjs";
 
 const NOW = Date.UTC(2026, 9, 15, 12);
@@ -172,4 +172,21 @@ test("no sanctions list in memory: said so, never a silent pass", async () => {
   assert.equal(r.grade, "CAUTION");
   assert.ok(r.reasons.some((x) => x.code === "SANCTIONS_SCREEN_UNAVAILABLE" && x.severity === "info"));
   assert.deepEqual(r.sources, ["solana-rpc"]);
+});
+
+test("a list that couldn't be refreshed for days still screens, and the answer says that it is old", async () => {
+  const old = Date.now() - 4 * 86400_000, stale = (r) => r.reasons.find((x) => x.code === "SANCTIONS_LIST_STALE");
+  assert.equal(stale(await walletApprovals({ chain: "solana", address: MIXED }, Date.now())), undefined);
+  resetOfac();
+  try {
+    await loadSdn({ now: () => old, fetchImpl: async () => new Response(SDN_XML) });
+    const r = await walletApprovals({ chain: "solana", address: MIXED }, Date.now());
+    assert.equal(r.verdict, "red");
+    assert.deepEqual(stale(r), { code: "SANCTIONS_LIST_STALE", severity: "info", details: { checkedAt: new Date(old).toISOString() } });
+    assert.equal(ofacStatus().stale, true, "/health says it too");
+  } finally {
+    resetOfac();
+    await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
+  }
+  assert.equal(ofacStatus().stale, undefined);
 });

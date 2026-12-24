@@ -28,7 +28,7 @@ const entry = (uid, { first, last, type = "Entity", programs, ids }) => `
     </idList>
   </sdnEntry>`;
 // Filler entries so the file passes the "at least 100 addresses" sanity check.
-const filler = Array.from({ length: 110 }, (_, i) => entry(900000 + i, { last: `FILLER ${i}`, programs: ["CYBER2"], ids: [id(800000 + i, "XBT", `1Filler${String(i).padStart(26, "x")}`)] }));
+const filler = Array.from({ length: 510 }, (_, i) => entry(900000 + i, { last: `FILLER ${i}`, programs: ["CYBER2"], ids: [id(800000 + i, "XBT", `1Filler${String(i).padStart(26, "x")}`)] }));
 export const SDN_XML = `<?xml version="1.0" standalone="yes"?>
 <sdnList xmlns="https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/XML">
   <publshInformation>

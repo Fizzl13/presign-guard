@@ -1,6 +1,6 @@
 // MetaMask's public phishing list (eth-phishing-detect), our own copy: about 120,000 hosts reported for wallet phishing
 // and a short allowlist, read from GitHub and checked again every hour (an unchanged list costs a 304). The last good
-// list stays in use when a refresh fails. Credited as "eth-phishing-detect" in `sources`.
+// list stays in use when a refresh fails, or gives a much shorter list. Credited as "eth-phishing-detect" in `sources`.
 // Until 22 Dec 2026 this came through PG1, whose server had been switched off.
 
 import { siteLookalike } from "./lookalike.js";
@@ -12,12 +12,15 @@ const WAIT_MS = 3000;                 // a check waits at most this long for the
 const RETRY_MS = 60 * 1000;
 export const STALE_MS = 3 * 24 * 60 * 60 * 1000; // no successful read for this long: the answer says so
 const MIN_HOSTS = 50_000;             // fewer means a broken file, not a shorter list
+const MIN_SHARE = 0.8;                // a list with less than this part of the hosts we have is not believed
+const SHRUNK_MS = 24 * 60 * 60 * 1000; // until it has been that short for this long
 
 let state = null;    // { blocked: Set, allowed: Set, hosts, checkedAt, etag }
 let loading = null;
 let lastError = null;
 let lastAttempt = 0;
-export function resetPhishingList() { state = null; loading = null; lastError = null; lastAttempt = 0; }
+let shrunkSince = null;
+export function resetPhishingList() { state = null; loading = null; lastError = null; lastAttempt = 0; shrunkSince = null; }
 
 // Entries with a path (sites.google.com/view/…) name one page: an origin has no path, so they say nothing about the host.
 export function parseList(config) {
@@ -31,11 +34,18 @@ export function loadPhishingList({ fetchImpl = fetch, now = () => Date.now(), mi
   loading = (async () => {
     try {
       const res = await fetchImpl(LIST_URL(), { headers: state?.etag ? { "if-none-match": state.etag } : {}, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-      if (res.status === 304 && state) state = { ...state, checkedAt: now() };
-      else {
+      if (res.status === 304 && state) {
+        state = { ...state, checkedAt: now() };
+        shrunkSince = null; // it is still the list we have
+      } else {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const parsed = parseList(await res.json());
         if (parsed.blocked.size < minHosts) throw new Error(`only ${parsed.blocked.size} hosts in the file`);
+        if (state && parsed.blocked.size < state.blocked.size * MIN_SHARE) {
+          shrunkSince ??= now();
+          if (now() - shrunkSince < SHRUNK_MS) throw new Error(`only ${parsed.blocked.size} hosts in the file, ${state.blocked.size} in our list`);
+        }
+        shrunkSince = null;
         const first = !state;
         state = { ...parsed, checkedAt: now(), etag: res.headers.get("etag") };
         if (first) console.log(`[phishing] MetaMask list loaded: ${parsed.blocked.size} hosts`);

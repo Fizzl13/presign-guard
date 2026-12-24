@@ -44,6 +44,22 @@ test("parties: a red SANCTIONED_ADDRESS per listed party, else one SANCTIONS_SCR
   assert.deepEqual(partySanctionsReasons([TRON], { exclude: [TRON] }).reasons, [], "your own wallet is not a party");
 });
 
+test("a list that couldn't be refreshed for days still screens, and the answer says that it is old", async () => {
+  const old = Date.now() - 4 * 86400_000;
+  const paid = () => xrpl({ TransactionType: "Payment", Destination: OTHER, Amount: "1000000" });
+  resetOfac();
+  try {
+    await loadSdn({ now: () => old, fetchImpl: async () => new Response(XML) });
+    assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, true);
+    assert.equal(partySanctionsReasons([XRP]).reasons[0].severity, "red", "and a listed one is still red");
+    await loadSdn({ fetchImpl: async () => new Response(XML) });
+    assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, undefined);
+  } finally {
+    resetOfac();
+    await loadSdn({ fetchImpl: async () => new Response(XML) });
+  }
+});
+
 test("no list in memory: SANCTIONS_SCREEN_UNAVAILABLE (info), never a guess", async () => {
   resetOfac();
   try {
