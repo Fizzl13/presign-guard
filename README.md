@@ -755,6 +755,8 @@ Normal wallet fields (`gas`, `nonce`, `maxFeePerGas`, `type`) are ignored, not r
 
 The simulation of signatures (only transactions are simulated), and what a site does with a signed plain message. Treat a green verdict as "no known risk signals", not as a guarantee.
 
+Reporting a weak spot, and the rules this code always keeps, each with its code and test: [docs/SECURITY.md](docs/SECURITY.md).
+
 ## Payment security (Five Attacks on x402)
 
 [Five Attacks on x402](https://arxiv.org/abs/2605.11781) (Li, Wang and Wang, 2026) describes five ways an x402 payment can go wrong between the HTTP request and the chain, and maps each to a mitigation. How this service handles them:
@@ -784,7 +786,7 @@ curl -X POST https://presign-guard.fizzl.eu/feedback \
 ```bash
 cp .env.example .env   # fill in PAY_TO and ANTHROPIC_API_KEY
 npm install
-npm test               # 36 tests, network mocked
+npm test               # the whole test set, network mocked
 npm run dev
 ```
 
