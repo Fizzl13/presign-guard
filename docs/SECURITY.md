@@ -122,6 +122,9 @@ The payment files (`src/payment-lock.js`, `src/payment-retry.js`, `src/payment-r
 - That a payment was sent and nobody said how it ended is written down when that is known. When the process stops while a payment
   without an id is being settled, or the shared store can't be asked, one that comes again and is refused then gets an ordinary
   402. (With an id the chain is asked, where that can be done.)
+- That a Tempo node took a transaction is remembered by the process that sent it, not in the store. At another process, or after a
+  restart, a node that refuses that transaction while it isn't in a block yet leads to an ordinary 402, unless the node says that it
+  has it already or that its nonce was used.
 - That the chain has a payment already, while this service doesn't know it, is the facilitator's word, and so is that a settlement
   has no known end. One that doesn't say it in words that are known here (`CHAIN_HAS_IT`, `NO_WORD` and `TROUBLE` in
   `src/payment-retry.js`) leads to an ordinary 402.

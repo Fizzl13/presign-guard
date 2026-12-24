@@ -71,6 +71,8 @@ const topicAddress = (topic) => getAddress(`0x${String(topic).slice(-40)}`);
 class RpcRefused extends Error {}
 // The node says that it has the transaction already: it was sent before, and is on its way or in a block.
 const HAS_IT = /\b(already (known|imported|exists)|known transaction)/i;
+// Or that its nonce was used: by this transaction, or by another one of the same payer.
+const NONCE_USED = /\bnonce( is)? too low/i;
 // Broadcasts a signed transaction. A JSON-RPC error is the node refusing it (RpcRefused); anything else is an outage.
 async function rpcSend(rpc, raw) {
   const res = await fetch(rpc, {
@@ -159,6 +161,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
       getReceipt: tempo.getReceipt || ((hash) => rpcReceipt(rpc, hash)),
       sendRaw: tempo.sendRaw || ((raw) => rpcSend(rpc, raw)),
       waitMs: tempo.waitMs ?? 15000, // pull mode: how long to wait for the broadcast transaction's receipt
+      keepSent: tempo.keepSent ?? 10_000, // and how many transactions it remembers that it sent
     };
   }
   // xrpl.issuer overrides Ripple's RLUSD issuer (a test issuer on testnet).
@@ -178,6 +181,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     return hit ? hit.route : null;
   };
   const inFlight = new Set(); // nonces being served, so one signature can't buy two answers at once
+  const sent = new Set(); // Tempo transactions a node took from here, or may have: what it says of them later is no clear no
 
   const requestFor = {
     [METHOD]: facilitator ? (amount) => ({
@@ -337,12 +341,17 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
   // Pull mode: broadcasts the checked transaction and waits for its receipt. Sent before, it may be on its way (the node has it
   // already) or on chain: then its receipt is waited for, or enough. Throws PaymentError when Tempo refuses it.
   async function broadcastTempo(paid) {
-    try {
-      await tempoCfg.sendRaw(paid.raw);
-    } catch (err) {
-      if (!(err instanceof RpcRefused)) throw err;
-      if (!HAS_IT.test(err.message) && !(await tempoCfg.getReceipt(paid.hash))) throw new PaymentError(`Tempo refused the transaction: ${err.message}`);
+    let said = null;
+    try { await tempoCfg.sendRaw(paid.raw); } catch (err) { said = err; }
+    const no = said instanceof RpcRefused;
+    if (no && !HAS_IT.test(said.message) && !(await tempoCfg.getReceipt(paid.hash))) {
+      const why = `Tempo refused the transaction: ${said.message}`;
+      if (!sent.has(paid.hash) && !NONCE_USED.test(said.message)) throw new PaymentError(why);
+      throw new TempoOpen(`${why}. But a node may have taken it before, so it can be on Tempo all the same. Look it up there before you pay again: if it went through, send the same credential again. To buy, start with a request without a payment.`, 'payment_unknown', 'settlement_unclear', false);
     }
+    sent.add(paid.hash);
+    if (sent.size > tempoCfg.keepSent) sent.delete(sent.values().next().value);
+    if (said && !no) throw said;
     const until = Date.now() + tempoCfg.waitMs;
     while (!(await tempoCfg.getReceipt(paid.hash))) {
       if (Date.now() >= until) return; // checkTempo answers "not on Tempo (yet), send the same credential again"
@@ -499,10 +508,14 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
       // What the facilitator said of it, or threw.
       const failed = (said) => notTaken(req, res, route, paid, `Settlement failed: ${said?.errorMessage || said?.errorReason || 'the facilitator did not confirm it. Look it up on chain before you pay again'}.`, { why: said?.errorReason, sent: true });
       res.end = function (...args) {
-        restore(); done();
-        if (res.headersSent) return end.apply(this, args);
+        if (res.headersSent) { restore(); done(); return end.apply(this, args); }
         log.warn(`MPP: ${route} answered without res.send; refused`);
-        return refuse(req, res, route, 'This answer could not be paid over MPP. Nothing was charged.');
+        res.send = res.end = () => res; // nothing else goes out while this payment is looked up
+        refusalOf(paid.paymentPayload, {}).then((no) => {
+          restore(); done();
+          return no ? stop(res, no) : refuse(req, res, route, 'This answer could not be paid over MPP. Nothing was charged for it.');
+        }).catch((err) => { restore(); done(); next(err); });
+        return res;
       };
       res.send = function (body) {
         restore();

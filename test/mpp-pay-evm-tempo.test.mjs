@@ -25,7 +25,7 @@ const agent = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88
 const quiet = { warn() {} };
 
 // A paid route behind MPP and a stand-in for the x402 paywall, with a fake facilitator. retry: a real payment-retry.js.
-function serve({ verify = { isValid: true }, settle = { success: true, transaction: '0xabc', payer: agent.address }, status = 200, retry = null, now } = {}) {
+function serve({ verify = { isValid: true }, settle = { success: true, transaction: '0xabc', payer: agent.address }, status = 200, retry = null, now, ends = () => null } = {}) {
   const calls = { verify: 0, settle: 0, x402: 0 };
   const facilitator = {
     async verify(payload, req) { calls.verify++; calls.payload = payload; calls.requirements = req; return typeof verify === 'function' ? verify() : verify; },
@@ -39,7 +39,7 @@ function serve({ verify = { isValid: true }, settle = { success: true, transacti
     calls.x402++;
     res.status(402).json({ x402Version: 2, accepts: [] });
   }));
-  app.get('/paid', (req, res) => res.status(status).json({ ok: status === 200, locals: res.locals.mppPayment || null }));
+  app.get('/paid', (req, res) => (ends() ? ends()(res) : res.status(status).json({ ok: status === 200, locals: res.locals.mppPayment || null })));
   return new Promise((resolve) => {
     const server = http.createServer(app).listen(0, () => resolve({ base: `http://127.0.0.1:${server.address().port}`, calls, close: () => server.close() }));
   });
@@ -215,6 +215,20 @@ test('the same, and the credential comes again: when its challenge ran out, the 
   assert.deepEqual(await refused(await send(s, lost)), unclear);
   assert.equal((await send(s, unsent)).status, 402);
   assert.equal(s.calls.settle, 3);
+});
+
+test('an answer that goes out without res.send, for a payment that was sent and of which nobody says how that ended: no new challenge', async (t) => {
+  let ends = null;
+  const s = await serve({ retry: evmRetry(), settle: { success: false, errorReason: 'settlement_pending' }, ends: () => ends });
+  t.after(s.close);
+  const lost = await signed(s), unsent = await signed(s);
+  assert.deepEqual(await refused(await send(s, lost)), [409, 'payment_unknown', 'settlement_unclear', null]);
+  // Also when the route answers a second time meanwhile: that would go out unpaid.
+  for (ends of [(res) => res.end('{}'), (res) => { res.end('{}'); res.send({ secret: true }); }, (res) => { res.end('{}'); res.end('secret'); }]) {
+    assert.deepEqual(await refused(await send(s, lost)), [409, 'payment_unknown', 'settlement_unclear', null]);
+  }
+  const no = await send(s, unsent);
+  assert.deepEqual([no.status, Boolean(no.headers.get('www-authenticate'))], [402, true], 'this one was never sent');
 });
 
 test('a payment that is sent to another route than its challenge: used and unknown stay that, and one that paid nothing yet gets a new challenge', async (t) => {

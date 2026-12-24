@@ -135,6 +135,27 @@ test('pull: a refused broadcast is refused, unless the transaction is already on
   } finally { s.close(); }
 });
 
+test('pull: once a node may have the transaction, what it says of it later is no reason to pay again', async () => {
+  const said = [null, 'transaction expired', 'nonce too low: next nonce 1, tx nonce 0', 'insufficient funds for fee'];
+  const paying = async (s) => {
+    const c = s.mpp.challengeFor('GET /paid', 'tempo'), auth = credential(c, { type: 'transaction', signature: await signedTx({ memo: memoFor(REALM, c.id) }) });
+    return async () => { const res = await fetch(`${s.base}/paid`, { headers: { authorization: auth } }), { code, reason } = await res.json(); return [res.status, code, reason, res.headers.get('www-authenticate')]; };
+  };
+  for (const first of [null, new Error('timed out')]) {
+    let n = 0;
+    const s = await serve(async () => { const no = said[n++]; if (n === 1 && first) throw first; if (no) throw new RpcRefused(no); }, { waitMs: 1 });
+    try {
+      const send = await paying(s);
+      assert.deepEqual(await send(), first ? [409, 'payment_unknown', 'not_checked', null] : [409, 'payment_open', 'not_on_chain_yet', null]);
+      for (let i = 1; i < said.length; i++) assert.deepEqual(await send(), [409, 'payment_unknown', 'settlement_unclear', null], said[i]);
+      assert.equal(n, said.length);
+    } finally { s.close(); }
+  }
+  // Another process sent it: only the words say so.
+  const other = await serve(async () => { throw new RpcRefused(said[2]); }, { waitMs: 1 });
+  try { assert.deepEqual(await (await paying(other))(), [409, 'payment_unknown', 'settlement_unclear', null]); } finally { other.close(); }
+});
+
 test('pull: a transaction that the node has already, and that is in no block yet, is waited for; the buyer never hears that it was refused', async () => {
   const said = ['already known', 'transaction already imported', 'known transaction: 0xabc'];
   let land = null, sent = 0, cid;

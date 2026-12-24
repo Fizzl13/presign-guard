@@ -351,7 +351,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
   const unsureName = (key) => `unsure-payment ${key}`;
   function noWord(payment, option) {
     const key = keyOf(payment, option?.network);
-    if (!key || key.endsWith(`:${AMBIGUOUS}`) || live(unsure, key)?.over === false) return;
+    if (!key || key.endsWith(`:${AMBIGUOUS}`)) return;
     put(unsure, key, { over: false, until: lock.usedUntil(endOf(payment)) });
     return soon(writeUnsure(key), lookMs);
   }
@@ -367,8 +367,10 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
     const key = keyOf(payment);
     if (!key) return false;
     const mine = live(unsure, key);
-    if (mine) return !mine.over;
-    return (await store?.get(unsureName(key)).catch(warn("store")))?.body.toString("utf8") === "sent";
+    if (mine?.over) return false;
+    // Another process may have heard from the chain since. A slow store holds nobody up for long.
+    const there = store && (await soon(store.get(unsureName(key)).catch(warn("store")), lookMs));
+    return there ? there.body.toString("utf8") === "sent" : Boolean(mine);
   }
   function share(auth) {
     put(auths, auth, { ...live(auths, auth), holder: SHARED, until: now() + holdMs });
@@ -432,7 +434,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
     // this doesn't stop one. When the store doesn't answer, only this process's own memory says so. Asked after the lock: another
     // process writes it down before it lets go.
     async refusedAs(payment) {
-      return (await api.standing(payment)) ?? ((await soon(isUnsure(payment), lookMs, false)) ? "unclear" : null);
+      return (await api.standing(payment)) ?? ((await isUnsure(payment)) ? "unclear" : null);
     },
     // The chain showed that it did not go through and can't any more.
     neverWent(payment) {

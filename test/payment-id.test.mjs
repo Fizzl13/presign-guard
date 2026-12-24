@@ -634,7 +634,7 @@ test("a payment that landed without a word, and that the chain has when it is se
 
 test("that nobody knows how a payment ended is written down before another request can have it, and read after who has it", { timeout: 20_000 }, async () => {
   const inner = shared(), told = [];
-  let look = null, looked = null, hangs = false;
+  let look = null, looked = null, hangs = false, asksHang = false;
   const store = {
     ...inner,
     put: async (name, ...rest) => {
@@ -643,7 +643,7 @@ test("that nobody knows how a payment ended is written down before another reque
       return inner.put(name, ...rest);
     },
     replace: async (name, is, next) => { if (!next && name.startsWith("payment-lock")) told.push("let go"); return inner.replace(name, is, next); },
-    get: async (name) => { if (look && name.startsWith("payment-lock")) { looked(); await look; } return inner.get(name); },
+    get: async (name) => { if (asksHang && name.startsWith("unsure-payment")) return new Promise(() => {}); if (look && name.startsWith("payment-lock")) { looked(); await look; } return inner.get(name); },
   };
   const start = () => boot({ store, lookMs: 400, settleOk: () => false, reason: "settlement_pending" });
   const s = await start(), t = await start();
@@ -669,7 +669,8 @@ test("that nobody knows how a payment ended is written down before another reque
     hangs = true;
     await other.done(false, "settlement_pending");
     assert.ok(Date.now() - from < 5000);
-    assert.equal((await s.retry.refusalOf(last, { why: "insufficient_funds" })).says.reason, "settlement_unclear");
+    asksHang = true;
+    assert.equal((await s.retry.refusalOf(last, { why: "insufficient_funds" })).says.reason, "settlement_unclear", "its own memory says so");
   } finally { clearInterval(alive); s.close(); t.close(); }
 });
 
@@ -708,6 +709,43 @@ test("the same with a payment id: what the chain says goes first, and one that i
     delete bare.extensions["payment-identifier"];
     const without = Buffer.from(JSON.stringify(bare)).toString("base64");
     for (const at of [s, t]) assert.deepEqual(await heard(at, without), [402, undefined, undefined, true], "also without the id, and at another service");
+
+    // The other service sent it as well, before the chain was asked: what the chain said to this one goes for both.
+    refuses = null;
+    const two = await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey()), "pay_fedcba9876543210"), sent = JSON.parse(Buffer.from(two, "base64").toString());
+    assert.deepEqual(await heard(s, two), [402, undefined, undefined, false]);
+    await (await t.retry.noteSent(sent, sent.accepted)).done(false, "settlement_pending");
+    refuses = "insufficient_funds";
+    assert.equal((await t.retry.refusalOf(sent, { why: refuses })).says.reason, "settlement_unclear");
+    assert.deepEqual(await heard(s, two), [402, undefined, undefined, true], "it never landed and can't any more");
+    for (let i = 0; i < 200 && (await t.retry.refusalOf(sent, { why: refuses })); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(await t.retry.refusalOf(sent, { why: refuses }), null);
+  } finally { s.close(); t.close(); }
+});
+
+test("a payment that was sent twice, and nobody said how that ended: the second time counts as well", async () => {
+  const day = 86_400_000, inner = shared(() => clock);
+  let clock = Date.now(), down = true;
+  const names = (name) => name.startsWith("unsure-payment");
+  const store = { ...inner, put: async (name, ...rest) => { if (down && names(name)) throw new Error("down"); return inner.put(name, ...rest); } };
+  const start = () => boot({ store, now: () => clock, shareAgainMs: [] });
+  const s = await start(), t = await start();
+  try {
+    const paid = JSON.parse(Buffer.from(await pay(`${s.base}/signal/BTC-USDT`, privateKeyToAccount(generatePrivateKey())), "base64").toString());
+    const send = async () => (await s.retry.noteSent(paid, paid.accepted)).done(false, "settlement_pending");
+    const says = async (at) => (await at.retry.refusalOf(paid, { why: "insufficient_funds" }))?.says.reason;
+    await send();
+    assert.deepEqual([await says(s), await says(t)], ["settlement_unclear", undefined], "the store was away");
+    down = false;
+    await send();
+    assert.equal(await says(t), "settlement_unclear", "written down now");
+    // One that doesn't say when it runs out is known for a week after the last time.
+    delete paid.payload.authorization.validBefore;
+    await send();
+    clock += 6 * day;
+    await send();
+    clock += 2 * day;
+    for (const at of [s, t]) assert.equal(await says(at), "settlement_unclear");
   } finally { s.close(); t.close(); }
 });
 
@@ -794,6 +832,10 @@ test("a paid MCP tool: a payment that may have paid already gets the reason as a
       assert.deepEqual([failed.isError, failed.structuredContent.accepts, failed.structuredContent.error, failed.structuredContent.code], [true, accepts, `Payment settlement failed: ${reason}`, undefined]);
       assert.deepEqual(JSON.parse(failed.content[0].text), failed.structuredContent);
     }
+    settling = async () => { throw Object.assign(new Error("no"), { errorReason: "insufficient_funds" }); };
+    const thrown = await one(await sign());
+    assert.deepEqual([thrown.structuredContent.accepts, thrown.structuredContent.error], [accepts, "Payment settlement failed: insufficient_funds"], "also when the facilitator's no was thrown, which the library loses");
+    settling = async () => {};
     refuses = "insufficient_funds";
     const no = await one(await sign());
     assert.deepEqual([no.isError, no.structuredContent.accepts, no.structuredContent.error], [true, accepts, "insufficient_funds"]);
