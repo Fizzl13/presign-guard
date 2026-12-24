@@ -139,13 +139,18 @@ function named(p, network) {
 }
 
 // Until when a payment can still go through (ms), as its payer signed it, or null where that isn't a time that can be read here:
-// Solana, Stellar, Algorand, XRPL and NEAR count in blocks.
+// Solana, Stellar, Algorand, XRPL and NEAR count in blocks. Only from the part that was signed on that network, and as a
+// facilitator reads it: "for ever", hex and zeros in front are times too.
 function endOf(p) {
   try {
     const { authorization, permit2Authorization, signedTransaction, transaction } = p.payload;
+    const family = String((p.accepted && p.accepted.network) || p.network || '').split(':')[0];
+    if (Object.hasOwn(READ, family)) return null;
     const ccd = signedTransaction ?? transaction;
-    const seconds = permit2Authorization?.deadline ?? authorization?.validBefore ?? (typeof ccd === 'string' ? JSON.parse(ccd) : ccd)?.header?.expiry;
-    return /^\d{1,12}$/.test(String(seconds)) ? Number(seconds) * 1000 : null;
+    const seconds = family === 'ccd' ? (typeof ccd === 'string' ? JSON.parse(ccd) : ccd).header.expiry : permit2Authorization?.deadline ?? authorization.validBefore;
+    if (typeof seconds !== 'number' && !/^(\d+|0x[0-9a-f]+)$/i.test(seconds)) return null;
+    const end = BigInt(seconds);
+    return end < 0n ? null : Number(end) * 1000;
   } catch { return null; }
 }
 

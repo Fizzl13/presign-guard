@@ -80,10 +80,14 @@ test("a used payment stays known until keepMs after it was used and after it ran
 
 test("until when a payment can go through: as its payer signed it, else nothing", () => {
   const evm = (validBefore) => ({ payload: { authorization: { from: "0x1", nonce: "0x2", validBefore } } });
-  const ccd = { version: 1, header: { sender: "4xCCD", nonce: 7, expiry: 1_800_000_000 } };
-  for (const payment of [evm("1800000000"), evm(1_800_000_000), { payload: { permit2Authorization: { deadline: "1800000000" } } }, { payload: { signedTransaction: ccd } }, { payload: { transaction: JSON.stringify(ccd) } }, { payload: { transaction: ccd } }]) assert.equal(endOf(payment), 1_800_000_000_000, JSON.stringify(payment));
+  const signed = { version: 1, header: { sender: "4xCCD", nonce: 7, expiry: 1_800_000_000 } };
+  const ccd = (payload) => ({ accepted: { network: "ccd:1" }, payload });
+  // The third and fourth as a facilitator reads them too. Next to what Concordium signed, anything can be written.
+  for (const payment of [evm("1800000000"), evm(1_800_000_000), evm("0x6b49d200"), evm("0001800000000"), { ...evm("1800000000"), accepted: { network: "eip155:8453" } }, { ...evm("1800000000"), network: "base" }, { payload: { permit2Authorization: { deadline: "1800000000" } } }, ccd({ signedTransaction: signed }), ccd({ transaction: JSON.stringify(signed) }), ccd({ transaction: signed }), ccd({ signedTransaction: signed, authorization: { validBefore: "1" } })]) assert.equal(endOf(payment), 1_800_000_000_000, JSON.stringify(payment));
   assert.equal(endOf(evm("0")), 0);
-  for (const payment of [null, {}, { payload: null }, { payload: "x" }, evm(), evm(null), evm(""), evm("-1"), evm("1.5"), evm("0x6b49d200"), evm(NaN), evm({ toString: 1, valueOf: 1 }), evm(["1", "2"]), evm("9".repeat(13)), { payload: { transaction: "AQAB" } }, { payload: { signedTransaction: {} } }, { payload: { submittedTransaction: { hash: "aa".repeat(32) } } }, { payload: { signedTxBlob: "12" } }]) assert.equal(endOf(payment), null, JSON.stringify(payment));
+  for (const [far, end] of [["9".repeat(13), 9_999_999_999_999_000], [String(2n ** 256n - 1n), 1.157920892373162e80], ["9".repeat(400), Infinity]]) assert.equal(endOf(evm(far)), end);
+  for (const payment of [null, {}, { payload: null }, { payload: "x" }, evm(), evm(null), evm(""), evm(" "), evm("-1"), evm(-1), evm("1.5"), evm(1.5), evm("0x"), evm(true), evm(NaN), evm({ toString: 1, valueOf: 1 }), evm(["1", "2"]), { payload: { transaction: "AQAB" } }, ccd({ signedTransaction: {} }), ccd({ submittedTransaction: { hash: "aa".repeat(32) } }), ccd({ authorization: { validBefore: "1800000000" } }), { payload: { signedTxBlob: "12" } }]) assert.equal(endOf(payment), null, JSON.stringify(payment));
+  for (const network of ["solana:x", "solana", "stellar:pubnet", "xrpl:0", "near:mainnet", "algorand:x"]) assert.equal(endOf({ ...evm("1800000000"), accepted: { network } }), null, `${network}: that isn't what was signed there`);
 });
 
 test("standing: used or in use, for as long as that counts, also when another process says so; it takes nothing", async () => {
