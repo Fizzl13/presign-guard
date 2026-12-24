@@ -1364,8 +1364,8 @@ async function analyzeAuthorization(req) {
     else {
       if (sc.source === "pg1") pg1Used = true;
       else ofacUsed = true;
-      if (sc.listed) add("SANCTIONED_ADDRESS", "red", d, { list: "OFAC SDN", matches: sc.matches.map((m) => ({ name: m.sdnName, programs: m.programs })), listSynced: sc.listSynced });
-      else add("SANCTIONS_SCREENED", "info", d, { list: "OFAC SDN", listed: false, listSynced: sc.listSynced });
+      if (sc.listed) add("SANCTIONED_ADDRESS", "red", d, { list: "OFAC SDN", matches: sc.matches.map((m) => ({ name: m.sdnName, programs: m.programs })), listSynced: sc.listSynced, ...(sc.stale && { stale: true }) });
+      else add("SANCTIONS_SCREENED", "info", d, { list: "OFAC SDN", listed: false, listSynced: sc.listSynced, ...(sc.stale && { stale: true }) });
     }
   }
   const walletCode = await current;
@@ -1401,7 +1401,7 @@ async function analyzeAuthorization(req) {
 // One address against the OFAC SDN list: our own copy of the Treasury list (src/ofac.js), PG1 while it isn't loaded.
 function screenLoaded(address) {
   const own = screenOfacLoaded(address);
-  return own && { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, source: "ofac-sdn" };
+  return own && { listed: own.listed, matches: own.matches.map((m) => ({ sdnName: m.name, programs: m.programs })), listSynced: own.published, stale: own.stale, source: "ofac-sdn" };
 }
 async function screenParty(address) {
   const own = screenLoaded(address);
@@ -1594,13 +1594,13 @@ async function analyzeAny(req) {
       const goplusIdx = reasons.findIndex((r) => r.code === "SANCTIONED" && r.subject === address);
       if (goplusIdx !== -1) reasons.splice(goplusIdx, 1);
       add("SANCTIONED_ADDRESS", "red", address, {
-        list: "OFAC SDN", matches: sc.matches.map((m) => ({ name: m.sdnName, programs: m.programs })), listSynced: sc.listSynced,
+        list: "OFAC SDN", matches: sc.matches.map((m) => ({ name: m.sdnName, programs: m.programs })), listSynced: sc.listSynced, ...(sc.stale && { stale: true }),
         ...(goplusIdx !== -1 && { alsoFlaggedBy: ["goplus"] }),
       });
     } else {
       // A clean result names the list and its last sync too, inside the signed
       // receipt: a buyer can show which version of the list it was screened against.
-      add("SANCTIONS_SCREENED", "info", address, { list: "OFAC SDN", listed: false, listSynced: sc.listSynced });
+      add("SANCTIONS_SCREENED", "info", address, { list: "OFAC SDN", listed: false, listSynced: sc.listSynced, ...(sc.stale && { stale: true }) });
     }
   }
   const site = await addOriginReasons(req.origin, domain, await reputation, add);

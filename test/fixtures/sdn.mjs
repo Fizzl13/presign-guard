@@ -1,5 +1,5 @@
 // A small SDN.XML in the real Treasury layout, for the OFAC tests: a few listed addresses on several chains, plus
-// filler entries so the file passes the "at least 100 addresses" sanity check of src/ofac.js.
+// filler entries so the file passes the "at least 500 addresses" sanity check of src/ofac.js.
 export const TRON = "TNiq9AXBp9EjUqhDhrwrfvAA8U3GUQZH81";
 export const SOL = "42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi";
 export const XRP = "rnXyVQzgxZe7TR1EPzTkGj2jxH4LMJYh66";
@@ -27,8 +27,8 @@ const entry = (uid, { first, last, type = "Entity", programs, ids }) => `
       </id>${ids.join("")}
     </idList>
   </sdnEntry>`;
-// Filler entries so the file passes the "at least 100 addresses" sanity check.
-const filler = Array.from({ length: 110 }, (_, i) => entry(900000 + i, { last: `FILLER ${i}`, programs: ["CYBER2"], ids: [id(800000 + i, "XBT", `1Filler${String(i).padStart(26, "x")}`)] }));
+// Filler entries so the file passes the "at least 500 addresses" sanity check.
+const filler = Array.from({ length: 510 }, (_, i) => entry(900000 + i, { last: `FILLER ${i}`, programs: ["CYBER2"], ids: [id(800000 + i, "XBT", `1Filler${String(i).padStart(26, "x")}`)] }));
 export const SDN_XML = `<?xml version="1.0" standalone="yes"?>
 <sdnList xmlns="https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/XML">
   <publshInformation>

@@ -1,5 +1,6 @@
 // The parties of a Solana, XRPL or Algorand check against the OFAC SDN list (src/ofac.js partySanctionsReasons), with
 // the list loaded from the test fixture: no network, no money.
+import { withCoverage } from "../src/coverage.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import * as k from "@solana/kit";
@@ -42,6 +43,24 @@ test("parties: a red SANCTIONED_ADDRESS per listed party, else one SANCTIONS_SCR
   const clean = partySanctionsReasons(["rDsbeomae4FXwgQTJp9Rs64Qg9vDiTCdBv", "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"]);
   assert.deepEqual(clean.reasons, [{ code: "SANCTIONS_SCREENED", severity: "info", details: { list: "OFAC SDN", listed: false, addresses: 2, listSynced: "2026-10-09" } }]);
   assert.deepEqual(partySanctionsReasons([TRON], { exclude: [TRON] }).reasons, [], "your own wallet is not a party");
+});
+
+test("a list that couldn't be refreshed for days still screens, and the answer says that it is old", async () => {
+  const old = Date.now() - 4 * 86400_000;
+  const paid = () => xrpl({ TransactionType: "Payment", Destination: OTHER, Amount: "1000000" });
+  resetOfac();
+  try {
+    await loadSdn({ now: () => old, fetchImpl: async () => new Response(XML) });
+    assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, true);
+    const listed = withCoverage(await xrpl({ TransactionType: "Payment", Destination: XRP, Amount: "1000000" }));
+    assert.deepEqual([listed.verdict, listed.checks_complete], ["red", false], "and a listed one is still red");
+    assert.match(listed.not_checked.find((n) => n.check === "sanctions").why, /couldn't be refreshed for days/);
+    await loadSdn({ fetchImpl: async () => new Response(XML) });
+    assert.equal((await paid()).reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, undefined);
+  } finally {
+    resetOfac();
+    await loadSdn({ fetchImpl: async () => new Response(XML) });
+  }
 });
 
 test("no list in memory: SANCTIONS_SCREEN_UNAVAILABLE (info), never a guess", async () => {

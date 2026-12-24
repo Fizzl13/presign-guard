@@ -87,7 +87,7 @@ def screen_address(address: str) -> dict:
 
     Matches the address against every digital currency address on the US Treasury's OFAC SDN list (Bitcoin, Ethereum
     and EVM chains, Tron, Solana with its USDC and USDT token accounts, and more), from presign-guard's open copy of the
-    list, which it refreshes from the Treasury every 6 hours. A match names the listed entity and its sanctions programs.
+    list, which it refreshes from the Treasury every hour. A match names the listed entity and its sanctions programs.
     Free and unlimited.
 
     Args:

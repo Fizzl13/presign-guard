@@ -27,7 +27,8 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
   await new Promise((ok) => mock.listen(0, "127.0.0.1", ok));
   const mockUrl = `http://127.0.0.1:${mock.address().port}`;
   const redisPort = 20000 + Math.floor(Math.random() * 20000);
-  const redis = spawn("redis-server", ["--port", String(redisPort), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
+  const startRedis = () => spawn("redis-server", ["--port", String(redisPort), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
+  let redis = startRedis();
   // A port the system says is free: a random one can be in use by a connection of another test.
   const free = http.createServer();
   const port = await new Promise((ok) => free.listen(0, "127.0.0.1", () => { const n = free.address().port; free.close(() => ok(n)); }));
@@ -59,9 +60,23 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
     const second = await (await pay("/v1/credits/100", id)).json();
     assert.equal(settles, before + 2);
     assert.notEqual(first.credit_key, second.credit_key);
+
+    // Redis goes away: no pack is offered, and one that is paid for all the same is not settled.
+    const ask = (await fetch(`${base}/v1/credits/100`)).headers.get("payment-required");
+    const accepted = JSON.parse(Buffer.from(ask, "base64").toString("utf8")).accepts.find((a) => a.network === "eip155:84532");
+    redis.kill("SIGKILL");
+    await until(async () => (await (await fetch(`${base}/v1/credits`)).json()).on_sale === false);
+    const settled = settles;
+    for (const headers of [{}, { "payment-signature": b64({ x402Version: 2, accepted, payload: { signature: "0x00", authorization: { from: BUYER, to: accepted.payTo, value: accepted.amount, validAfter: "0", validBefore: "99999999999", nonce: `0x${"2".repeat(64)}` } } }) }]) {
+      const res = await fetch(`${base}/v1/credits/100`, { headers });
+      assert.deepEqual([res.status, (await res.json()).error], [503, "credits_unavailable"]);
+    }
+    assert.equal(settles, settled);
+    redis = startRedis();
+    await until(async () => (await fetch(`${base}/v1/credits/100`)).status === 402);
   } finally {
     server.kill();
-    await client.quit().catch(() => {});
+    client.destroy();
     redis.kill();
     mock.close();
   }

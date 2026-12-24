@@ -152,7 +152,7 @@ const creditRefusal = (taken, cost, publicUrl) => {
   const buy = `Buy a pack with GET ${publicUrl}/v1/credits/100 ($0.80 for 100 credits) or pay this call over x402 without the key.`;
   if (taken.reason === "invalid") return `The credit key is not a presign-guard credit key (pgc_…). Nothing was charged. ${buy}`;
   if (taken.reason === "insufficient") return `This credit key has ${taken.credits} credit${taken.credits === 1 ? "" : "s"} left; this call costs ${cost}. Nothing was charged. ${buy}`;
-  if (taken.reason === "unavailable") return "Credits are unavailable right now; nothing was charged. Try again later, or pay this call over x402 without the key.";
+  if (taken.reason === "unavailable") return "Credits are unavailable right now, so this call did not run. If credits were taken for it after all, they are normally given back. Try again later, or pay this call over x402 without the key.";
   return `This credit key has no credits (never bought, used up and expired, or mistyped). Nothing was charged. ${buy}`;
 };
 // A successful answer: the JSON as text (for clients that read text) and as structuredContent (matching the tool's outputSchema).

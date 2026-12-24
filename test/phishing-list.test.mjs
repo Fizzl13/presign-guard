@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { loadPhishingList, resetPhishingList, hostnameReputation, phishingListStatus, STALE_MS } from "../src/phishing-list.js";
+import { loadPhishingList, resetPhishingList, hostnameReputation, phishingListStatus, STALE_MS, startPhishingListSync } from "../src/phishing-list.js";
 import { originHost } from "../src/pg1.js";
 import { siteOf } from "../src/message.js";
 import { siteLookalike } from "../src/lookalike.js";
@@ -58,6 +58,44 @@ test("an unchanged list costs a 304; a broken or short file never replaces the l
   assert.equal(warnings.length, 5);
 });
 
+test("a much shorter list doesn't replace the one we have, until it has been that short for a day", async () => {
+  const hosts = (n) => async () => Response.json({ blacklist: Array.from({ length: n }, (_, i) => `drainer${i}.xyz`) }, { headers: { etag: '"v1"' } });
+  let t = 1_000_000_000;
+  const read = (n) => loadPhishingList({ fetchImpl: hosts(n), minHosts: 3, now: () => t });
+  await read(10);
+  await read(8);
+  assert.equal(phishingListStatus().hosts, 8);
+  await read(10);
+  await read(7);
+  assert.deepEqual([phishingListStatus().hosts, phishingListStatus().lastError], [10, "only 7 hosts in the file, 10 in our list"]);
+  t += 23 * 3600_000;
+  await read(10); // whole again: counting starts over
+  t += 2 * 3600_000;
+  await read(7);
+  t += 23 * 3600_000;
+  await loadPhishingList({ fetchImpl: async () => new Response(null, { status: 304 }), now: () => t }); // and so it does when nothing changed
+  t += 2 * 3600_000;
+  await read(7);
+  t += 23 * 3600_000;
+  await read(7);
+  assert.equal(phishingListStatus().hosts, 10);
+  t += 3600_000;
+  await read(7);
+  assert.deepEqual([phishingListStatus().hosts, phishingListStatus().lastError], [7, undefined]);
+});
+
+test("the list is asked for again every hour", async (c) => {
+  c.mock.timers.enable({ apis: ["setInterval"] });
+  let asked = 0;
+  startPhishingListSync({ minHosts: 1, fetchImpl: async () => { asked++; return Response.json(CONFIG); } });
+  await loadPhishingList();
+  c.mock.timers.tick(3599_999);
+  assert.equal(asked, 1);
+  c.mock.timers.tick(1);
+  assert.equal(asked, 2);
+  await loadPhishingList();
+});
+
 test("no list: says so, still judges the name, and asks again at most once a minute", async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Response("down", { status: 503 }); };
@@ -83,6 +121,18 @@ test("a list not read for days still flags, but no longer counts as checked", as
   await load(CONFIG, { now: () => Date.now() - STALE_MS - 1000 });
   const r = await hostnameReputation("drainer.xyz");
   assert.deepEqual([r.verdict, r.list], ["listed", false]);
+  assert.equal(phishingListStatus().stale, true, "/health says it too");
+  await load(CONFIG, { now: () => Date.now() + STALE_MS + 60_000 }); // our clock ran ahead
+  assert.equal((await hostnameReputation("drainer.xyz")).list, false);
+  await load();
+  assert.equal(phishingListStatus().stale, undefined);
+});
+
+test("only an answer to 'changed since?' can say that nothing changed", async () => {
+  const t = Date.now() - 3600_000;
+  await loadPhishingList({ fetchImpl: async () => Response.json(CONFIG), minHosts: 1, now: () => t }); // no etag with it, so the next request can't ask
+  await loadPhishingList({ fetchImpl: async () => new Response(null, { status: 304 }), minHosts: 1 });
+  assert.deepEqual([phishingListStatus().checkedAt, phishingListStatus().lastError], [new Date(t).toISOString(), "HTTP 304"]);
 });
 
 test("names that copy a known crypto site", () => {

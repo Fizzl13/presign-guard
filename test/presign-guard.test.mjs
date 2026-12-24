@@ -982,6 +982,27 @@ test("with our own copy of the Treasury list loaded, it screens instead of PG1 (
   }
 });
 
+test("a Treasury list that couldn't be refreshed for days is still used, but the sanctions check doesn't count as complete", async () => {
+  const CLEAN = "0x5eeded0000000000000000000000000000000004";
+  const ask = async (body = { type: "approval", token: TOKEN, spender: CLEAN, amount: "1" }) => (await check({ chainId: 8453, ...body })).body;
+  const said = (b) => b.not_checked.find((n) => n.check === "sanctions");
+  try {
+    await loadSdn({ fetchImpl: async () => new Response(SDN_XML), now: () => Date.now() - 4 * 86400_000 });
+    for (const old of [await ask(), await ask({ type: "authorization", address: CLEAN })]) {
+      assert.equal(old.reasons.find((x) => x.code === "SANCTIONS_SCREENED").details.stale, true);
+      assert.match(said(old).why, /couldn't be refreshed for days.*published 2026-10-09/);
+      assert.deepEqual([said(old).because, old.checks_complete], ["unavailable", false]);
+    }
+    for (const body of [{ type: "approval", token: TOKEN, spender: SANCTIONED, amount: "1" }, { type: "authorization", address: SANCTIONED }]) {
+      const listed = await ask(body);
+      assert.deepEqual([listed.verdict, listed.reasons.find((x) => x.code === "SANCTIONED_ADDRESS").details.stale], ["red", true]);
+      assert.match(said(listed).why, /couldn't be refreshed for days/);
+    }
+    await loadSdn({ fetchImpl: async () => new Response(SDN_XML) });
+    assert.equal(said(await ask()), undefined);
+  } finally { resetOfac(); }
+});
+
 test("a sanctioned payment recipient in an x402 signature is red", async () => {
   const typedData = {
     primaryType: "TransferWithAuthorization",

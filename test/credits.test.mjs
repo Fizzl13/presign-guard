@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import express from "express";
-import { withCreditsHint, CDP_DESCRIPTION_MAX, creditCosts, creditsRouter, describeRedisUrl, normalizeRedisUrl, hashKey, isKey, memoryStore, newKey, packRoutes, payWithCredits, redisStore, CREDIT_HEADER, PACKS } from "../src/credits.js";
+import { withCreditsHint, CDP_DESCRIPTION_MAX, creditCosts, creditsRouter, describeRedisUrl, normalizeRedisUrl, hashKey, isKey, memoryStore, newKey, packGate, packRoutes, payWithCredits, redisStore, CREDIT_HEADER, PACKS } from "../src/credits.js";
 import { x402Routes } from "../src/presign-guard.js";
 
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
@@ -118,6 +118,132 @@ test("expired credits are gone", async () => {
   await store.issue("h", 10, 1);
   t = 86400_000 + 1;
   assert.equal(await store.balance("h"), null);
+});
+
+// Redis as credits.js uses it, with a connection that can drop (up) or hang (answers).
+function fakeRedis() {
+  const kept = new Map(), redis = { up: true, answers: true, kept, later: [] };
+  const answer = (value) => (redis.answers ? Promise.resolve(value) : new Promise(() => {}));
+  redis.connect = () => ({
+    get isReady() { return redis.up; },
+    on() {}, async connect() {},
+    ping: () => answer("PONG"),
+    set: async (k, v) => { await answer(); kept.set(k, Number(v)); return "OK"; },
+    get: (k) => answer(kept.has(k) ? String(kept.get(k)) : null),
+    ttl: () => answer(1000),
+    // Asked while it is away: node-redis keeps it for later. While it hangs, the answer comes later too.
+    eval: (script, { keys: [k], arguments: [n] }) => {
+      const run = () => {
+        if (/DECRBY/.test(script) && kept.get(k) < n) return -2 - kept.get(k);
+        const left = kept.get(k) + (/DECRBY/.test(script) ? -n : Number(n)); kept.set(k, left); return left;
+      };
+      if (redis.up && redis.answers) return Promise.resolve(run());
+      return new Promise((resolve, reject) => { redis.later.push(() => resolve(run())); redis.breaks = () => reject(new Error("Socket closed unexpectedly")); });
+    },
+  });
+  redis.store = (log = { log() {}, warn() {} }) => redisStore("redis://127.0.0.1:1", { connect: redis.connect, log, answerMs: 40 });
+  return redis;
+}
+const quiet = { log() {}, warn() {} };
+
+test("no pack is sold while the store is away or doesn't answer, and none is given that couldn't be stored", async () => {
+  const redis = fakeRedis(), store = await redis.store();
+  const a = express();
+  a.use(packGate(store));
+  a.use((req, _res, next) => { if (redis.goes) redis.up = false; if (redis.hangs) redis.answers = false; next(); }); // the paywall
+  a.use(creditsRouter(express, { store, costs: COSTS, publicUrl: "https://pg.test", log: quiet }));
+  const server = a.listen(0), base = `http://127.0.0.1:${server.address().port}`;
+  const get = async (path, headers) => { const res = await fetch(base + path, { headers }); return [res.status, await res.json()]; };
+  try {
+    const [, { credit_key }] = await get("/v1/credits/100");
+    assert.equal((await get("/v1/credits"))[1].on_sale, true);
+    redis.answers = false; // still connected, as far as it knows
+    for (const path of ["/v1/credits/100", "/V1/Credits/1000", "/v1//credits/100", "/v1/credits%2f100", "/v1/%63redits/100"]) {
+      const [status, body] = await get(path);
+      assert.deepEqual([status, body.error], [503, "credits_unavailable"], path);
+      assert.match(body.message, /not on sale right now/);
+    }
+    assert.match((await get("/v1/credits/"))[1].packs["100"].buy, /credits\/100$/, "what there is to buy isn't a sale");
+    const balance = () => get("/v1/credits", { [CREDIT_HEADER]: credit_key });
+    const [unread, why] = await balance();
+    assert.deepEqual([unread, why.error], [503, "credits_unavailable"]);
+    assert.match(why.message, /can't be read right now/);
+    redis.answers = true;
+    const { credits, on_sale } = (await balance())[1];
+    assert.deepEqual([credits, on_sale], [100, true]);
+    redis.hangs = true; // while the buyer's payment is being checked
+    const [late, said] = await get("/v1/credits/100");
+    assert.deepEqual([late, said.credit_key], [503, undefined]);
+    assert.match(said.message, /could not be stored.*nothing was charged/);
+    redis.hangs = false; redis.answers = true; redis.goes = true;
+    assert.equal((await get("/v1/credits/100"))[0], 503);
+    assert.equal(store.ready, false);
+    assert.equal((await get("/v1/credits"))[1].on_sale, false);
+    redis.goes = false; redis.up = true;
+    assert.equal((await get("/v1/credits/100"))[0], 200, "back");
+  } finally { server.close(); }
+});
+
+test("a store that is away or hangs: nobody waits for it, and credits it takes after all are given back", async () => {
+  const redis = fakeRedis(), warned = [];
+  const s = await redis.store({ log() {}, warn: (m) => warned.push(m) });
+  const soon = () => new Promise((resolve) => setImmediate(resolve));
+  const left = () => [...redis.kept.values()][0];
+  await s.issue("h", 10, 365);
+  redis.up = false;
+  await assert.rejects(s.balance("h"), /not connected/);
+  await assert.rejects(s.take("h", 5), /not connected/);
+  await assert.rejects(s.issue("i", 5, 365), /not connected/);
+  await assert.rejects(s.refund("h", 5), /did not answer/); // nobody waits until it is back
+  redis.later.forEach((send) => send());
+  assert.equal(left(), 15);
+  redis.up = true; redis.later = [];
+  redis.answers = false;
+  await assert.rejects(s.balance("h"), /did not answer/);
+  await assert.rejects(s.take("h", 4), /did not answer/);
+  redis.answers = true;
+  redis.later.forEach((send) => send());
+  assert.equal(left(), 11);
+  await soon();
+  assert.equal(left(), 15, "taken late, and given back");
+  // Too few of them: nothing was taken, so nothing is given back.
+  redis.answers = false; redis.later = [];
+  await assert.rejects(s.take("h", 16), /did not answer/);
+  redis.answers = true;
+  redis.later.forEach((send) => send());
+  await soon();
+  assert.equal(left(), 15);
+  assert.deepEqual(warned, []);
+  // The connection breaks before it said anything: that goes into the log.
+  redis.answers = false;
+  await assert.rejects(s.take("h", 1), /did not answer/);
+  redis.breaks();
+  await assert.rejects(s.refund("h", 1), /did not answer/);
+  redis.breaks();
+  await soon();
+  assert.match(warned.join(), /1 of h: taken or not is unknown.*1 of h: given back or not is unknown/);
+  // It took them late, and breaks while they are given back.
+  warned.length = 0; redis.later = []; redis.answers = false;
+  await assert.rejects(s.take("h", 2), /did not answer/);
+  redis.later.forEach((send) => send());
+  await soon();
+  redis.breaks();
+  await soon();
+  assert.deepEqual(warned, ["[credits] 2 of h: given back or not is unknown (Socket closed unexpectedly)"]);
+});
+
+test("nobody waits longer than two seconds for the store", async (c) => {
+  const redis = fakeRedis(), s = await redisStore("redis://127.0.0.1:1", { connect: redis.connect, log: quiet });
+  redis.answers = false;
+  c.mock.timers.enable({ apis: ["setTimeout"] });
+  let up;
+  s.up().then((is) => { up = is; });
+  c.mock.timers.tick(1999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(up, undefined);
+  c.mock.timers.tick(1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(up, false);
 });
 
 const hasRedis = spawnSync("redis-server", ["--version"]).status === 0;

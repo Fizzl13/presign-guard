@@ -3,7 +3,7 @@
 import { test, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
-import { parseSdnXml, loadSdn, screenOfac, addressKey, resetOfac, ofacStatus, sanctionsList } from "../src/ofac.js";
+import { parseSdnXml, loadSdn, screenOfac, addressKey, resetOfac, ofacStatus, sanctionsList, startOfacSync } from "../src/ofac.js";
 import { parseScreenRequest, addressFormat, screenAddress, validateScreenQuery, createScreenRouter, parseScreenBatchRequest, screenBatch, SCREEN_BATCH_MAX } from "../src/screen.js";
 import { resetPg1 } from "../src/pg1.js";
 import { SDN_XML, TRON, SOL, XRP, ETH, BTC } from "./fixtures/sdn.mjs";
@@ -62,7 +62,7 @@ const screen = (address) => screenAddress(parseScreenRequest({ address }));
 test("parse: the SDN file's digital currency addresses, with the entry's name and programs", () => {
   const p = parseSdnXml(SDN_XML);
   assert.equal(p.published, "2026-10-09");
-  assert.equal(p.addresses, 117);
+  assert.equal(p.addresses, 517);
   assert.deepEqual(p.index.get(TRON), [{ uid: 4632, name: "BANK MARKAZI JOMHOURI ISLAMI IRAN", type: "Entity", programs: ["IRAN", "SDGT"], currency: "TRX" }]);
   assert.equal(p.index.get(SOL)[0].name, "Rolan SOKOLOVSKI");
   assert.equal(p.index.get(SOL)[0].type, "Individual");
@@ -165,11 +165,11 @@ test("no list: PG1 stands in for EVM; nothing at all is a 503 (no verdict, nothi
 
 test("refresh: a 304 keeps the list, a failed refresh keeps the last good list, a broken file is refused", async () => {
   await loadSdn();
-  assert.equal(ofacStatus().addresses, 117);
+  assert.equal(ofacStatus().addresses, 517);
   notModified = true;
   await loadSdn();
   assert.equal(treasuryCalls, 2);
-  assert.equal(ofacStatus().addresses, 117);
+  assert.equal(ofacStatus().addresses, 517);
   treasuryDown = true;
   await loadSdn();
   assert.equal((await screenOfac(TRON)).listed, true);
@@ -177,10 +177,101 @@ test("refresh: a 304 keeps the list, a failed refresh keeps the last good list, 
   resetOfac();
   const cut = (keep) => { let n = 0; return SDN_XML.replace(/<sdnEntry>(?:(?!<\/sdnEntry>)[\s\S])*?FILLER(?:(?!<\/sdnEntry>)[\s\S])*<\/sdnEntry>/g, (e) => (n++ < keep ? e : "")); };
   const load = (keep) => loadSdn({ fetchImpl: async () => new Response(cut(keep)) });
-  assert.equal(await load(92), null, "99 addresses is a broken file");
-  assert.equal((await load(93)).addresses, 100);
+  assert.equal(await load(492), null, "499 addresses is a broken file");
+  assert.equal((await load(493)).addresses, 500);
   await load(0);
-  assert.equal(ofacStatus().addresses, 100, "a broken file doesn't replace the list that was there");
+  assert.equal(ofacStatus().addresses, 500, "a broken file doesn't replace the list that was there");
+});
+
+test("a file that is cut off or much shorter doesn't replace the list; one that stays that short for a day does", async () => {
+  let t = Date.UTC(2026, 9, 10);
+  const more = (n) => SDN_XML.replace("</sdnList>", `${Array.from({ length: n }, (_, i) => `<sdnEntry><uid>${i}</uid><lastName>MORE</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList><idList><id><uid>1</uid><idType>Digital Currency Address - ETH</idType><idNumber>0x${String(i).padStart(40, "0")}</idNumber></id></idList></sdnEntry>`).join("\n")}\n</sdnList>`);
+  const load = (xml) => loadSdn({ now: () => t, fetchImpl: async () => new Response(xml, { headers: { "last-modified": "Fri, 09 Oct 2026 14:01:28 GMT" } }) });
+  await load(more(133));
+  assert.equal(ofacStatus().addresses, 650);
+  await load(more(160).slice(0, -60));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [650, "the file is cut off"]);
+  await load(more(3)); // 520 of 650: eighty percent
+  assert.equal(ofacStatus().addresses, 520);
+  await load(more(133));
+  await load(more(2));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [650, "519 addresses of 2026-10-09 in the file, 650 of 2026-10-09 in our list"]);
+  t += 23 * 3600_000;
+  await load(more(133)); // whole again: counting starts over
+  t += 2 * 3600_000;
+  await load(more(2));
+  t += 20 * 3600_000;
+  await loadSdn({ now: () => t, fetchImpl: async () => new Response(null, { status: 304 }) }); // and so it does when nothing changed
+  t += 2 * 3600_000;
+  await load(more(2));
+  t += 23 * 3600_000;
+  await load(more(2));
+  assert.equal(ofacStatus().addresses, 650);
+  t += 3600_000;
+  await load(more(2));
+  assert.deepEqual([ofacStatus().addresses, ofacStatus().lastError], [519, undefined]);
+});
+
+test("the file is asked for every hour, and read whole once a day: a wrong one can have a later date than the right one", async (c) => {
+  c.mock.timers.enable({ apis: ["setInterval"] });
+  const start = Date.UTC(2026, 9, 10);
+  let t = start, hours = 0, file = SDN_XML, dated = "Sat, 10 Oct 2026 12:00:00 GMT";
+  const asked = [];
+  const fetchImpl = async (_url, { headers }) => {
+    const since = headers["if-modified-since"];
+    asked.push(since ?? null);
+    if (since && Date.parse(since) >= Date.parse(dated)) return new Response(null, { status: 304 });
+    t += 60_000; // a whole file takes a while
+    return new Response(file, { headers: { "last-modified": dated } });
+  };
+  const hour = async () => { t = start + ++hours * 3600_000; c.mock.timers.tick(3600_000); await loadSdn(); };
+  startOfacSync({ fetchImpl, now: () => t });
+  await loadSdn();
+  c.mock.timers.tick(3599_999);
+  assert.equal(asked.length, 1);
+  c.mock.timers.tick(1);
+  await loadSdn();
+  assert.deepEqual(asked, [null, dated]);
+  hours = 1;
+  const right = SDN_XML.replace("</sdnList>", `<sdnEntry><uid>1</uid><lastName>LEFT OUT</lastName><sdnType>Entity</sdnType><programList><program>TEST</program></programList><idList><id><uid>1</uid><idType>Digital Currency Address - ETH</idType><idNumber>${CLEAN_EVM}</idNumber></id></idList></sdnEntry>\n</sdnList>`);
+  file = right; dated = "Fri, 09 Oct 2026 12:00:00 GMT"; // the right file, dated before the wrong one
+  for (let i = 0; i < 22; i++) await hour();
+  assert.equal((await screenOfac(CLEAN_EVM)).listed, false);
+  await hour();
+  assert.equal(asked.at(-1), null);
+  assert.equal((await screenOfac(CLEAN_EVM)).listed, true);
+  assert.equal(asked.length, 25);
+  await hour();
+  assert.equal(asked.at(-1), dated, "the day starts over");
+});
+
+test("a file that was published before ours isn't believed for a day", async () => {
+  let t = Date.UTC(2026, 9, 10);
+  const load = (published) => loadSdn({ now: () => t, fetchImpl: async () => new Response(SDN_XML.replace("10/09/2026", published)) });
+  await load("10/09/2026");
+  await load("10/01/2026");
+  assert.deepEqual([ofacStatus().published, ofacStatus().lastError], ["2026-10-09", "517 addresses of 2026-10-01 in the file, 517 of 2026-10-09 in our list"]);
+  t += 23 * 3600_000;
+  await load("10/01/2026");
+  assert.equal(ofacStatus().published, "2026-10-09");
+  t += 3600_000;
+  await load("10/01/2026");
+  assert.deepEqual([ofacStatus().published, ofacStatus().lastError], ["2026-10-01", undefined]);
+  await load("10/12/2026");
+  assert.equal(ofacStatus().published, "2026-10-12");
+});
+
+test("only an answer to 'changed since?' can say that nothing changed, and a clock that ran ahead doesn't keep a list fresh", async () => {
+  const t = Date.UTC(2026, 9, 10);
+  await loadSdn({ now: () => t, fetchImpl: async () => new Response(SDN_XML) }); // no date with it, so the next request can't ask
+  await loadSdn({ now: () => t + 3600_000, fetchImpl: async () => new Response(null, { status: 304 }) });
+  assert.deepEqual([ofacStatus({ now: () => t }).checkedAt, ofacStatus({ now: () => t }).lastError], [new Date(t).toISOString(), "HTTP 304"]);
+  resetOfac();
+  await loadSdn({ now: () => t + 365 * 86400_000 });
+  const asked = [];
+  await loadSdn({ now: () => t, fetchImpl: async (_u, { headers }) => { asked.push(headers); return new Response("down", { status: 503 }); } });
+  assert.deepEqual(asked, [{}], "read whole");
+  assert.equal(ofacStatus({ now: () => t }).stale, true);
 });
 
 test("the open list (GET /v1/sanctions): every address with its entries, sorted; null before the first load", async () => {
@@ -190,7 +281,7 @@ test("the open list (GET /v1/sanctions): every address with its entries, sorted;
   assert.equal(list.list, "OFAC SDN");
   assert.equal(list.published, "2026-10-09");
   assert.equal(list.count, list.addresses.length);
-  assert.equal(list.count, 116, "117 ids, one address listed twice (ETH and USDT)");
+  assert.equal(list.count, 516, "517 ids, one address listed twice (ETH and USDT)");
   const tron = list.addresses.find((a) => a.address === TRON);
   assert.deepEqual(tron.entries, [{ uid: 4632, name: "BANK MARKAZI JOMHOURI ISLAMI IRAN", type: "Entity", programs: ["IRAN", "SDGT"], currency: "TRX" }]);
   assert.ok(list.addresses.some((a) => a.address === ETH.toLowerCase()), "EVM lowercased");
