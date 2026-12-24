@@ -12,11 +12,11 @@ const { createMppPay, unlessMppPaid } = require("../src/mpp-pay.cjs");
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 const agent = privateKeyToAccount(generatePrivateKey());
 
-async function serve({ status = 200 } = {}) {
+async function serve({ status = 200, settle = () => ({ success: true, transaction: "0xabc" }) } = {}) {
   const calls = { verify: 0, settle: 0, noted: [] };
   const facilitator = {
     async verify() { calls.verify++; return { isValid: true }; },
-    async settle() { calls.settle++; return { success: true, transaction: "0xabc" }; },
+    async settle() { calls.settle++; return settle(); },
   };
   const mpp = createMppPay({ secret: "s", realm: "presign.test", recipient: PAY_TO, routes: { "POST /v1/check": "$0.005" }, facilitator, noteSent: (payment, option) => calls.noted.push([payment.payload.authorization.from, option.network, calls.settle]), log: { warn() {} } });
   const app = express();
@@ -176,4 +176,21 @@ test("openapi.json gets an xrpl offer priced in RLUSD when the xrpl method is on
   const offer = info.offers.find((o) => o.method === "xrpl");
   assert.equal(offer.amount, info.price.amount.replace(/^\$/, "").replace(/0+$/, ""));
   assert.deepEqual(info.protocols.at(-1), { mpp: { method: "xrpl", intent: "charge", currency: s.mpp.xrpl.currency } });
+});
+
+test("a settlement that fails, stays pending or can't be reached: a 402 without the verdict", async (t) => {
+  for (const [settle, says] of [
+    [() => ({ success: false, errorReason: "insufficient_funds" }), /Settlement failed: insufficient_funds/],
+    [() => ({ success: false, errorReason: "transaction_pending" }), /did not confirm this payment/],
+    [() => { throw new Error("no answer"); }, /did not confirm this payment/],
+  ]) {
+    const s = await serve({ settle }); t.after(s.close);
+    const res = await post(s.base, { authorization: await credential(challengeOf(await post(s.base))) });
+    const body = await res.text();
+    assert.equal(res.status, 402);
+    assert.equal(s.calls.settle, 1);
+    assert.match(JSON.parse(body).detail, says);
+    assert.doesNotMatch(body, /verdict|green/);
+    assert.equal(res.headers.get("payment-receipt"), null);
+  }
 });

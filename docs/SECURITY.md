@@ -1,0 +1,112 @@
+# Security
+
+For Presign Guard (`server.js`, https://presign-guard.fizzl.eu).
+
+## Reporting a problem
+
+Mail frits@fizzl.eu, in English or Dutch (the same address as in `/.well-known/security.txt`). Please don't put a weak spot
+that is still open in a public issue: a request that gets a green verdict and shouldn't, a way to an answer that wasn't paid
+for, a way to charge a buyer twice. Send the request; that is all it takes. Don't pay with other people's money or read other
+people's answers to prove it.
+
+## What this is for
+
+The rest is for whoever changes or reviews this code, a person or an agent: what is protected, from whom, and the rules that
+always hold. A change that breaks a rule is wrong, also when every test passes. A change to a rule itself changes this file in
+the same pull request, and says so in its description.
+
+## What is protected
+
+1. **The verdict**: an agent signs because of it. It is decided here, not by whoever made the request.
+2. **The buyer's money**: charged once, for an answer that was given.
+3. **The buyer's answer**: only for who paid for it.
+4. **Prepaid credit, vault balances and keys** in the shared Redis (`CREDITS_REDIS_URL`), which x402-doctor and
+   ichimoku-signal use too.
+5. **What people send in**: transactions, addresses and texts that may be private.
+6. **The server**: what it can reach that the internet can't, and its memory.
+
+Presign Guard never holds a user's key, never asks for one, and never signs or sends the transaction it checks.
+
+## Who is on the other side
+
+| Who | What they control |
+|---|---|
+| whoever made the transaction or text being checked | every byte of it, the token's name and symbol, the contract's code, the site's name, text written to steer an AI |
+| a buyer | every header and byte of a request, how many are sent at once, when to hang up |
+| anyone who saw a signed payment | sending it to the chain first, or to another route |
+| the sources (GoPlus, chain nodes, lists, Jev, Claude) | may be down, slow, incomplete or wrong |
+| the facilitator | may be slow, wrong, silent, or say no after the money moved |
+| the chain and its public nodes | can take back the last blocks; a node can be behind or down |
+| this service itself | stops at any line (a deploy, a crash), and runs twice for a while when a new version goes live |
+
+## Rules that always hold
+
+Each one with the code that keeps it and the test files that try it. The words count: what a rule doesn't say isn't promised.
+
+### The verdict
+
+| Rule | Code | Test |
+|---|---|---|
+| The most severe reason decides: any red is red, any orange is orange. Information never changes a verdict. | `src/presign-guard.js` | `presign-guard` |
+| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer also says what couldn't be checked (`not_checked`, `checks_complete`). | `src/coverage.js` | `coverage`, `check-sanctions` |
+| A model's judgement can only add. In a transaction check it adds orange or information; it never makes a verdict green and never makes one red by itself. | `src/jev.js` | `jev` |
+| Text that is checked is data. This code never carries it out, and a model gets it as data, next to a question of ours. | `src/injection.js`, `src/jev.js` | `injection`, `jev` |
+| No verdict without the check it is about: the injection check without Jev, and a wallet screen without a sanctions list, are a 503 that costs nothing. | `src/injection.js`, `src/screen.js` | `injection`, `screen` |
+| A real token, site or contract is known by its address or exact name, never by what it calls itself. | `src/jev.js`, `src/phishing-list.js`, `src/token-verdict.js` | `jev`, `phishing-list`, `token-verdict` |
+| A download that failed, or that holds far too few entries, never replaces the last good sanctions or phishing list. `/v1/screen` says when its list wasn't checked for days. | `src/ofac.js`, `src/phishing-list.js`, `src/screen.js` | `screen`, `phishing-list` |
+| A signed verdict can't be changed without its signature failing. It carries a hash of its request, so whoever checks it together with the request sees when it was made for another one. For an EVM transaction (type `transaction`) `checkBinding` also refuses another chain, recipient, value or data, another sender when both name one, and a verdict that is past its time. | `src/receipt.js`, `src/binding.js` | `receipt`, `binding` |
+| A fix never says a request is safe: what it changes is checked again in full. A red reason without a fix stays red; it only means that no fix is known. | `src/fixes.js` | `fixes` |
+
+### Charging
+
+| Rule | Code | Test |
+|---|---|---|
+| Over x402 and MPP's `evm` and `xrpl` methods only an answer that succeeded is settled: a 4xx or 5xx costs the buyer nothing. Credits and vault credit are given back. (Over Tempo the payment comes first, see below.) | `@x402/express`, `src/mpp-pay.cjs`, `src/credits.js`, `src/fizzl-vault.js` | `presign-guard`, `mpp-pay`, `credits`, `fizzl-vault` |
+| The answer leaves after the settlement is confirmed. If the settlement fails, or nobody can say how it ended, the buyer gets no answer. | `@x402/express`, `src/mpp-pay.cjs` | `payment-id`, `mpp-pay` |
+| One signed x402 payment with a payment id buys one answer, also when it is sent again over MPP. (Without an id that rests on the facilitator and the chain, which takes an authorization only once.) | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-id-server`, `payment-rail` |
+| A payment id belongs to one buyer and one request. It becomes free only when its payment was never sent, or when the chain shows that it didn't land and can't any more, for more than 60 seconds in the chain's own time. An id whose payment has an unknown end stays held for a week. | `src/payment-retry.js`, `src/payment-rail.js` | `payment-id`, `payment-rail` |
+| Stored answers are encrypted with a key made from the buyer's id, and the id itself is not stored. A credit pack's answer (a key) is never handed out again. | `src/answer-store.js`, `src/payment-retry.js` | `answer-store`, `credit-packs-server` |
+| A credit pack earns no vault credit, in any spelling of its route. Vault credit is given only over a payment that settled, or an MPP session's voucher that was checked, and never over more dollars than the paywall compared with its own price. | `src/credits.js`, `src/fizzl-vault.js` | `credit-packs-server`, `fizzl-vault` |
+| In an MPP session every answer is paid with a voucher that is checked first. A top-up or a close is not a payment for an answer. | `src/mpp-session.js` | `mpp-session` |
+
+The payment-id files (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer-store.js`) are copies from
+[x402-doctor](https://github.com/Fizzl13/x402-doctor), where they are changed and reviewed. Its
+[docs/SECURITY.md](https://github.com/Fizzl13/x402-doctor/blob/master/docs/SECURITY.md) has their rules one by one.
+
+### Keys and access
+
+| Rule | Code | Test |
+|---|---|---|
+| No key here can move the income: every payment goes to the payout wallets, whose keys are not on the server. The receipt key holds no money, the NEAR relayer only pays network fees, and the MPP session key can settle only to the payee. | `src/receipt.js`, `src/near-pay.js`, `src/mpp-session.js` | `receipt`, `near-payments`, `mpp-session` |
+| The internal and partner keys are compared in constant time (to be read in the code: a test can't show it), and only a long one switches that access on. A wrong partner key is a 401, never a free answer. | `src/internal.js`, `src/partner-keys.js` | `internal`, `partner-keys` |
+| Credit keys are stored as a hash. | `src/credits.js` | `credits` |
+
+### The server and what people send in
+
+| Rule | Code | Test |
+|---|---|---|
+| An address that someone else chooses is fetched through `src/guarded-fetch.js`: https only, no private address (checked at connect time), no redirects, at most 256 kB, and a timeout. Everything else starts at a host that this code, or IANA's registry list, names. | `src/guarded-fetch.js` | `guarded-fetch` |
+| The usage log gets no copy of the text of an injection check, but where it came from, how long it was and the verdict. (The error about a body that isn't JSON quotes a few characters of it.) | `src/usage.js` | `usage`, `injection-quick` |
+| Logs and error reports never hold a payment header, a key or a visitor's IP address. The usage log has a code instead, made with a secret. | `src/usage.js`, `src/usage-log.cjs`, `src/error-report.js` | `usage`, `error-report` |
+| What visitors send as feedback is untrusted. It is never carried out. | `src/feedback.cjs` | `feedback` |
+
+## What is not promised
+
+- A green verdict is not a guarantee. The README says what is not covered.
+- A verdict is about that moment. Pools, prices and contracts move, so for an EVM transaction the receipt has an end time.
+- The 60 seconds of the payment id are a margin, the same on every network, not proof that a block is final. Only EVM payments
+  (EIP-3009) can be looked up. After a week every id is forgotten: this service's own limit, not proof that a
+  payment failed.
+- When the shared store stays away for more than a minute, a process goes by its own memory, and a restart forgets which ids
+  were used.
+- Over MPP's Tempo method the payment comes first and the answer after it. When the answer fails, the same credential works
+  again until its challenge ends (five minutes). In an MPP session a voucher counts from the moment it is checked.
+- An id proves that a retry is the buyer's, so an id that is easy to guess protects less. Clients should pick a random one.
+
+## Changing this code
+
+1. Read the rules above for the part you touch. Say in the pull request which ones it touches and why they still hold.
+2. A verdict that is too green is worse than one that is too red. A new check, or a fix of one, comes with the attack as a
+   test, and with the ordinary request next to it that must stay green.
+3. A payment-id change is made in x402-doctor first.
+4. Run the `verify` skill (`.claude/skills/verify`).

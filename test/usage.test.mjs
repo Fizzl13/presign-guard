@@ -163,3 +163,14 @@ test("usage log: a batch screen is logged with its count and totals, never the a
   assert.deepEqual(d, { route: "screen_batch", via: "api", input: { count: 2 }, result: { verdict: "red", reasons: "1 red, 0 orange, 1 green", error: undefined } });
   assert.ok(!JSON.stringify(d).includes("TNiq9"), "no address in the log");
 });
+
+test("usage log: a text checked over MCP is logged as its source and length, never the text", () => {
+  for (const name of ["injection_check", "injection_quick_check"]) {
+    const args = { text: "secret plans", source: "email" };
+    const req = { method: "POST", path: "/mcp", body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, get: () => undefined };
+    const d = describePresignCall(req, { statusCode: 200 }, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ verdict: "green" }) }] } });
+    assert.equal(d.route, name);
+    assert.deepEqual(d.input, { source: "email", chars: 12 });
+    assert.doesNotMatch(JSON.stringify(d), /secret plans/);
+  }
+});
