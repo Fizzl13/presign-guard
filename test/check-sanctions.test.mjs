@@ -144,6 +144,13 @@ test("Solana: SOL to a listed address is red; a token transfer is red when the r
   assert.equal(hit.details.matches[0].currency, "SOL");
   const clean = await solana([tokenTransfer()], { [MY_TA]: W, [THEIR_TA]: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM" });
   assert.deepEqual(sanctionCodes(clean.reasons), ["info:SANCTIONS_SCREENED"]);
+  // The Solana RPC is named when it answered, and not when it didn't.
+  assert.ok(clean.sources.includes("solana-rpc"));
+  globalThis.fetch = async () => new Response("down", { status: 503 });
+  const down = await analyze(parseRequest({ type: "solana", transaction: build([solTransfer("9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM")]) })).finally(() => { globalThis.fetch = realFetch; });
+  assert.ok(!down.sources.includes("solana-rpc"));
+  assert.ok(!down.checked.some((c) => c.check === "solana-rpc"));
+  assert.equal(down.checks_complete, false);
 });
 
 // Algorand: a stand-in node that knows no assets and simulates every group as fine.

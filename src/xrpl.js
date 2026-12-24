@@ -269,7 +269,7 @@ export async function parseXrplRequest(body) {
     if (!readable) throw new XrplValidationError("origin must be a URL or hostname");
     origin = originHost(body.origin); // none for a local, IP or single-label origin: nothing to look up
   }
-  return { network, tx, ...(origin && { origin }) };
+  return { network, tx, ...(origin && { origin }), ...((body.intent ?? "") !== "" && !(typeof body.intent === "string" && !body.intent.trim()) && { intent: true }) };
 }
 
 // Amount helpers: XRP is a string of drops; an issued token is { currency, issuer, value }.
@@ -787,11 +787,13 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
     if (rep.verdict === "listed") add("PHISHING_SITE", "red", req.origin, { flaggedBy: ["eth-phishing-detect"], list: "MetaMask eth-phishing-detect", matchType: rep.matchType });
     else if (rep.verdict === "lookalike") add("LOOKALIKE_SITE", "orange", req.origin, { lookalikeOf: rep.lookalikeOf, match: rep.match });
     if (!rep.list) add("SITE_REPUTATION_UNAVAILABLE", "info", req.origin, { sources: ["eth-phishing-detect"] });
+    if (!domain) add("DOMAIN_AGE_UNAVAILABLE", "info", req.origin);
     if (domain?.found && domain.ageDays < NEW_DOMAIN_DAYS) add("NEW_DOMAIN", "orange", domain.domain, { ageDays: domain.ageDays, registered: domain.registered });
     else if (domain && !domain.found && domain.unregistered) add("DOMAIN_NOT_REGISTERED", "orange", domain.domain);
     siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep.list ? ["eth-phishing-detect"] : [])];
   }
 
+  if (req.intent) add("INTENT_NOT_COMPARED", "info");
   const sanctions = partySanctionsReasons(parties, { exclude: [tx.Account] });
   for (const r of sanctions.reasons) add(r.code, r.severity, r.subject, r.details);
 

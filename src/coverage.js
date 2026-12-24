@@ -15,6 +15,8 @@ const UNAVAILABLE = {
   DOMAIN_AGE_UNAVAILABLE: ["site", "The site's domain age couldn't be looked up."],
   WALLET_AGE_UNAVAILABLE: ["wallet_age", "How long this wallet has existed couldn't be looked up."],
   SIMULATION_UNAVAILABLE: ["simulation", "The simulation didn't answer."],
+  SECOND_OPINION_UNAVAILABLE: ["second_opinion", "The second opinion on the names of the site, the tokens and the contract didn't answer, or wasn't sure: only the fixed rules judged them."],
+  INTENT_UNAVAILABLE: ["intent", "The intent check didn't answer, or wasn't sure: whether signing does what the agent meant is not known."],
   ALGORAND_NODE_UNAVAILABLE: ["chain", "The Algorand node didn't answer: on-chain facts (accounts, assets) are missing."],
   STELLAR_NODE_UNAVAILABLE: ["chain", "The Stellar node didn't answer: on-chain facts (accounts, assets) are missing."],
   XRPL_LEDGER_UNAVAILABLE: ["chain", "The XRP Ledger didn't answer: on-chain facts (accounts, trust lines) are missing."],
@@ -65,6 +67,8 @@ function unavailableFrom(reasons) {
     const u = UNAVAILABLE[r.code];
     if (u) out.push({ check: u[0], because: "unavailable", why: u[1], ...(r.subject && { subject: r.subject }) });
     if (["SANCTIONS_SCREENED", "SANCTIONED_ADDRESS"].includes(r.code) && r.details?.stale) out.push({ check: "sanctions", because: "unavailable", why: `The sanctions list couldn't be refreshed for days: the last good one was used (published ${r.details.listSynced}).` });
+    // A name that was read and settles nothing (not an .eth name, no records, in its grace period) stays that way when asked again.
+    if (r.code === "X402_PAYEE_NAME_INCONCLUSIVE") out.push({ check: "payee_name", because: ["unsupported-name", "no-records", "name-in-grace"].includes(r.details?.reason) ? "out_of_scope" : "unavailable", why: "Whether the seller's ENS name lists this site and this account couldn't be settled.", ...(r.subject && { subject: r.subject }) });
     if (r.code === "PARTIAL_SOURCE_DATA") out.push({ check: "reputation", because: "unavailable", why: "GoPlus returned partial data: some flags may be missing.", subject: r.subject });
     if (r.code === "SITE_REPUTATION_UNAVAILABLE") out.push({ check: "site", because: "unavailable", why: `Not every phishing list answered (${(r.details?.sources ?? []).join(", ") || "unknown"}).`, subject: r.subject });
   }
@@ -73,7 +77,7 @@ function unavailableFrom(reasons) {
 
 // EVM transactions, approvals and signatures (analyzeAny in presign-guard.js), from what the check had in hand.
 // facts: { simulation (the answer or null), simulationReason ("not_sent" | "out_of_scope" | "unavailable" | "off"),
-//          history (true when this wallet's past recipients were read), intentSources }
+//          history (true when this wallet's past recipients were read) }
 export function evmCoverage(req, reasons, facts = {}) {
   const checked = [];
   const not = unavailableFrom(reasons);
@@ -133,8 +137,8 @@ export function evmCoverage(req, reasons, facts = {}) {
   }
 
   if (req.intent) {
-    if (facts.intentSources?.length) checked.push({ check: "intent", what: "The agent's stated intent against what signing does." });
-    else not.push({ check: "intent", because: "unavailable", why: "The intent check didn't answer." });
+    if (has(reasons, "INTENT_MATCHES") || has(reasons, "INTENT_MISMATCH")) checked.push({ check: "intent", what: "The agent's stated intent against what signing does." });
+    else if (!has(reasons, "INTENT_UNAVAILABLE")) not.push({ check: "intent", because: "unavailable", why: UNAVAILABLE.INTENT_UNAVAILABLE[1] });
   } else {
     not.push({ check: "intent", because: "not_sent", send: "intent", why: "No intent: whether signing does what the agent meant wasn't checked." });
   }
@@ -149,6 +153,7 @@ export function genericCoverage(result) {
   const not = unavailableFrom(result.reasons ?? []);
   for (const r of result.reasons ?? []) {
     if (r.code === "SOLANA_LOOKUP_TABLES" && r.details?.read === false) not.push({ check: "lookup_tables", because: "unavailable", why: "The address lookup tables couldn't be read: what happens to the accounts they bring in is unknown." });
+    if (r.code === "INTENT_NOT_COMPARED") not.push({ check: "intent", because: "out_of_scope", why: "The intent isn't compared with an XRP Ledger transaction: compare the transaction itself with what you meant to do." });
     if (r.code === "SOLANA_SIMULATION_PARTIAL") not.push({ check: "simulation", because: "unavailable", why: "Not every account the transaction writes to could be read back." });
   }
   return finish(checked, not);

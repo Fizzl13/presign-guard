@@ -91,7 +91,9 @@ function createErrorReporter({ dsn, service, release = null, environment = 'prod
         report(err, { req });
       }
       if (res.headersSent) return next(err);
-      res.status(status).json({ error: status >= 500 ? 'internal error' : (err.expose !== false && err.message) || 'bad request' });
+      // The parser quotes the body it couldn't read; that text belongs to the caller, not in an answer that is logged.
+      const message = err?.type === 'entity.parse.failed' ? "the request body isn't valid JSON" : err.expose !== false && err.message;
+      res.status(status).json({ error: status >= 500 ? 'internal error' : message || 'bad request' });
     };
   }
 

@@ -189,7 +189,7 @@ async function solanaApprovals(address, now) {
     permanentDelegates: read.permanentDelegates,
     revokeUrl: null,
     revokeHint: "Revoke a delegation with an SPL Token Revoke instruction on its tokenAccount, signed by the wallet (most Solana wallets: the token's settings, revoke).",
-    sources: ["solana-rpc", "ofac-sdn"],
+    sources: ["solana-rpc", ...(approvals.length && ofacStatus().addresses ? ["ofac-sdn"] : [])],
     checkedAt: new Date(now).toISOString(),
     disclaimer: "Automated check of the wallet's SPL token delegations, not a guarantee. Green means no risky delegations; a permanent delegate of a Token-2022 token can't be revoked and is listed as info.",
   };

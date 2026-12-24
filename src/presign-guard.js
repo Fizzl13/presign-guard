@@ -74,6 +74,7 @@ import { parseNearRequest, nearReasons, nearParties, NEAR_NETWORKS } from "./nea
 import { TAPEOUT, tapeoutReasons } from "./tapeout.js";
 import { uniswapV4Reasons } from "./uniswap-v4.js";
 import { withFixes } from "./fixes.js";
+import { answered, heard, hearing } from "./answered.js";
 import { evmCoverage, withCoverage } from "./coverage.js";
 import { knownDelegate } from "./known-delegates.js";
 import { xlayerAccept } from "./xlayer.js";
@@ -247,8 +248,11 @@ const originReputationOn = () => process.env.ORIGIN_REPUTATION !== "off";
 
 // ---------- chain RPC ----------
 
+// What the chain said, now or a moment ago.
+const chainRead = (key, ask) => cached(key, ask).then((answer) => answered("chain-rpc", answer));
+
 function getCode(chainId, address) {
-  return cached(`code:${chainId}:${address}`, async () => {
+  return chainRead(`code:${chainId}:${address}`, async () => {
     let res;
     try {
       res = await fetch(process.env[`RPC_URL_${chainId}`] || RPC_URLS[chainId], {
@@ -267,7 +271,7 @@ function getCode(chainId, address) {
 }
 
 function getStorageAt(chainId, address, slot) {
-  return cached(`slot:${chainId}:${address}:${slot}`, async () => {
+  return chainRead(`slot:${chainId}:${address}:${slot}`, async () => {
     let res;
     try {
       res = await fetch(process.env[`RPC_URL_${chainId}`] || RPC_URLS[chainId], {
@@ -290,7 +294,7 @@ function getStorageAt(chainId, address, slot) {
 // call reverts (the contract has no such function). Throws UpstreamError when the
 // RPC can't be asked.
 function ethCalls(chainId, to, datas) {
-  return cached(`calls:${chainId}:${to}:${datas.join(",")}`, async () => {
+  return chainRead(`calls:${chainId}:${to}:${datas.join(",")}`, async () => {
     let res;
     try {
       res = await fetch(process.env[`RPC_URL_${chainId}`] || RPC_URLS[chainId], {
@@ -318,7 +322,7 @@ function ethCalls(chainId, to, datas) {
 // Any read-only JSON-RPC requests ([method, params] pairs) as one batch, with the same answers as ethCalls:
 // the result, null for a revert, undefined for no answer. Used by the token controller reads (controllers.js).
 function rpcBatch(chainId, requests) {
-  return cached(`batch:${chainId}:${JSON.stringify(requests)}`, async () => {
+  return chainRead(`batch:${chainId}:${JSON.stringify(requests)}`, async () => {
     let res;
     try {
       res = await fetch(process.env[`RPC_URL_${chainId}`] || RPC_URLS[chainId], {
@@ -966,7 +970,7 @@ function addOriginReasons(origin, domain, rep, add) {
     const unavailable = [...(listRep.list ? [] : ["eth-phishing-detect"]), ...(gpPhish ? [] : ["goplus"]), ...(scan || process.env.METAMASK_SCAN !== "on" ? [] : ["metamask"])];
     if (unavailable.length) add("SITE_REPUTATION_UNAVAILABLE", "info", origin, { sources: unavailable });
   }
-  return { listUsed, rdapUsed, metamaskUsed };
+  return { sources: [...(rdapUsed ? ["rdap"] : []), ...(listUsed ? ["eth-phishing-detect"] : []), ...(rep?.[1] ? ["goplus"] : []), ...(metamaskUsed ? ["metamask"] : [])] };
 }
 
 // A Solana transaction (src/solana-tx.js): its instructions decoded, then simulated on the RPC to see what really
@@ -1038,7 +1042,7 @@ async function analyzeSolana(req) {
     },
     ...(sim && { simulation: sim }),
     scope: "Solana transactions before signing: token accounts handed to another owner (SetAuthority), the wallet handed to a program (System Assign), token delegates (Approve), durable nonces, closing token accounts to someone else, all also when hidden inside other programs (simulateTransaction: SOL and token balances, owners and delegates after); Metaplex agents: what a Core Execute makes the agent's own wallet do (an x402 payment, an approval, another program) and execution delegates that let an executive pay for the agent; every account involved (and the owners of the token accounts written to) against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a program may do later with a delegate it was given.",
-    sources: ["solana-rpc", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...heard("solana-rpc"), ...(sanctions.used ? ["ofac-sdn"] : []), ...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1093,7 +1097,7 @@ async function analyzeAlgorand(req) {
       transactions: txns,
     },
     scope: "Algorand transactions before signing: rekeying the account to another key, closing the account or an asset holding to someone else, clawback transfers, fake USDC/USDt (and assets named ALGO), opting in to assets with a clawback or frozen by default, app updates, deletes and clear-state, asset control addresses handed over or cleared, giving up consensus participation, fees far above normal, transactions from a group that wasn't sent whole, and whether the group would fail (algod simulate, with the amounts a close would send), every receiver, close-to, rekey and other sender against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what an app's program does with the state it keeps for you.",
-    sources: [...(rules.nodeUsed || sim ? ["algod"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.nodeUsed || sim ? ["algod"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1157,7 +1161,7 @@ async function analyzeStellar(req) {
     },
     ...(sim && sim.ok && { simulation: { ok: true, changes: sim.changes } }),
     scope: "Stellar transactions before signing: merging the account into another, adding a signer or switching off the master key, changed thresholds, payments, trustlines and DEX offers in a fake USDC or EURC, payments without a memo to accounts that require one (SEP-29), to accounts that don't exist, to a look-alike of an account the wallet dealt with before (address poisoning), path payments without a minimum, fees far above normal, and Soroban calls (x402 payments among them): token approvals the wallet authorizes, also in sub-calls, and the call simulated on a public Soroban RPC for the transfers and approvals it makes, every party against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a contract does beyond the token events it emits.",
-    sources: [...(rules.nodeUsed ? ["horizon"] : []), ...(sim ? ["soroban-rpc"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.nodeUsed ? ["horizon"] : []), ...(sim ? ["soroban-rpc"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1200,7 +1204,7 @@ async function analyzeNear(req) {
       actions: rules.operations,
     },
     scope: "NEAR transactions before signing: full-access keys added to the wallet, function-call keys and their gas allowance, the account deleted, contract code deployed over the wallet, the last full-access key deleted, NEAR Intents keys added (add_public_key on intents.near), tokens burned by a forced storage_unregister, fake USDC, USDT or wNEAR, look-alike accounts of well-known contracts, NEAR Intents messages before they are signed (token_diff swaps that only give or give back far less in dollars than they take, at NEAR Intents' own prices, keys added, fake tokens received, transfers and withdrawals to others, another verifier, long deadlines), also inside execute_intents, NFT approvals, deposits into NEAR Intents for someone else, large deposits to unknown contracts, meta transactions by their inner actions, every party against the OFAC SDN list, plus the requesting site's phishing-list status and domain age. Not covered: what a contract does beyond the call it is sent (NEAR has no public simulation).",
-    sources: [...(rules.rpcUsed ? ["near-rpc"] : []), ...(rules.pricesUsed ? ["near-intents-prices"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...(rules.rpcUsed ? ["near-rpc"] : []), ...(rules.pricesUsed ? ["near-intents-prices"] : []), ...(sanctions.used ? ["ofac-sdn"] : []), ...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1238,7 +1242,7 @@ async function analyzeUserOp(req) {
     reasons,
     subject: { ...rules.subject, ...(req.origin && { origin: req.origin }) },
     scope: USEROP_SCOPE,
-    sources: ["rules", ...(sanctions.used ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: ["rules", ...(sanctions.used ? ["ofac-sdn"] : []), ...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1299,7 +1303,7 @@ async function analyzeMessage(req) {
       preview: req.text !== null ? req.text.slice(0, 200) : null,
     },
     scope: "Plain message signatures (personal_sign, eth_sign): eth_sign and unreadable messages, Sign-In with Ethereum messages for another site than the one asking, and the requesting site's phishing-list status and domain age. A message moves no tokens by itself; what a site does with a signed message is not covered.",
-    sources: [...(site.rdapUsed ? ["rdap"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources],
+    sources: [...site.sources, ...intentAnswer.sources],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1393,7 +1397,7 @@ async function analyzeAuthorization(req) {
       ...(req.origin && { origin: req.origin }),
     },
     scope: "EIP-7702 authorizations (delegating the wallet's code to a contract): whether the contract exists, is verified, flagged or on GoPlus's trust list, recently deployed or on the OFAC SDN list, an authorization valid on every chain, the wallet's current delegation (with from), and the requesting site's phishing-list status and domain age. What a verified contract's code does is not audited: delegating to any contract hands it the wallet.",
-    sources: [...new Set([...(d !== zeroAddress ? ["goplus", "chain-rpc"] : []), ...(req.from ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used ? ["pg1"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(req.origin ? ["goplus"] : []), ...(site.metamaskUsed ? ["metamask"] : []), ...intentAnswer.sources])],
+    sources: [...new Set([...(d !== zeroAddress ? ["goplus"] : []), ...heard("chain-rpc"), ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used ? ["pg1"] : []), ...site.sources, ...intentAnswer.sources])],
     checkedAt: new Date().toISOString(),
   };
 }
@@ -1413,7 +1417,7 @@ async function screenParty(address) {
 // Every check, with a fix on each orange and red reason (src/fixes.js): what to change to get green.
 // Then what it covered and what it didn't (src/coverage.js), for the request types that don't say so themselves.
 export async function analyze(req) {
-  return withCoverage(withFixes(await analyzeAny(req), req));
+  return withCoverage(withFixes(await hearing(() => analyzeAny(req)), req));
 }
 
 async function analyzeAny(req) {
@@ -1604,7 +1608,6 @@ async function analyzeAny(req) {
     }
   }
   const site = await addOriginReasons(req.origin, domain, await reputation, add);
-  const metamaskUsed = site.metamaskUsed;
 
   if (req.revoke) add("REVOKES_APPROVAL", "info", req.revokedSpender ?? req.target);
   const walletAges = await ages;
@@ -1669,12 +1672,14 @@ async function analyzeAny(req) {
   if (req.kind === "contract_call") add("UNDECODED_CALL", "info", req.target, { selector: req.selector });
   if (req.malformed) add("MALFORMED_APPROVAL", "orange", req.target, { function: req.malformed, selector: req.selector, effect: `calls ${req.malformed}, but its arguments don't decode: a contract may still read them as an approval` });
 
-  // Only adds orange, and not where a phishing list already named the site.
+  // Only adds orange, and not where a phishing list already named the site: an opinion on it isn't missed then either.
   const ai = await aiSecond;
   const listedSite = reasons.some((r) => r.code === "PHISHING_SITE" || r.code === "LOOKALIKE_SITE");
+  const settled = (code) => listedSite && (code === "AI_LOOKALIKE_SITE" || code === "AI_LURE_SITE");
   for (const r of ai.reasons) {
-    if (listedSite && (r.code === "AI_LOOKALIKE_SITE" || r.code === "AI_LURE_SITE")) continue;
-    add(r.code, r.severity, r.subject, r.details);
+    const missed = r.details?.not_judged?.filter((code) => !settled(code));
+    if (settled(r.code) || missed?.length === 0) continue;
+    add(r.code, r.severity, r.subject, missed ? { ...r.details, not_judged: missed } : r.details);
   }
 
   // The agent's stated intent against what signing does: INTENT_MISMATCH is orange, a match an info line.
@@ -1775,9 +1780,8 @@ async function analyzeAny(req) {
       simulation: sim,
       simulationReason: !req.from ? "not_sent" : !createSimulator().enabled ? "off" : !SIMULATED_CHAINS.includes(req.chainId) ? "out_of_scope" : "unavailable",
       history: Boolean(pastRecipients),
-      intentSources: intent.sources,
     }),
-    sources: [...new Set(["goplus", "chain-rpc", ...(ofacUsed ? ["ofac-sdn"] : []), ...(site.rdapUsed ? ["rdap"] : []), ...(pg1Used ? ["pg1"] : []), ...(site.listUsed ? ["eth-phishing-detect"] : []), ...(metamaskUsed ? ["metamask"] : []), ...(sim?.source === "alchemy" || pastRecipients || [...walletAges.values()].some(Boolean) ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
+    sources: [...new Set([...(subjects.size ? ["goplus"] : []), ...heard("chain-rpc"), ...(sim?.source === "rpc" ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used ? ["pg1"] : []), ...site.sources, ...(sim?.source === "alchemy" || pastRecipients || [...walletAges.values()].some(Boolean) ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
     checkedAt: new Date().toISOString(),
   };
 }

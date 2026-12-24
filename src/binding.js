@@ -14,8 +14,8 @@
 //
 // checkBinding(tx, signedAnswer) runs in the wallet, offline, right before it signs, and answers:
 //   MATCH      same transaction, still valid, signed by us: sign if the verdict is green
-//   CHANGED    a field changed since the check; `changed` names it (to, value, data, or decoded: spender, amount,
-//              recipient, amountOutMin, path, deadline, operator, ...)
+//   CHANGED    a field changed since the check; `changed` names it (to, value, data, authorizationList, or decoded: spender,
+//              amount, recipient, amountOutMin, path, deadline, operator, ...)
 //   EXPIRED    the verdict is older than valid_until: ask for a fresh one
 //   UNTRUSTED  not signed by presign-guard, the signature does not match, or no binding in it
 // Standard wallet fields (gas, nonce, maxFeePerGas, type, ...) are ignored, not refused: they don't change what the
@@ -65,7 +65,7 @@ export function normaliseTx(tx, chainId = tx?.chainId) {
   if (!tx || typeof tx !== "object") return null;
   const cid = typeof chainId === "string" && /^[0-9]+$/.test(chainId) ? Number(chainId) : typeof chainId === "string" && /^0x[0-9a-fA-F]+$/.test(chainId) ? Number(BigInt(chainId)) : chainId;
   const value = decimal(tx.value);
-  const data = tx.data ?? tx.input ?? "0x";
+  const data = [tx.data, tx.input].find((d) => (d ?? "") !== "") ?? "0x";
   if (!Number.isSafeInteger(cid) || cid <= 0 || typeof tx.to !== "string" || !ADDR.test(tx.to) || value === null || typeof data !== "string" || !HEX.test(data)) return null;
   if (tx.from !== undefined && tx.from !== null && (typeof tx.from !== "string" || !ADDR.test(tx.from))) return null;
   return { chainId: cid, from: tx.from ? tx.from.toLowerCase() : null, to: tx.to.toLowerCase(), value, data: data.toLowerCase() };
@@ -136,6 +136,10 @@ export async function checkBinding(tx, signedAnswer, { signers = [], now = Date.
   if (actual.to !== b.tx.to) changed.push("to");
   if (actual.value !== b.tx.value) changed.push("value");
   changed.push(...changedData(b.tx.data, actual.data));
+  // Some wallets read `input`, others `data`: two different ones, and nobody knows what is signed (an empty text says nothing).
+  if ((tx.data ?? "") !== "" && (tx.input ?? "") !== "" && String(tx.data).toLowerCase() !== String(tx.input).toLowerCase() && !changed.includes("data")) changed.push("data");
+  // An EIP-7702 list hands accounts to contracts, and a check refuses a transaction with one: nobody looked at this list.
+  if (tx.authorizationList !== undefined && tx.authorizationList !== null && !(Array.isArray(tx.authorizationList) && !tx.authorizationList.length)) changed.push("authorizationList");
   const expired = !(now < Date.parse(b.valid_until));
   const result = changed.length ? "CHANGED" : expired ? "EXPIRED" : "MATCH";
   return {

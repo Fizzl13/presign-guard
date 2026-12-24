@@ -98,6 +98,7 @@ test("mixed wallet: a sanctioned delegate is red; plain-wallet and unlimited del
   const r = await walletApprovals({ chain: "solana", address: MIXED }, NOW);
   assert.equal(r.verdict, "red");
   assert.equal(r.grade, "AVOID");
+  assert.deepEqual(r.sources, ["solana-rpc", "ofac-sdn"]);
   assert.equal(r.one_liner, "AVOID: 4 approvals, 1 to a sanctioned address, 2 to a plain wallet, 1 unlimited; revoke 3");
   assert.deepEqual(r.summary, { approvals: 4, tokens: 2, unlimited: 1, toRevoke: 3, tokenAccounts: 6 });
   assert.equal(r.revokeUrl, null);
@@ -170,6 +171,7 @@ test("no sanctions list in memory: said so, never a silent pass", async () => {
   const r = await walletApprovals({ chain: "solana", address: LATE }, NOW);
   assert.equal(r.grade, "CAUTION");
   assert.ok(r.reasons.some((x) => x.code === "SANCTIONS_SCREEN_UNAVAILABLE" && x.severity === "info"));
+  assert.deepEqual(r.sources, ["solana-rpc"]);
 });
 
 test("a list that couldn't be refreshed for days still screens, and the answer says that it is old", async () => {

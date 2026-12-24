@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadPhishingList, resetPhishingList } from "../src/phishing-list.js";
 import { isXrplAddress, parseXrplRequest, analyzeXrpl } from "../src/xrpl.js";
+import { withCoverage } from "../src/coverage.js";
 
 const ME = "rMnHeutYALco8RYFVcmuU4BCgSzBpPEh32";
 const OTHER = "rDsbeomae4FXwgQTJp9Rs64Qg9vDiTCdBv";
@@ -363,6 +364,15 @@ test("checks and payment channels to someone else are orange; everyday types wit
   }
 });
 
+test("an intent isn't compared with an XRP Ledger transaction, and the answer says so", async () => {
+  const pay = { TransactionType: "Payment", Destination: OTHER, Amount: "5000000" };
+  const sent = withCoverage(await run(pay, {}, { intent: "pay 5 XRP for a report" }));
+  assert.deepEqual(sent.not_checked.filter((n) => n.check === "intent").map((n) => n.because), ["out_of_scope"]);
+  for (const none of [undefined, "", "  "]) assert.ok(!withCoverage(await run(pay, {}, { intent: none })).not_checked.some((n) => n.check === "intent"));
+  for (const odd of [5, true, {}, ["pay"]]) assert.ok(withCoverage(await run(pay, {}, { intent: odd })).not_checked.some((n) => n.check === "intent"), "one that isn't text is said to be left out too");
+  assert.equal(sent.verdict, (await run(pay)).verdict);
+});
+
 test("origin: a site on MetaMask's phishing list is red, a look-alike name orange, and a list that can't be read is said", async (t) => {
   const real = globalThis.fetch;
   t.after(() => { globalThis.fetch = real; resetPhishingList(); });
@@ -370,6 +380,8 @@ test("origin: a site on MetaMask's phishing list is red, a look-alike name orang
   const from = async (origin) => { const r = await run({ TransactionType: "Payment", Destination: OTHER, Amount: "5000000" }, {}, { origin }); return { codes: codes(r).filter((c) => /SITE/.test(c)), sources: r.sources }; };
   resetPhishingList();
   assert.deepEqual((await from("https://drainer.xyz")).codes, ["info:SITE_REPUTATION_UNAVAILABLE"]);
+  const noRegistry = await run({ TransactionType: "Payment", Destination: OTHER, Amount: "5000000" }, {}, { origin: "https://some-new-app.example.com" });
+  assert.ok(codes(noRegistry).includes("info:DOMAIN_AGE_UNAVAILABLE"), "nor is the site's age passed over");
   await loadPhishingList({ fetchImpl: async () => Response.json({ blacklist: ["drainer.xyz"] }), minHosts: 1 });
   const listed = await from("https://app.drainer.xyz./claim");
   assert.deepEqual(listed.codes, ["red:PHISHING_SITE"]);

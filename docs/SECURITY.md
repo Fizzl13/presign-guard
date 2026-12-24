@@ -48,13 +48,13 @@ Each one with the code that keeps it and the test files that try it. The words c
 | Rule | Code | Test |
 |---|---|---|
 | The most severe reason decides: any red is red, any orange is orange. Information never changes a verdict. | `src/presign-guard.js` | `presign-guard` |
-| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer also says what couldn't be checked (`not_checked`, `checks_complete`). | `src/coverage.js` | `coverage`, `check-sanctions` |
+| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer also says what couldn't be checked (`not_checked`, `checks_complete`), an AI opinion that didn't come included (on a server that asks for one), and names a source only when it said something. | `src/coverage.js`, `src/answered.js`, `src/jev.js` | `coverage`, `check-sanctions`, `jev`, `presign-guard` |
 | A model's judgement can only add. In a transaction check it adds orange or information; it never makes a verdict green and never makes one red by itself. | `src/jev.js` | `jev` |
 | Text that is checked is data. This code never carries it out, and a model gets it as data, next to a question of ours. | `src/injection.js`, `src/jev.js` | `injection`, `jev` |
 | No verdict without the check it is about: the injection check without Jev, and a wallet screen without a sanctions list, are a 503 that costs nothing. | `src/injection.js`, `src/screen.js` | `injection`, `screen` |
 | A real token, site or contract is known by its address or exact name, never by what it calls itself. | `src/jev.js`, `src/phishing-list.js`, `src/token-verdict.js` | `jev`, `phishing-list`, `token-verdict` |
 | Both lists are asked for every hour, and the sanctions file is read whole once a day. A download that failed, was cut off or holds far too few entries never replaces the last good sanctions or phishing list. One with less than 80% of what we have, or a sanctions file published earlier than ours, only does a day after the first such answer, when no answer in between said that ours is still right. When a list wasn't checked for three days it is still used, and the paid answer says so (`/v1/screen` and Solana approvals: `SANCTIONS_LIST_STALE`; `/v1/check`: `not_checked`; the injection check: `stale` in its reason). | `src/ofac.js`, `src/phishing-list.js`, `src/screen.js`, `src/approvals.js`, `src/coverage.js` | `screen`, `phishing-list`, `presign-guard`, `check-sanctions`, `solana-approvals` |
-| A signed verdict can't be changed without its signature failing. It carries a hash of its request, so whoever checks it together with the request sees when it was made for another one. For an EVM transaction (type `transaction`) `checkBinding` also refuses another chain, recipient, value or data, another sender when both name one, and a verdict that is past its time. | `src/receipt.js`, `src/binding.js` | `receipt`, `binding` |
+| A signed verdict can't be changed without its signature failing. It carries a hash of its request, so whoever checks it together with the request sees when it was made for another one. For an EVM transaction (type `transaction`) `checkBinding` also refuses another chain, recipient, value or data, an EIP-7702 authorization that was added, another sender when both name one, and a verdict that is past its time. | `src/receipt.js`, `src/binding.js` | `receipt`, `binding` |
 | A fix never says a request is safe: what it changes is checked again in full. A red reason without a fix stays red; it only means that no fix is known. | `src/fixes.js` | `fixes` |
 
 ### Charging
@@ -86,8 +86,8 @@ The payment-id files (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer
 
 | Rule | Code | Test |
 |---|---|---|
-| An address that someone else chooses is fetched through `src/guarded-fetch.js`: https only, no private address (checked at connect time), no redirects, at most 256 kB, and a timeout. Everything else starts at a host that this code, or IANA's registry list, names. | `src/guarded-fetch.js` | `guarded-fetch` |
-| The usage log gets no copy of the text of an injection check, but where it came from, how long it was and the verdict. (The error about a body that isn't JSON quotes a few characters of it.) | `src/usage.js` | `usage`, `injection-quick` |
+| An address that someone else chooses is fetched through `src/guarded-fetch.js`: https only, no private address (checked at connect time), no redirects, at most 256 kB, and 8 seconds for the whole answer. Everything else starts at a host that this code, or IANA's registry list, names. | `src/guarded-fetch.js` | `guarded-fetch` |
+| The usage log gets no copy of the text of an injection check, but where it came from, how long it was and the verdict. The error about a body that isn't JSON doesn't repeat it. | `src/usage.js`, `src/error-report.js` | `usage`, `injection-quick`, `error-report` |
 | Logs and error reports never hold a payment header, a key or a visitor's IP address. The usage log has a code instead, made with a secret. | `src/usage.js`, `src/usage-log.cjs`, `src/error-report.js` | `usage`, `error-report` |
 | What visitors send as feedback is untrusted. It is never carried out. | `src/feedback.cjs` | `feedback` |
 

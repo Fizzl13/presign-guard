@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import express from "express";
 import { withCreditsHint, CDP_DESCRIPTION_MAX, creditCosts, creditsRouter, describeRedisUrl, normalizeRedisUrl, hashKey, isKey, memoryStore, newKey, packGate, packRoutes, payWithCredits, redisStore, CREDIT_HEADER, PACKS } from "../src/credits.js";
 import { x402Routes } from "../src/presign-guard.js";
+import { freePort } from "./fixtures/free-port.mjs";
 
 const PAY_TO = "0x6B0F4651eD42893ab58139938175E4a69f175F25";
 const COSTS = creditCosts(x402Routes(PAY_TO));
@@ -248,7 +249,7 @@ test("nobody waits longer than two seconds for the store", async (c) => {
 
 const hasRedis = spawnSync("redis-server", ["--version"]).status === 0;
 test("credits flow against a real Redis", { skip: !hasRedis && "redis-server not installed" }, async () => {
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = await freePort();
   const proc = spawn("redis-server", ["--port", String(port), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
   try {
     await new Promise((ok) => setTimeout(ok, 400));

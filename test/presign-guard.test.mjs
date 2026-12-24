@@ -774,6 +774,27 @@ test("a GoPlus is_proxy with no proxy layout on-chain (like DEGEN) is not shown"
   assert.ok(!r.body.reasons.some((x) => x.code === "UPGRADEABLE_PROXY"), JSON.stringify(r.body.reasons));
 });
 
+test("a source is named only when it said something", async () => {
+  const LIST = "0x5eeded0000000000000000000000000000000006";
+  const sources = async (body) => (await check(body)).body.sources;
+  const delegate = (address) => ({ type: "authorization", chainId: 8453, address });
+  rpcDown = true;
+  assert.ok(!(await sources(delegate(LIST))).includes("chain-rpc"));
+  rpcDown = false;
+  for (const again of [1, 2]) assert.ok((await sources(delegate(LIST))).includes("chain-rpc"), again === 2 ? "also when it was asked a moment ago" : "asked");
+  const transfer = { type: "approval", chainId: 8453, token: TOKEN, spender: REAL_PROXY, amount: "1000000" };
+  assert.ok((await sources(transfer)).includes("chain-rpc"));
+  // Typed data that names no contract: nothing to ask GoPlus.
+  const nameless = { type: "signature", chainId: 8453, typedData: { primaryType: "Order", types: { Order: [{ name: "id", type: "uint256" }] }, domain: { name: "Foo" }, message: { id: 1 } } };
+  assert.deepEqual((await sources(nameless)).filter((s) => s === "goplus"), []);
+  // A message is judged by rules; GoPlus is only asked about the site.
+  const message = (origin) => ({ type: "message", message: "Sign in", ...(origin && { origin }) });
+  assert.deepEqual((await sources(message())).filter((s) => s === "goplus"), []);
+  assert.ok((await sources(message("app-one.example.com"))).includes("goplus"));
+  goplusDown = true;
+  assert.ok(!(await sources(message("app-two.example.com"))).includes("goplus"));
+});
+
 test("chain RPC down: the GoPlus proxy flag stays, marked unconfirmed, and the check still answers", async () => {
   rpcDown = true;
   try {
@@ -1266,6 +1287,13 @@ test("Jev second opinion: adds orange for a brand-imitating site name the lists 
     assert.ok(!codes(listed).includes("AI_LOOKALIKE_SITE"));
     // The real USDC is never asked about: no AI token reason.
     assert.ok(!codes(r).includes("AI_TOKEN_IMPERSONATION"));
+    // Nor is an opinion on that site missed when it doesn't come; one on another site is.
+    jevAnswers = { site_imitates_brand: "?", site_lure: "?" }; // nothing usable
+    const missed = async (origin, spender = GOOD) => (await check({ type: "approval", chainId: 8453, token: TOKEN, spender, amount: "1000000", origin })).body.reasons.find((x) => x.code === "SECOND_OPINION_UNAVAILABLE")?.details.not_judged;
+    assert.equal(await missed("metamask-login2.com"), undefined);
+    assert.deepEqual(await missed("a-new-app.example.com"), ["AI_LOOKALIKE_SITE", "AI_LURE_SITE"]);
+    jevAnswers = { site_imitates_brand: "?" }; // one of the two
+    assert.deepEqual(await missed("another-new-app.example.com"), ["AI_LOOKALIKE_SITE"]);
   } finally { delete process.env.TYPESAFE_API_KEY; jevAnswers = {}; }
 });
 
@@ -1283,10 +1311,11 @@ test("Jev second opinion: a signature whose contract calls itself Uniswap is ora
   } finally { delete process.env.TYPESAFE_API_KEY; jevAnswers = {}; }
 });
 
-test("intent check: signing that does more than the agent says is orange INTENT_MISMATCH; a match is info; off without a key", async () => {
+test("intent check: signing that does more than the agent says is orange INTENT_MISMATCH; a match is info; without a key the answer says so", async () => {
   try {
     const plain = await check({ type: "approval", chainId: 8453, token: TOKEN, spender: GOOD, amount: "1000000", intent: "pay 1 USDC for a price API" });
-    assert.ok(!codes(plain).some((c) => c.startsWith("INTENT_")), "no key: not asked");
+    assert.deepEqual(codes(plain).filter((c) => c.startsWith("INTENT_")), ["INTENT_UNAVAILABLE"], "no key: not asked");
+    assert.deepEqual(plain.body.not_checked.filter((n) => n.check === "intent").map((n) => n.because), ["unavailable"]);
     process.env.TYPESAFE_API_KEY = "ts-test";
     jevAnswers = { intent_mismatch: 0.93 };
     jevCalls.length = 0;
@@ -1347,6 +1376,11 @@ test("x402 with an ENS payee-name: bound is info; a name that doesn't list the s
     setPayeeNameReader(ensFake({ fail: true }));
     r = await check({ ...payment(EOA, "20000"), x402: named(), origin: "https://weather.example.com" });
     assert.deepEqual([payeeName(r).code, payeeName(r).severity], ["X402_PAYEE_NAME_INCONCLUSIVE", "info"]);
+    assert.ok(r.body.not_checked.some((n) => n.check === "payee_name" && n.because === "unavailable"));
+    assert.equal(r.body.checks_complete, false);
+    r = await check({ ...payment(EOA, "20000"), x402: named("weather.example"), origin: "https://weather.example.com" });
+    assert.deepEqual([payeeName(r).code, payeeName(r).details.reason], ["X402_PAYEE_NAME_INCONCLUSIVE", "unsupported-name"]);
+    assert.deepEqual(r.body.not_checked.filter((n) => n.check === "payee_name").map((n) => n.because), ["out_of_scope"]);
     r = await check({ ...payment(EOA, "20000"), x402: named() });
     assert.equal(payeeName(r).code, "X402_PAYEE_NAME_NO_ORIGIN", "without the site there is nothing to compare");
     r = await check({ ...payment(EOA, "20000"), x402: accepted(), origin: "https://weather.example.com" });
@@ -1522,6 +1556,11 @@ test("simulation: without an Alchemy key, or when Alchemy fails, the chain's pub
   const fallback = await withSim(result, () => swap());
   assert.deepEqual(simCalls.map((c) => new URL(c.url).hostname), ["base-mainnet.g.alchemy.com", "base-rpc.publicnode.com"]);
   assert.equal(fallback.body.simulation.source, "rpc");
+  alchemyDown = false; rpcDown = true; // it simulates, and answers nothing else about an address it never saw
+  try {
+    const only = await withSim(result, () => check({ type: "transaction", chainId: 8453, from: SENDER, to: "0x5eeded0000000000000000000000000000000007", data: "0x12345678" }), { key: null });
+    assert.deepEqual([only.body.simulation?.source, only.body.sources.includes("chain-rpc")], ["rpc", true]);
+  } finally { rpcDown = false; }
 });
 
 test("simulation: an approval the call doesn't show, an NFT leaving, or a failing transaction is orange", async () => {

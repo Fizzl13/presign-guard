@@ -1,6 +1,8 @@
 // A minimal Solana JSON-RPC client for the few reads the token verdict needs.
 // SOLANA_RPC_URL overrides the public mainnet endpoint.
 
+import { answered } from "./answered.js";
+
 const SOLANA_RPC_URL = process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com";
 const RPC_TIMEOUT_MS = 4000;
 
@@ -14,5 +16,5 @@ export async function solanaRpc(method, params, { timeoutMs = RPC_TIMEOUT_MS } =
   if (!res.ok) throw new Error(`Solana RPC HTTP ${res.status}`);
   const body = await res.json();
   if (body.error) throw new Error(`Solana RPC ${body.error.message ?? "error"}`);
-  return body.result?.value ?? null;
+  return answered("solana-rpc", body.result?.value ?? null);
 }

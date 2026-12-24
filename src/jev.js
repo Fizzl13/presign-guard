@@ -5,7 +5,7 @@
 // reason: it never turns a verdict green and never makes one red on its own.
 //
 // Off unless TYPESAFE_API_KEY is set (JEV_CHECK=off turns it off again). Any failure (timeout, error,
-// rate limit) is skipped silently: the rule-based verdict stands as it was.
+// rate limit) leaves the rule-based verdict as it was, and an info reason says that this opinion is missing.
 //
 // Env: TYPESAFE_API_KEY, optional JEV_CHECK=off, JEV_SURE (default 0.85), JEV_UNSURE (default 0.5),
 //      JEV_TIMEOUT_MS (default 2500), JEV_MODEL (default jev-latest); escalation uses ANTHROPIC_API_KEY.
@@ -220,8 +220,10 @@ export async function secondOpinion(input, opts = {}) {
   }
   const empty = { reasons: ruled, sources: ruled.length ? ["rules"] : [] };
   if (!jevEnabled(env) || !Object.keys(q.questions).length) return empty;
+  // What nobody had an opinion on: named by the warnings it could have given.
+  const missing = (ids) => (ids.length ? [{ code: "SECOND_OPINION_UNAVAILABLE", severity: "info", subject: null, details: { not_judged: [...new Set(ids.map((id) => q.meta[id].code))] } }] : []);
   const probs = await askJev(q, opts);
-  if (!probs) return empty;
+  if (!probs) return { reasons: [...ruled, ...missing(Object.keys(q.questions))], sources: empty.sources };
   const sure = num(env.JEV_SURE, 0.85), unsure = num(env.JEV_UNSURE, 0.5);
   const reasons = [...ruled];
   const between = Object.entries(probs).filter(([, p]) => p >= unsure && p < sure).map(([id]) => id);
@@ -232,7 +234,8 @@ export async function secondOpinion(input, opts = {}) {
     if (p >= sure) reasons.push({ code, severity: "orange", subject, details: { ...details, decidedBy: "jev" } });
     else if (claude[id] === true) reasons.push({ code, severity: "orange", subject, details: { ...details, decidedBy: "jev+claude" } });
   }
-  return { reasons, sources: [...(ruled.length ? ["rules"] : []), "typesafe-jev", ...(between.length && Object.keys(claude).length ? ["claude"] : [])] };
+  reasons.push(...missing(Object.keys(q.questions).filter((id) => (id in probs ? between.includes(id) && !(id in claude) : true))));
+  return { reasons, sources: [...(ruled.length ? ["rules"] : []), ...(Object.keys(probs).length ? ["typesafe-jev"] : []), ...(between.length && Object.keys(claude).length ? ["claude"] : [])] };
 }
 
 // Shown in GET /health, so the owner can see Jev works without a paid check (no key, no answers about users).
@@ -269,18 +272,20 @@ export const INTENT_QUESTION = {
 export async function intentCheck({ intent, effects }, opts = {}) {
   const env = opts.env ?? process.env;
   const text = typeof intent === "string" ? intent.trim().slice(0, 500) : "";
-  if (!text || !effects || !jevEnabled(env)) return { reasons: [], sources: [] };
+  if (!text) return { reasons: [], sources: [] };
+  const subject = effects?.target ?? null;
+  const missing = { code: "INTENT_UNAVAILABLE", severity: "info", subject, details: { intent: text } };
+  if (!effects || !jevEnabled(env)) return { reasons: [missing], sources: [] };
   const q = { state: { intent: text, effects }, questions: { intent_mismatch: INTENT_QUESTION } };
   const probs = await askJev(q, opts);
   const p = probs?.intent_mismatch;
-  if (typeof p !== "number") return { reasons: [], sources: [] };
+  if (typeof p !== "number") return { reasons: [missing], sources: [] };
   const sure = num(env.JEV_SURE, 0.85), unsure = num(env.JEV_UNSURE, 0.5);
   const claude = p >= unsure && p < sure ? await askClaude(q, ["intent_mismatch"], opts) : {};
   const details = { intent: text, probability: Math.round(p * 100) / 100 };
-  const subject = effects.target ?? null;
   const reasons = p >= sure ? [{ code: "INTENT_MISMATCH", severity: "orange", subject, details: { ...details, decidedBy: "jev" } }]
     : claude.intent_mismatch === true ? [{ code: "INTENT_MISMATCH", severity: "orange", subject, details: { ...details, decidedBy: "jev+claude" } }]
     : p < unsure || claude.intent_mismatch === false ? [{ code: "INTENT_MATCHES", severity: "info", subject, details: { ...details, decidedBy: claude.intent_mismatch === false ? "jev+claude" : "jev" } }]
-    : [];
+    : [{ ...missing, details }];
   return { reasons, sources: ["typesafe-jev", ...(Object.keys(claude).length ? ["claude"] : [])] };
 }

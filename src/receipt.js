@@ -213,7 +213,7 @@ export function createSigner(env = process.env, { pq: pqSigner = createPqSigner(
 // Checks a signed body: the signature recovers to receipt.signer, and (with a
 // signer list) that address is one of ours. Optionally checks the input hash.
 // pqKeyIds: the published PQ key ids (SHA-256 of the public key); when given, a cosignature by another key fails.
-export async function verifyReceipt(body, { signers = [], route, input, authority = AUTHORITY, service = SERVICE, pqKeyIds = null } = {}) {
+export async function verifyReceipt(body, { signers = [], route, input, authority = AUTHORITY, service = SERVICE, pqKeyIds = null, now = Date.now() } = {}) {
   const r = body && body.receipt;
   if (!r || typeof r.signature !== "string") return { valid: false, reason: "no receipt.signature in the body" };
   // pq_cosignature is added after the EIP-191 signature, so it is not part of the signed message.
@@ -235,6 +235,8 @@ export async function verifyReceipt(body, { signers = [], route, input, authorit
     known = { address: recovered, status: "certified" };
   }
   const out = { valid: true, signer: recovered, known_signer: signers.length || r.cert ? Boolean(known) : null, signer_status: known ? known.status : null };
+  // Ours, and still the verdict to sign on? A transaction check says until when (src/binding.js).
+  if (r.binding) out.binding = { valid_until: r.binding.valid_until ?? null, expired: !(now < Date.parse(r.binding.valid_until)) };
   if (route !== undefined && input !== undefined) out.input_matches = inputHash(route, input) === r.input_sha256;
   if ((signers.length || r.cert) && !known) return { ...out, valid: false, reason: "signed, but not by a presign-guard signer" };
   if (out.input_matches === false) return { ...out, valid: false, reason: "signed, but for a different request input" };

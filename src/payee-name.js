@@ -43,6 +43,7 @@ const SOLANA_COIN_TYPE = 501n;
 const DEFAULT_EVM_COIN_TYPE = 0x80000000n;
 const EXTENDED_RESOLVER_ID = '0x9061b923'; // ENSIP-10
 const DEFAULT_ETH_RPC = 'https://ethereum-rpc.publicnode.com';
+const LIMIT_MS = 12_000; // for a whole look-up: a resolver may name several slow gateways, asked one after the other
 
 const fn = (name, inputs, outputs) => ({ type: 'function', name, stateMutability: 'view', inputs, outputs });
 const ABI = {
@@ -250,12 +251,17 @@ async function verifyPayeeName(challenge, origin, reader, { now: nowOverride } =
   const contacted = toOrigin(origin);
   if (!contacted) throw new TypeError(`origin must be an absolute http(s) URL, got ${origin}`);
 
-  let r;
+  let r, timer;
   try {
-    r = await resolveAll(reader, name, labels, [...new Set(accepts.map((a) => String(a.network)))]);
+    r = await Promise.race([
+      resolveAll(reader, name, labels, [...new Set(accepts.map((a) => String(a.network)))]),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new ReadFailed(`no answer within ${LIMIT_MS / 1000} seconds`)), LIMIT_MS); }),
+    ]);
   } catch (err) {
     if (!(err instanceof ReadFailed)) throw err;
     return all({ verdict: 'inconclusive', reason: 'resolution-failed', name, detail: { field: 'resolution', expected: 'answer', got: err.message } });
+  } finally {
+    clearTimeout(timer);
   }
   const now = nowOverride ?? r.now;
   const common = { name, expires_at: new Date(Number(r.expiry.at) * 1000).toISOString(), parent_can_control: r.parentCanControl, extended_resolver: r.extendedResolver };
