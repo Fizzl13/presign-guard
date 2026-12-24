@@ -189,12 +189,12 @@ if (afuel.enabled && SOLANA) afuel.ensurePrice().catch(() => {});
 const holders = createHolders();
 // The usage log values AFUEL payments at the live AFUEL price, not as if AFUEL base units were USDC.
 setTokenPrice(afuel.mint, "AFUEL", () => afuel.usdPrice());
-// MPP (src/mpp-pay.cjs): the same Base USDC payment for agents that speak MPP, settled by
-// CDP like x402. Mainnet only, and only with its own MPP_SECRET. Prices come from ROUTES.
 // Paid answers, kept (encrypted) in the credits' Redis, so a restart loses neither them nor what a payment
 // (src/payment-lock.js) or a payment id was used for.
 const answers = process.env.CREDITS_REDIS_URL ? redisAnswerStore(process.env.CREDITS_REDIS_URL) : null;
 const paymentLock = createPaymentLock({ store: answers });
+// MPP (src/mpp-pay.cjs): the same Base USDC payment for agents that speak MPP, settled by
+// CDP like x402. Mainnet only, and only with its own MPP_SECRET. Prices come from ROUTES.
 const MPP = MAINNET && process.env.MPP_SECRET
   ? mppPayModule.createMppPay({
     secret: process.env.MPP_SECRET,
@@ -476,7 +476,8 @@ const errorReporter = createErrorReporter({ dsn: process.env.SENTRY_DSN, service
 app.use(errorReporter.expressHandler());
 errorReporter.installProcessHooks();
 
-app.listen(PORT, () => {
+app.listen(PORT, (err) => {
+  if (err) throw err; // the port is taken: Express hands that to this function
   console.log(`presign-guard on :${PORT} (${NETWORK}${MAINNET ? ", MAINNET" : ""})`);
   // BACKGROUND_JOBS=off: a second copy (the old host while moving) answers requests but pings no one and settles no
   // MPP sessions (src/mpp-session.js).

@@ -20,6 +20,7 @@
 
 import { getCompiledTransactionMessageDecoder } from "@solana/kit";
 import { decode as decodeXrplBinary } from "ripple-binary-codec";
+import { BinaryParser } from "ripple-binary-codec/dist/serdes/binary-parser.js";
 import { parseTransaction } from "viem";
 
 const SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
@@ -83,7 +84,25 @@ function solanaTransactionIn(hex) {
   } catch { return false; }
 }
 function xrplTransactionIn(hex) {
-  try { const tx = decodeXrplBinary(hex.toUpperCase()); return typeof tx.TransactionType === "string" && typeof tx.Account === "string"; } catch { return false; }
+  try { const { names } = xrplFields(hex); return names.has("TransactionType") && names.has("Account"); } catch { return false; }
+}
+// Passes every field of an XRPL transaction once, and gives the names at its top. The deeper its lists and objects go and the more
+// fields it has, the longer the library takes to read one, and steeply so; and so with something else than objects in a list,
+// or an account that isn't there. A batch is the deepest: a list of transactions with a sponsor's signature by a list of signers.
+const XRPL_DEEPEST = 5, XRPL_LONGEST = 16_000, XRPL_MOST = 500;
+function xrplFields(hex) {
+  const rest = new BinaryParser(hex.toUpperCase()), open = [], names = new Set();
+  let depth = 0, fields = 0;
+  while (!rest.end()) {
+    fields++;
+    const field = rest.readField(), kind = field.type.name;
+    if (field.name.endsWith("EndMarker")) { if (open.pop() !== kind) throw new Error("an end that doesn't fit"); continue; }
+    if (open.at(-1) === "STArray" && kind !== "STObject") throw new Error("not an object in a list");
+    if (kind === "AccountID" && rest.peek() !== 20) throw new Error("not an account");
+    if (!open.length) names.add(field.name);
+    if (kind === "STObject" || kind === "STArray") depth = Math.max(depth, open.push(kind)); else rest.readFieldValue(field);
+  }
+  return { names, small: depth <= XRPL_DEEPEST && fields <= XRPL_MOST };
 }
 const messageBody = (hex, chain, isTransaction) => ({ type: "message", method: "personal_sign", message: `0x${hex}`, ...(isTransaction(hex) && { disguisedTransaction: chain }) });
 
@@ -143,8 +162,10 @@ export function owsToCheck(ctx) {
     if (type === "sign_message") return { body: messageBody(raw(), "xrpl", xrplTransactionIn), options };
     if (type !== "sign_transaction") throw new OwsUnchecked(`${type} on the XRP Ledger isn't checked, only transactions and messages`);
     const binary = raw().toUpperCase();
+    if (binary.length > XRPL_LONGEST) throw new OwsUnchecked(`transaction.raw_hex is longer than the ${XRPL_LONGEST / 2} bytes presign-guard reads of an XRPL transaction`);
     let tx;
-    try { tx = decodeXrplBinary(binary); } catch { throw new OwsUnchecked("transaction.raw_hex is not a binary-encoded XRPL transaction"); }
+    try { tx = xrplFields(binary).small && decodeXrplBinary(binary); } catch { throw new OwsUnchecked("transaction.raw_hex is not a binary-encoded XRPL transaction"); }
+    if (!tx) throw new OwsUnchecked("transaction.raw_hex has more in it than presign-guard reads of an XRPL transaction");
     return { body: { type: "xrpl", network: XRPL_IDS[chain], tx }, options };
   }
 

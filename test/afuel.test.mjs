@@ -88,7 +88,7 @@ async function paywalled(afuel, { pay = null, request = {} } = {}) {
   accepts.required = required;
   if (!pay) return accepts;
   const accepted = pay(accepts);
-  const paid = await fetch(`${base}/paid`, { headers: { "payment-signature": Buffer.from(JSON.stringify({ x402Version: 2, accepted, payload: { transaction: "AAAA" } })).toString("base64") } });
+  const paid = await fetch(`${base}/paid`, { headers: { "payment-signature": Buffer.from(JSON.stringify({ x402Version: 2, accepted, payload: { transaction: Buffer.concat([Buffer.from([1]), Buffer.alloc(64, 7), Buffer.from("the message")]).toString("base64") } })).toString("base64") } });
   return { status: paid.status, seen };
 }
 

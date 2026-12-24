@@ -146,6 +146,7 @@ test("redisAtomic: updates to one key run in order, replay markers expire", asyn
     async get(k) { await new Promise((r) => setTimeout(r, Math.random() * 5)); return data.get(k) ?? null; },
     async set(k, v, opts) { sets.push(opts ?? null); await new Promise((r) => setTimeout(r, Math.random() * 5)); data.set(k, v); },
     async del(k) { data.delete(k); },
+    async eval(script, { keys: [k], arguments: [there, was, op, value, until] }) { return swap(data, k, there, was, op, value, until); },
   };
   const a = redisAtomic(client);
   const bump = () => a.update("n", (cur) => ({ op: "set", value: String(Number(cur ?? 0) + 1), result: Number(cur ?? 0) + 1 }));
@@ -162,4 +163,40 @@ test("redisAtomic: updates to one key run in order, replay markers expire", asyn
   await a.set("r", JSON.stringify({ type: "mppx:replay", expires }));
   await a.set("plain", JSON.stringify({ a: 1 }));
   assert.deepEqual(sets, [{ PXAT: expires }, null]);
+});
+
+// What the script in src/mpp-session.js does, on a Map.
+function swap(data, k, there, was, op, value, until) {
+  if (there === "0" ? data.has(k) : data.get(k) !== was) return 0;
+  if (op === "delete") data.delete(k); else data.set(k, value);
+  if (until) data.until = { ...data.until, [k]: Number(until) };
+  return 1;
+}
+
+test("redisAtomic: two processes on one store never both spend the same balance", async () => {
+  const data = new Map([["c", "0"]]);
+  let evals = 0;
+  const client = {
+    async get(k) { const v = data.get(k) ?? null; await new Promise((r) => setTimeout(r, Math.random() * 3)); return v; },
+    async eval(script, { keys: [k], arguments: args }) { evals++; await new Promise((r) => setTimeout(r, Math.random() * 3)); return swap(data, k, ...args); },
+  };
+  const [a, b] = [redisAtomic(client), redisAtomic(client)];
+  // A voucher for 10 calls, 20 requests over both.
+  const spend = (p) => p.update("c", (cur) => (Number(cur) < 10 ? { op: "set", value: String(Number(cur) + 1), result: true } : { op: "noop", result: false }));
+  const paid = await Promise.all(Array.from({ length: 20 }, (_, i) => spend(i % 2 ? a : b)));
+  assert.deepEqual([paid.filter(Boolean).length, data.get("c")], [10, "10"]);
+  assert.ok(evals > 10, "some of them came in between");
+  // Also for a key that isn't there yet, and one that the other just took away.
+  const take = (p) => p.update("one", (cur) => (cur == null ? { op: "set", value: "x", result: true } : { op: "noop", result: false }));
+  assert.equal((await Promise.all([take(a), take(b)])).filter(Boolean).length, 1);
+  const drop = (p) => p.update("one", (cur) => (cur == null ? { op: "noop", result: false } : { op: "delete", result: true }));
+  assert.equal((await Promise.all([drop(a), drop(b)])).filter(Boolean).length, 1);
+  assert.equal(data.has("one"), false);
+  // A replay marker that an update writes expires as well.
+  const expires = Date.now() + 60_000;
+  await a.update("r", () => ({ op: "set", value: JSON.stringify({ type: "mppx:replay", expires }), result: null }));
+  assert.deepEqual(data.until, { r: expires });
+  // Changed by somebody else each time: it gives up, and nothing is written.
+  const busy = redisAtomic({ get: async () => "1", eval: async () => 0 });
+  await assert.rejects(busy.update("c", () => ({ op: "set", value: "2", result: true })), /changed 32 times/);
 });

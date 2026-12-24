@@ -12,6 +12,7 @@
 // store's word. That is for a payment that was made before the request (Tempo, src/mpp-pay.cjs): there this is all there is.
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createRequire } from "node:module";
 import { xdr } from "@stellar/stellar-sdk";
 
 const sha = (s) => crypto.createHash('sha256').update(Buffer.isBuffer(s) ? s : String(s)).digest('hex');
@@ -20,33 +21,79 @@ const sha = (s) => crypto.createHash('sha256').update(Buffer.isBuffer(s) ? s : S
 // or null when it can't be read (the paywall refuses those). Read per network from the part that is signed or on chain,
 // never from what a sender can add or rewrite around it: with another field, another spelling or a rewritten wrapper it
 // is still the same payment. network: the one it settles on, when that is known; else the one the payload names. EVM: the
-// payer and the authorization's nonce; Solana: the message (the fee payer's empty signature slot isn't signed yet);
-// Algorand: the payer's own transaction in the group; Stellar: the nonce in the signed authorization; XRPL: the signed
-// blob; Concordium: the sender and nonce of the signed transaction, or the hash and ticket of one already sent. Anything
-// else: the whole payload. AMBIGUOUS: more than one candidate, where which one counts is the facilitator's choice; no
-// client sends that, and such a payment is refused.
+// payer and the authorization's nonce; Concordium: the sender and nonce of the signed transaction, or the hash and ticket of
+// one already sent; Solana, Stellar, Algorand, XRPL and NEAR: READ. Anything else: the whole payload. AMBIGUOUS: more than one
+// candidate, where which one counts is the facilitator's choice, or a transaction that can't be read here. That is never known
+// by its text instead, as the facilitator may read it all the same: such a payment is refused.
 const AMBIGUOUS = 'ambiguous';
-const bytes = (b64) => { const b = Buffer.from(String(b64), 'base64'); return b.length ? b : null; };
-function solanaMessage(b64) {
-  const b = bytes(b64);
-  if (!b) return null;
-  let n = 0, at = 0;
-  for (let shift = 0; at < 3; shift += 7) { const x = b[at++]; if (x === undefined) return null; n |= (x & 0x7f) << shift; if (!(x & 0x80)) break; }
-  const message = b.subarray(at + 64 * n);
-  return n && message.length ? message : null;
-}
-// The one signed authorization in a Stellar payment: who signs it and its nonce. Clients send exactly one; a second one
-// could be added by anyone, so those are refused. null: not readable (the facilitator refuses it).
-// Version 17 of the library has fields where 16 has functions: get reads both, as presign-guard still has 16.
+const bytes = (b64) => Buffer.from(String(b64), 'base64');
+// Version 17 of the Stellar library has fields where 16 has functions: get reads both, as presign-guard still has 16.
 const get = (from, ...names) => names.reduce((o, name) => (typeof o[name] === 'function' ? o[name]() : o[name]), from);
-function stellarNonce(b64) {
-  try {
-    const auth = get(xdr.TransactionEnvelope.fromXDR(String(b64), 'base64'), 'v1', 'tx', 'operations').flatMap((o) => get(o, 'body', 'invokeHostFunctionOp', 'auth'));
-    if (auth.length > 1) return AMBIGUOUS;
-    const c = get(auth[0], 'credentials', 'value');
+// The other libraries are the ones that the x402 scheme itself reads its transactions with. They are loaded at the first
+// payment on their network: a service without the scheme doesn't have them, and takes no such payment.
+const here = createRequire(import.meta.url);
+const from = (scheme, library) => createRequire(here.resolve(scheme))(library);
+// An XRPL transaction can hold objects in lists in objects, and the time its library takes to read one grows steeply with how
+// deep that goes. So first every field is passed once: a payment is three deep at most (the signers of a sponsor's signature). In
+// a list the library takes anything else for something deeper, and it writes an account that isn't there as a whole one. What
+// is left takes the square of its length.
+const LONGEST_BLOB = 8_000, DEEPEST = 3; // a payment by the scheme's own client has about 600 characters
+function flat(blob) {
+  const { BinaryParser } = createRequire(createRequire(here.resolve('@x402/xrpl')).resolve('xrpl'))('ripple-binary-codec/dist/serdes/binary-parser');
+  const rest = new BinaryParser(blob), open = [];
+  while (!rest.end()) {
+    const field = rest.readField(), kind = field.type.name;
+    if (field.name.endsWith('EndMarker')) { if (open.pop() !== kind) return false; }
+    else if (open.at(-1) === 'STArray' && kind !== 'STObject') return false;
+    else if (kind === 'AccountID' && rest.peek() !== 20) return false;
+    else if (kind !== 'STObject' && kind !== 'STArray') rest.readFieldValue(field);
+    else if (open.push(kind) > DEEPEST) return false;
+  }
+  return true;
+}
+// What the payer signed, per network. The same transaction can be written in more than one way, so what counts is what comes
+// out when it is read. Whatever can't be read as one transaction throws, or gives nothing.
+const READ = {
+  // The message. The fee payer's signature is still open, and anyone can fill that in. Version 1 has its signatures, as many as
+  // its second byte says, after the message; the older ones have their number and the signatures before it.
+  solana({ transaction }) {
+    const b = bytes(transaction);
+    if (b[0] === 0x81) return b[1] ? b.subarray(0, Math.max(0, b.length - 64 * b[1])) : null;
+    let n = 0, at = 0;
+    for (let shift = 0; at < 3; shift += 7) { const x = b[at++]; n |= (x & 0x7f) << shift; if (!(x & 0x80)) break; }
+    return n ? b.subarray(at + 64 * n) : null;
+  },
+  // Who signs the one authorization in it, and its nonce. Clients send exactly one; a second one could be added by anyone. The
+  // envelope around it isn't the payer's; one of the old kind, that no client sends, isn't read.
+  stellar({ transaction }) {
+    const [auth, second] = get(xdr.TransactionEnvelope.fromXDR(String(transaction), 'base64'), 'v1', 'tx', 'operations').flatMap((o) => get(o, 'body', 'invokeHostFunctionOp', 'auth'));
+    if (second) return null;
+    const c = get(auth, 'credentials', 'value');
     const signer = get(c, 'addressCredentials') ?? c;
     return `${get(signer, 'address').toXDR('hex')}:${get(signer, 'nonce')}`;
-  } catch { return null; }
+  },
+  // The id of the payer's own transaction in the group.
+  algorand: ({ paymentGroup, paymentIndex }) => from('@x402/avm', '@algorandfoundation/algokit-utils/transact').decodeSignedTransaction(new Uint8Array(bytes(paymentGroup[paymentIndex]))).txn.txId(),
+  // For these two what was signed, written the standard way.
+  xrpl({ signedTxBlob }) {
+    if (!signedTxBlob || signedTxBlob.length > LONGEST_BLOB || !flat(signedTxBlob)) return null;
+    const { decode, encodeForSigning } = from('@x402/xrpl', 'xrpl');
+    return encodeForSigning(decode(signedTxBlob));
+  },
+  near({ signedDelegateAction }) {
+    const { deserialize, serialize } = from('@x402/near', 'borsh'), { SCHEMA } = from('@x402/near', '@near-js/transactions');
+    return Buffer.from(serialize(SCHEMA.DelegateAction, deserialize(SCHEMA.SignedDelegate, bytes(signedDelegateAction)).delegateAction));
+  },
+};
+const missing = new Set(); // networks whose library isn't there: said once
+function readPart(family, payload) {
+  try {
+    const part = READ[family](payload);
+    if (part?.length) return `tx:${sha(part)}`;
+  } catch (err) {
+    if (/MODULE_NOT_FOUND|ERR_PACKAGE/.test(err.code) && !missing.has(family)) { missing.add(family); console.error(`[payment-lock] refuses every payment on ${family}: ${err.message.split('\n')[0]}`); }
+  }
+  return AMBIGUOUS;
 }
 // Concordium: the transaction as our facilitator reads it, an object or the JSON of one, by sender and nonce.
 function concordiumPart(payload) {
@@ -55,7 +102,7 @@ function concordiumPart(payload) {
   if (payload.submittedTransaction) {
     // Its hash is public. The ticket isn't, and only one fits: so nobody else can keep the payment busy.
     const { hash, ticket } = payload.submittedTransaction;
-    return /^[0-9a-f]{64}$/i.test(hash) ? `tx:${hash.toLowerCase()}:${sha(typeof ticket === 'string' ? ticket : '')}` : AMBIGUOUS;
+    return typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash) ? `tx:${hash.toLowerCase()}:${sha(typeof ticket === 'string' ? ticket : '')}` : AMBIGUOUS;
   }
   try {
     const { sender, nonce } = (typeof forms[0] === 'string' ? JSON.parse(forms[0]) : forms[0]).header;
@@ -64,16 +111,8 @@ function concordiumPart(payload) {
 }
 function signedPart(network, payload) {
   const family = network.split(':')[0];
-  if (family === 'solana' && typeof payload.transaction === 'string') return `tx:${sha(solanaMessage(payload.transaction) ?? bytes(payload.transaction) ?? payload.transaction)}`;
-  if (family === 'stellar' && typeof payload.transaction === 'string') {
-    const nonce = stellarNonce(payload.transaction);
-    return nonce === AMBIGUOUS ? AMBIGUOUS : `tx:${sha(nonce ?? bytes(payload.transaction) ?? payload.transaction)}`;
-  }
-  if (family === 'algorand' && Array.isArray(payload.paymentGroup)) { const own = bytes(payload.paymentGroup[payload.paymentIndex] ?? ''); return own ? `tx:${sha(own)}` : null; }
-  if (family === 'xrpl' && typeof payload.signedTxBlob === 'string') return `tx:${sha(payload.signedTxBlob.trim().toUpperCase())}`;
-  if (family === 'near' && payload.signedDelegateAction) return `tx:${sha(typeof payload.signedDelegateAction === 'string' ? bytes(payload.signedDelegateAction) ?? payload.signedDelegateAction : JSON.stringify(payload.signedDelegateAction))}`;
   if (family === 'ccd') return concordiumPart(payload);
-  return null;
+  return Object.hasOwn(READ, family) ? readPart(family, payload) : null;
 }
 // An address or a nonce with or without 0x: some facilitators read both.
 const with0x = (v, digits) => (new RegExp(`^[0-9a-f]{${digits}}$`, 'i').test(v) ? `0x${v}` : v);
@@ -85,8 +124,8 @@ function keyOf(p, network) {
   if (signed) return `${network}:${signed}`;
   if (payload.authorization && payload.permit2Authorization) return `${network}:${AMBIGUOUS}`;
   const auth = payload.permit2Authorization || payload.authorization;
-  if (auth && auth.nonce) {
-    // As a number: a Permit2 nonce is a decimal string, and facilitators read "07" as 7.
+  if (auth) {
+    // As a number: a Permit2 nonce is a decimal string, and facilitators read "07" as 7. One without a nonce can't be read.
     let nonce;
     try { nonce = BigInt(payload.permit2Authorization ? auth.nonce : with0x(auth.nonce, 64)); } catch { return `${network}:${AMBIGUOUS}`; }
     return `${network}:${with0x(String(auth.from || '').toLowerCase(), 40)}:${payload.permit2Authorization ? 'permit2:' : ''}${nonce}`;

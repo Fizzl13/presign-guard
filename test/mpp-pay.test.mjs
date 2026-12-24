@@ -109,13 +109,13 @@ test("openapi.json gets a tempo session offer when sessions are on", async () =>
 // Tested end to end on testnet with the SDK's own client (25 Oct 2026); here with a stand-in facilitator.
 const XRPL_TO = "r9xmBsRr8Ao7jRgjjxreMiAwGiCK2FGwqw";
 const PAYER = "rUVHd9p3uKPqJGshyfcLtE195MhDmwSwMZ";
-async function serveXrpl({ status = 200 } = {}) {
+async function serveXrpl({ status = 200, settle = () => ({ success: true, transaction: "57CF68FC", payer: PAYER }), noteSent } = {}) {
   const calls = { verify: [], settle: [] };
   const facilitator = {
     async verify(payload, req) { calls.verify.push({ payload, req }); return { isValid: true, payer: PAYER }; },
-    async settle(payload, req) { calls.settle.push({ payload, req }); return { success: true, transaction: "57CF68FC", payer: PAYER }; },
+    async settle(payload, req) { calls.settle.push({ payload, req }); return settle(); },
   };
-  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, xrpl: { recipient: XRPL_TO, facilitator }, log: { warn() {} } });
+  const mpp = createMppPay({ secret: "s", realm: "presign.test", routes: { "POST /v1/check": "$0.005" }, xrpl: { recipient: XRPL_TO, facilitator }, noteSent, log: { warn() {} } });
   const app = express();
   app.use(express.json());
   app.use(mpp.middleware);
@@ -164,6 +164,30 @@ test("xrpl: push mode, a tampered challenge, another signer and a failed answer 
   res = await post(s.base, { authorization: xrplCredential(ch, { type: "transaction", blob: "12" }) });
   assert.equal(res.status, 500);
   assert.equal(s.calls.settle.length, 0);
+});
+
+test("xrpl: a payment that already gave its answer isn't sent, and an ending nobody knows isn't called a failure", async (t) => {
+  const ended = [], noted = [];
+  let refused = "used", reason = null;
+  const s = await serveXrpl({
+    noteSent: (payment, option) => { noted.push([payment.payload.signedTxBlob, option.network]); return { refused, done: (settled) => ended.push(settled) }; },
+    settle: () => (reason ? { success: false, transaction: "57CF68FC", errorReason: reason } : { success: true, transaction: "57CF68FC", payer: PAYER }),
+  });
+  t.after(s.close);
+  const send = async () => { const res = await post(s.base, { authorization: xrplCredential(challengeOf(await post(s.base)), { type: "transaction", blob: "12" }) }); return [res.status, (await res.json()).detail]; };
+  const [status, detail] = await send();
+  assert.equal(status, 402);
+  assert.match(detail, /already went through for another request/);
+  refused = "in_use";
+  assert.match((await send())[1], /already being used/);
+  assert.deepEqual([s.calls.settle.length, ended, noted], [0, [], [["12", "xrpl:0"], ["12", "xrpl:0"]]]);
+  refused = null;
+  assert.equal((await send())[0], 200);
+  for (const [why, says] of [["transaction_failed: tecPATH_DRY", /Settlement failed/], ["transaction_failed: Connection closed", /did not confirm this payment/], ["transaction_failed: tesSUCCESS", /did not confirm this payment/], ["duplicate_settlement", /Settlement failed/]]) {
+    reason = why;
+    assert.match((await send())[1], says, why);
+  }
+  assert.deepEqual(ended, [true, false, false, false, false]);
 });
 
 test("openapi.json gets an xrpl offer priced in RLUSD when the xrpl method is on", async () => {
@@ -273,6 +297,28 @@ test("one Tempo transaction pays one answer, over all processes on one store and
   t.after(restarted.close);
   for (const s of [a, b, restarted]) assert.match((await tempoSend(s, c)).detail, /already paid/);
   assert.equal(a.calls.handler + b.calls.handler + restarted.calls.handler, 1);
+  // Used for as long as its challenge can be sent.
+  const used = [...store.kept.values()].filter((e) => String(e.body).startsWith("used "));
+  assert.equal(used.length, 1);
+  assert.ok(used[0].until > Date.parse(c.expires));
+});
+
+test("a Tempo hash is public: with another challenge it gets no answer, and does not keep the buyer waiting", async (t) => {
+  const receipts = new Map(), s = await serveTempo({ receipts });
+  t.after(s.close);
+  const { c: mine } = challengeOf(await post(s.base)), { c: other } = challengeOf(await post(s.base));
+  receipts.set(HASH, paidBy(mine));
+  // Someone else's request is still being looked up while the buyer's comes in.
+  const { get } = receipts;
+  let go, asked = 0;
+  const wait = new Promise((resolve) => { go = resolve; });
+  receipts.get = function (hash) { return asked++ ? get.call(this, hash) : wait.then(() => get.call(this, hash)); };
+  const theirs = tempoSend(s, other);
+  while (!asked) await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await tempoSend(s, mine)).status, 200);
+  go();
+  assert.match((await theirs).detail, /with the MPP memo for this challenge/);
+  assert.equal(s.calls.handler, 1);
 });
 
 test("the store is away: tempo is not offered, and a payment that was made waits for it", async (t) => {
@@ -281,6 +327,9 @@ test("the store is away: tempo is not offered, and a payment that was made waits
   assert.match((await tempoSend(a, c)).detail, /could not be checked right now/);
   assert.equal(a.calls.handler, 0);
   assert.doesNotMatch((await post(a.base)).headers.get("www-authenticate") || "", /method="tempo"/);
+  // Nothing else to offer here: then no header at all, not an empty one.
+  const no = await fetch(`${a.base}/v1/check`, { method: "POST", headers: { authorization: `Payment ${Buffer.from(JSON.stringify({ challenge: c, payload: {} })).toString("base64url")}` } });
+  assert.deepEqual([no.status, no.headers.get("www-authenticate")], [402, null]);
   Object.assign(store, { away: false, ready: true });
   assert.equal((await tempoSend(a, c)).status, 200);
   assert.match((await tempoSend(b, c)).detail, /already paid/);

@@ -135,7 +135,7 @@ async function sign(w, route, buyer, id) {
 }
 const CHECK = { path: "/v1/check", body: { type: "approval", chainId: 8453, token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", spender: "0x2222222222222222222222222222222222222222", amount: "1000000" } };
 
-test("the server stops while a payment settles, and it landed: the next one gives the answer made for it, and sends nothing", async (t) => {
+test("the server stops while a payment settles, and it landed: the next one gives the answer made for it, and sends nothing", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const buyer = privateKeyToAccount(generatePrivateKey());
   const payment = await sign(w, CHECK, buyer, "pay_0123456789abcdef");
@@ -175,7 +175,7 @@ async function signBoth(w, buyer) {
   };
 }
 
-test("the authorization was spent on something else: the id is free once that is a minute old, and the answers say where that was read", async (t) => {
+test("the authorization was spent on something else: the id is free once that is a minute old, and the answers say where that was read", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const buyer = privateKeyToAccount(generatePrivateKey());
   w.mode = "lost";
@@ -197,7 +197,7 @@ test("the authorization was spent on something else: the id is free once that is
   assert.equal(w.settles, 2);
 });
 
-test("one payment over x402 and over MPP: its answer over MPP is the only one", async (t) => {
+test("one payment over x402 and over MPP: its answer over MPP is the only one", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "lost";
@@ -209,7 +209,7 @@ test("one payment over x402 and over MPP: its answer over MPP is the only one", 
   assert.equal((await again.json()).code, "payment_landed");
 });
 
-test("the other way round: its answer over x402 came first, on the chain's word, so it is not sent over MPP any more", async (t) => {
+test("the other way round: its answer over x402 came first, on the chain's word, so it is not sent over MPP any more", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "lost";
@@ -222,7 +222,7 @@ test("the other way round: its answer over x402 came first, on the chain's word,
   assert.equal(w.settles, 1);
 });
 
-test("one payment over MPP while it is being settled over x402, at another process on the same store: one of the two is refused", async (t) => {
+test("one payment over MPP while it is being settled over x402, at another process on the same store: one of the two is refused", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "silent"; // the settlement is under way until the test answers it
@@ -244,7 +244,7 @@ test("one payment over MPP while it is being settled over x402, at another proce
   assert.equal(w.settles, 1);
 });
 
-test("Redis is away: within one process a payment is still sent once, over x402 and MPP together", async (t) => {
+test("Redis is away: within one process a payment is still sent once, over x402 and MPP together", { timeout: 60_000 }, async (t) => {
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   delete payment.extensions; // without an id, which would wait for Redis

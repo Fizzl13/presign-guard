@@ -9,7 +9,7 @@
 // Channel state lives in Redis (CREDITS_REDIS_URL), so vouchers survive restarts and can still be settled.
 // Settlement: mppx settles after $0.50 of new spend or 10 minutes, and a sweep here settles any channel with
 // unsettled spend every 10 minutes, so an agent that goes quiet and force-closes (a 15-minute grace period)
-// can't walk away with what it already spent. Single instance: updates are serialized in this process.
+// can't walk away with what it already spent.
 // The challenge suggests a $1 deposit, so mppx clients open a channel that covers many calls (they cap it themselves).
 import { Mppx, Store, tempo } from "mppx/server";
 import { createClient, http } from "viem";
@@ -21,16 +21,31 @@ import mppPay from "./mpp-pay.cjs";
 const { TEMPO_CHAINS } = mppPay;
 const SWEEP_MS = 10 * 60 * 1000;
 
-// A Redis adapter with an atomic update for mppx's Store.redis. Updates to one key run one after another in this
-// process (presign-guard runs as a single instance), which is what mppx needs for spent/voucher/close state.
+// Writes a key only while it still holds what was read. ARGV: "1" and that value ("0" and "" when there was none), "set" or
+// "delete", the new value, and when it expires ("" for never).
+const SWAP = `local was = redis.call('GET', KEYS[1])
+if ARGV[1] == '0' then if was then return 0 end elseif was ~= ARGV[2] then return 0 end
+if ARGV[3] == 'delete' then redis.call('DEL', KEYS[1])
+elseif ARGV[5] ~= '' then redis.call('SET', KEYS[1], ARGV[4], 'PXAT', ARGV[5])
+else redis.call('SET', KEYS[1], ARGV[4]) end
+return 1`;
+const TRIES = 32; // as mppx's own stores
+
+// A Redis adapter with an atomic update for mppx's Store.redis, which is what it needs for spent/voucher/close state. In this
+// process updates to one key run one after another. Another process (two run for a moment at each deploy) can come in between:
+// then nothing is written, and the update starts again with what is there now.
 export function redisAtomic(client) {
   const chains = new Map();
   const update = (key, fn) => {
     const run = (chains.get(key) ?? Promise.resolve()).then(async () => {
-      const change = fn(await client.get(key));
-      if (change.op === "set") await put(key, change.value);
-      else if (change.op === "delete") await client.del(key);
-      return change.result;
+      for (let i = 0; i < TRIES; i++) {
+        const was = await client.get(key);
+        const { op, value = "", result } = fn(was);
+        if (op !== "set" && op !== "delete") return result;
+        const until = op === "set" ? expiryOf(value) : null;
+        if (Number(await client.eval(SWAP, { keys: [key], arguments: [was == null ? "0" : "1", was ?? "", op, value, until ? String(until) : ""] }))) return result;
+      }
+      throw new Error(`${key} changed ${TRIES} times meanwhile`);
     });
     const tail = run.catch(() => {});
     chains.set(key, tail);
@@ -38,11 +53,11 @@ export function redisAtomic(client) {
     return run;
   };
   // mppx's replay markers ({type: "mppx:replay", expires}) get a Redis expiry so they don't pile up forever.
-  const put = (key, value) => {
-    let expires = null;
-    try { const v = JSON.parse(value); if (v?.type === "mppx:replay") expires = Number(v.expires); } catch {}
-    return expires ? client.set(key, value, { PXAT: Math.max(expires, Date.now() + 1000) }) : client.set(key, value);
+  const expiryOf = (value) => {
+    try { const v = JSON.parse(value); if (v?.type === "mppx:replay" && Number(v.expires)) return Math.max(Number(v.expires), Date.now() + 1000); } catch {}
+    return null;
   };
+  const put = (key, value) => { const until = expiryOf(value); return until ? client.set(key, value, { PXAT: until }) : client.set(key, value); };
   return { get: (k) => client.get(k), set: put, del: (k) => client.del(k), update };
 }
 

@@ -120,6 +120,8 @@ const quote = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"
 
 class PaymentError extends Error {}
 const UNCONFIRMED = 'The facilitator did not confirm this payment. Look it up on chain before you pay again.'; // it may be on its way
+// Nobody knows how it ended: not in a block yet, or (XRPL) no word from the ledger, whose own no is a tec, tef or tem code.
+const unknownEnd = (reason) => /pending/i.test(reason) || /^transaction_failed: (?!te[cfm])/.test(reason);
 
 // facilitator: { verify(paymentPayload, requirements), settle(paymentPayload, requirements) } (x402 v2),
 // for the evm method. tempo: { recipient, chainId = 4217, currency, rpc, getReceipt(hash), sendRaw(raw),
@@ -470,7 +472,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
         }).then((s) => {
           done();
           if (s?.refused) return refuse(req, res, route, s.refused === 'in_use' ? 'This authorization is already being used.' : 'This payment already went through for another request. It was not sent again.');
-          if (s && !s.success && /pending/i.test(s.errorReason)) return refuse(req, res, route, UNCONFIRMED);
+          if (s && !s.success && unknownEnd(s.errorReason)) return refuse(req, res, route, UNCONFIRMED);
           if (!s || !s.success) return refuse(req, res, route, `Settlement failed: ${(s && (s.errorMessage || s.errorReason)) || 'unknown'}.`);
           const timestamp = new Date(now()).toISOString();
           res.set('Payment-Receipt', b64u(JSON.stringify({ method: paid.method, reference: s.transaction, status: 'success', timestamp })));
