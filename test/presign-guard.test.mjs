@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import express from "express";
 import { createCheckRouter, setPayeeNameReader } from "../src/presign-guard.js";
 import { serializeTransaction } from "viem";
+import { encode as encodeXrpl } from "ripple-binary-codec";
 import { generateKeyPairSync, sign as edSign } from "node:crypto";
 import { jcs, mandateDigest, eip3009Binding } from "../src/mandate.js";
 import { resetDomainAge } from "../src/domain-age.js";
@@ -1799,6 +1800,25 @@ test("OWS: what isn't checked is denied with a reason (an error status, so nothi
   assert.match(allowed.body.reason, /didn't check this \(allow_unchecked\)/);
   const broken = await check(owsContext("0102"));
   assert.deepEqual([broken.status, broken.body.allow], [400, false]);
+});
+
+test("OWS: an XRPL transaction that is too long or too full to read is denied, also with allow_unchecked", async () => {
+  const ME = "rUVHd9p3uKPqJGshyfcLtE195MhDmwSwMZ", OTHER_XRPL = "r9xmBsRr8Ao7jRgjjxreMiAwGiCK2FGwqw";
+  const inner = (tx, Sequence) => ({ RawTransaction: { Account: ME, Fee: "0", Flags: 0x40000000, Sequence, SigningPubKey: "", ...tx } });
+  const key = inner({ TransactionType: "SetRegularKey", RegularKey: OTHER_XRPL }, 2);
+  const batch = (...others) => encodeXrpl({ TransactionType: "Batch", Account: ME, Fee: "60", Flags: 0x00010000, Sequence: 1, SigningPubKey: "", RawTransactions: [key, ...others] });
+  const cancel = (n) => inner({ TransactionType: "NFTokenCancelOffer", NFTokenOffers: Array.from({ length: n }, (_, i) => (i + 1).toString(16).toUpperCase().padStart(64, "A")) }, 3);
+  const memos = (n) => inner({ TransactionType: "AccountSet", Memos: Array.from({ length: n }, () => ({ Memo: { MemoData: "AB" } })) }, 3);
+  const ask = (raw_hex) => check({ chain_id: "xrpl:mainnet", wallet_id: "w", timestamp: "2026-12-24T00:00:00Z", request_type: "sign_transaction", transaction: { raw_hex }, policy_config: { allow_unchecked: true, allow_orange: true } });
+  const read = await ask(batch(cancel(1)));
+  assert.deepEqual([read.status, read.body.verdict, read.body.allow], [200, "red", false]);
+  for (const [raw, why] of [[batch(cancel(260)), /longer than the 8000 bytes/], [batch(memos(200)), /has more in it/]]) {
+    const { status, body } = await ask(raw);
+    assert.deepEqual([status, body.allow], [400, false], body.reason);
+    assert.match(body.reason, why);
+  }
+  // What isn't an XRPL transaction at all is still up to the policy.
+  assert.equal((await ask("0102")).body.allow, true);
 });
 
 test("Avalanche C-Chain (43114) is a supported EVM chain for /v1/check, checked without simulation", async () => {

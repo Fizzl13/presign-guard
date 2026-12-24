@@ -141,7 +141,7 @@ Tested with OWS 1.4.3: a USDC transfer is signed, an unlimited approval is refus
 | :-- | :-- | :-- |
 | EVM (`eip155:*`, the chains above) | The unsigned envelope, legacy or typed; an EIP-7702 transaction is judged by its delegation | `sign_typed_data` (permits, Permit2, x402 authorizations), `sign_message`, `sign_hash` |
 | Solana (`solana:5eykt…`) | The wire transaction | `sign_message`, judged as a message (below) |
-| XRP Ledger (`xrpl:mainnet`, `xrpl:testnet`) | The binary-encoded transaction, 8,000 bytes at most, decoded and judged like `type: "xrpl"` | `sign_message`, judged as a message (below) |
+| XRP Ledger (`xrpl:mainnet`, `xrpl:testnet`) | The binary-encoded transaction, decoded and judged like `type: "xrpl"`; at most 8,000 bytes, 500 fields and 5 levels of lists and objects, and a longer one is always denied, also with `allow_unchecked` | `sign_message`, judged as a message (below) |
 
 - `green` allows; `red` denies; `orange` (a person should look) denies, unless the policy's `config` sets `"allow_orange": true`.
 - A message on Solana or the XRP Ledger (a dApp sign-in, say) is judged like `personal_sign`: readable text is green, binary data orange (`UNREADABLE_MESSAGE`). Bytes that decode as a whole transaction of that chain are red, `MESSAGE_IS_TRANSACTION`: signing them signs that transaction, a drainer's way around a wallet that shows transactions. (OWS 1.4.3 signs no XRPL messages yet; the check is ready for when it does.)

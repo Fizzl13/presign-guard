@@ -3,10 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import express from "express";
 import { generatePrivateKey } from "viem/accounts";
 import { createMppSession, credentialIntent, redisAtomic, sessionStore } from "../src/mpp-session.js";
+import { freePort } from "./fixtures/free-port.mjs";
 
 const require = createRequire(import.meta.url);
 const { createMppPay } = require("../src/mpp-pay.cjs");
@@ -199,4 +201,33 @@ test("redisAtomic: two processes on one store never both spend the same balance"
   // Changed by somebody else each time: it gives up, and nothing is written.
   const busy = redisAtomic({ get: async () => "1", eval: async () => 0 });
   await assert.rejects(busy.update("c", () => ({ op: "set", value: "2", result: true })), /changed 32 times/);
+});
+
+test("redisAtomic: the same with the script itself, on a real Redis", { skip: spawnSync("redis-server", ["--version"]).status !== 0 && "redis-server not installed", timeout: 20_000 }, async (t) => {
+  const port = await freePort();
+  const proc = spawn("redis-server", ["--port", String(port), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
+  t.after(() => proc.kill());
+  const { createClient } = require("redis");
+  const clients = await Promise.all([0, 1].map(async () => {
+    const c = createClient({ url: `redis://127.0.0.1:${port}` });
+    c.on("error", () => {}); // until it is up
+    await c.connect();
+    t.after(() => c.close());
+    return c;
+  }));
+  const stores = clients.map(redisAtomic), [c] = clients;
+  const each = (n, fn) => Promise.all(Array.from({ length: n }, (_, i) => fn(stores[i % 2], i)));
+  for (let round = 0; round < 10; round++) {
+    // A key that isn't there yet, a balance for 10 of 20 requests, and a key that is taken away.
+    const made = await each(4, (s) => s.update("new", (was) => (was == null ? { op: "set", value: "0", result: true } : { op: "noop", result: false })));
+    const paid = await each(20, (s) => s.update("new", (was) => (Number(was) < 10 ? { op: "set", value: String(Number(was) + 1), result: true } : { op: "noop", result: false })));
+    const left = await c.get("new");
+    const gone = await each(4, (s) => s.update("new", (was) => (was == null ? { op: "noop", result: false } : { op: "delete", result: true })));
+    assert.deepEqual([made, paid, gone].map((x) => x.filter(Boolean).length), [1, 10, 1]);
+    assert.deepEqual([left, await c.get("new")], ["10", null]);
+  }
+  const expires = Date.now() + 60_000;
+  await stores[0].update("r", () => ({ op: "set", value: JSON.stringify({ type: "mppx:replay", expires }), result: null }));
+  await stores[0].update("plain", () => ({ op: "set", value: "1", result: null }));
+  assert.deepEqual([await c.pExpireTime("r"), await c.pExpireTime("plain")], [expires, -1]);
 });

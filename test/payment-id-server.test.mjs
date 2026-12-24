@@ -240,7 +240,11 @@ test("one payment over MPP while it is being settled over x402, at another proce
   answer({ success: true, transaction: TX, network: BASE, payer: payment.payload.authorization.from });
   assert.equal((await first).status, 200);
   assert.notEqual(w.base, base);
-  assert.match((await (await overMpp()).json()).detail, /already went through for another request/);
+  // The first process writes "used" just after its answer left; until then this one says that it is being used.
+  const said = async () => (await (await overMpp()).json()).detail;
+  let detail;
+  for (let i = 0; i < 100 && /already being used/.test(detail = await said()); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.match(detail, /already went through for another request/);
   assert.equal(w.settles, 1);
 });
 

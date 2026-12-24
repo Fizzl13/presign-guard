@@ -96,11 +96,11 @@ test("owsToCheck: an XRPL transaction is read as deep as one goes; what would ta
   // Its type and account, at the top: with one of them, or with both somewhere inside, it isn't a transaction.
   const { TransactionType, Account } = XRPL_TX;
   for (const part of [{ TransactionType }, { Account }, { RawTransactions: [{ RawTransaction: XRPL_TX }] }]) assert.equal(ask("sign_message", encodeXrpl(part)).disguisedTransaction, undefined, JSON.stringify(part));
-  for (const raw of ["EA".repeat(100), "F9EA".repeat(50), `F9${"F3F1".repeat(50)}`, `F9${"2400000001".repeat(20)}`, "F1".repeat(100), "8100".repeat(50), encodeXrpl({ ...XRPL_TX, RawTransactions: [{ RawTransaction: { Memos: [{ Memo: { Memos: [{ Memo: {} }] } }] } }] }), `F9${"EAE1".repeat(501)}`]) {
+  for (const raw of ["EA".repeat(100), "F9EA".repeat(50), `F9${"F3F1".repeat(50)}`, `F9${"2400000001".repeat(20)}F1`, `${encodeXrpl(XRPL_TX)}F9`, "F1".repeat(100), "8100".repeat(50), encodeXrpl({ ...XRPL_TX, RawTransactions: [{ RawTransaction: { Memos: [{ Memo: { Memos: [{ Memo: {} }] } }] } }] }), `F9${"EAE1".repeat(501)}`]) {
     for (const type of ["sign_transaction", "sign_message"]) {
       read.resetCalls();
       if (type === "sign_message") assert.equal(ask(type, raw).disguisedTransaction, raw.startsWith("12") ? "xrpl" : undefined); // too deep, but a transaction
-      else assert.throws(() => ask(type, raw), /not a binary-encoded XRPL transaction|more in it than presign-guard reads/);
+      else assert.throws(() => ask(type, raw), { denied: true, message: /has more in it, or is put together in another way, than presign-guard reads/ });
       assert.ok(read.callCount() > 0 && read.callCount() <= raw.length / 2, `${type} ${raw.slice(0, 12)}: ${read.callCount()}`); // each field, of a byte at least, once
     }
   }
