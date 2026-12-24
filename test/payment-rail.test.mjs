@@ -107,9 +107,30 @@ test("cancelled after it had expired: found too, and free once that is a minute 
 });
 
 test("check: where it was read, in the chain's own time", async () => {
-  const at = { network: NET, block: 5_000_000, margin_seconds: 60 };
-  assert.deepEqual((await node({ age: 361 }).ask()).check, { branch: "expired", verdict: "free", ...at, block_time: SENT + 361, observed_seconds: 61 });
-  assert.deepEqual((await node({ age: 60, used: true, tx: paidTx }).ask()).check, { branch: "this_payment", verdict: "paid_provisional", ...at, block_time: SENT + 60, observed_seconds: 50 });
+  const at = { network: NET, block: 5_000_000, margin_rule: "more_than", margin_seconds: 60 };
+  assert.deepEqual((await node({ age: 361 }).ask()).check, { branch: "expired", verdict: "free", ...at, block_time: SENT + 361, valid_before: SENT + 300, observed_seconds: 61 });
+  assert.deepEqual((await node({ age: 299 }).ask()).check, { branch: "unused", verdict: "held", ...at, block_time: SENT + 299, valid_before: SENT + 300, observed_seconds: 0 });
+  // The block of the event, a block every 2 s: 10 s after the payment was sent.
+  const event10 = { ...at, block_time: SENT + 60, event_block: 5_000_000 - 25, event_block_time: SENT + 10, observed_seconds: 50 };
+  assert.deepEqual((await node({ age: 60, used: true, tx: paidTx }).ask()).check, { branch: "this_payment", verdict: "paid_provisional", ...event10 });
+  assert.deepEqual((await node({ age: 60, used: true, tx: [event(CANCELED)] }).ask()).check, { branch: "cancelled", verdict: "pending_finality", ...event10 });
+  assert.deepEqual((await node({ age: 60, used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask()).check, { branch: "other_transfer", verdict: "pending_finality", ...event10 });
+  // "For ever" has more digits than a number in a structured header may have.
+  for (const [validBefore, there] of [[999_999_999_999_999, true], [1e15, false], [Number(2n ** 256n - 1n), false]]) assert.equal("valid_before" in (await node({ age: 60 }).ask({ ...terms, validBefore })).check, there);
+});
+
+test("check: whoever does the subtraction again gets observed_seconds, and the rule gives the verdict", async () => {
+  const seen = new Set();
+  for (const how of [{}, { used: true, tx: paidTx }, { used: true, tx: [event(CANCELED)] }, { used: true, tx: [event(USED), transfer(OTHER, 10000)] }]) for (const age of [10, 40, 69, 70, 71, 72, 200, 299, 300, 301, 359, 360, 361, 400]) {
+    const { check: c } = await node({ ...how, age }).ask();
+    const from = c.valid_before ?? c.event_block_time;
+    assert.equal(c.observed_seconds, Math.max(c.block_time - from, 0));
+    assert.equal(c.margin_rule, "more_than");
+    const over = c.block_time - from > c.margin_seconds;
+    assert.equal(c.verdict, c.branch === "this_payment" ? (over ? "paid" : "paid_provisional") : over ? "free" : c.branch === "unused" ? "held" : "pending_finality");
+    seen.add(c.verdict);
+  }
+  assert.equal(seen.size, 5);
 });
 
 test("unknown: whatever leaves doubt", async () => {
@@ -137,11 +158,26 @@ test("unknown: whatever leaves doubt", async () => {
   assert.deepEqual(said(await behind.ask()), { state: "never", is: "expired free 61" }, "and so when one stands still");
 });
 
+test("a node whose transaction hash isn't one is not believed", async () => {
+  for (const hash of [undefined, "", "0x12", `${TX}\r\nx-more: 1`, `${TX}", verdict=paid`]) {
+    const answers = async (_url, { body }) => {
+      const { method, params } = JSON.parse(body);
+      const result = method === "eth_getBlockByNumber" ? { number: params[0] === "latest" ? hex(5_000_000) : params[0], timestamp: hex(SENT + 100 - (params[0] === "latest" ? 0 : (5_000_000 - Number(params[0])) * 2)) }
+        : method === "eth_call" ? word("0x1")
+          : method === "eth_getLogs" ? [{ ...event(USED), logIndex: "0x28", transactionHash: hash, blockNumber: hex(5_000_000 - 45) }]
+            : { status: "0x1", logs: [{ ...event(USED), logIndex: "0x28" }, { ...transfer(SELLER, 10000), logIndex: "0x29" }] };
+      return new Response(JSON.stringify({ result }));
+    };
+    const rail = createRail({ rpcs: { [NET]: ["https://one.test"] }, log: { warn() {} }, now: () => (SENT + 100) * 1000, fetchImpl: answers });
+    assert.deepEqual(await rail.outcome(terms, SENT * 1000), { state: "unknown" }, String(hash));
+  }
+});
+
 test("at most so many look-ups a minute", async () => {
   let clock = (SENT + 999) * 1000;
   const rail = createRail({ maxPerMinute: 2, now: () => clock, rpcs: { [NET]: ["https://one.test"] }, log: { warn() {} }, fetchImpl: async (_u, { body }) => new Response(JSON.stringify({ result: JSON.parse(body).method === "eth_call" ? word("0x0") : { number: "0x64", timestamp: hex(SENT + 999) } })) });
-  const ask = async () => (await rail.outcome(terms, SENT * 1000)).state;
-  assert.deepEqual([await ask(), await ask(), await ask()], ["never", "never", "unknown"]);
+  const ask = async () => { const { state, skipped } = await rail.outcome(terms, SENT * 1000); return skipped ? `${state}, nobody was asked` : state; };
+  assert.deepEqual([await ask(), await ask(), await ask()], ["never", "never", "unknown, nobody was asked"]);
   clock += 60_000;
   assert.equal(await ask(), "never");
 });
@@ -154,7 +190,7 @@ test("one payer gets a part of that, and a look-up ends in time", async () => {
   clock += 60_000;
   hang = true;
   const from = Date.now();
-  assert.equal(await ask(BUYER), "unknown");
+  assert.deepEqual(await rail.outcome(terms, SENT * 1000), { state: "unknown", skipped: true }, "cut short, so a next look may say more");
   assert.ok(Date.now() - from < 2000);
 });
 

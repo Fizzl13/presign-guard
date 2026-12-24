@@ -36,9 +36,21 @@
 //            What was read, and where, goes along with every answer it decided: CHECK_HEADER, and `check` in a refusal.
 //   paid     settled: the id stays with that purchase, also when its answer is no longer kept
 //   refunded a CCD transfer that was sent back: the same request may go again
-// All of it ends after a week (holdMs); answers are kept for a day (ttlMs). For a payment that nobody could read by then, that
-// week is this service's own limit, not proof that it failed: the refusal says until when (held_until), and after it the id
-// is forgotten.
+// All of it ends after a week (holdMs); answers are kept for a day (ttlMs). For a payment whose end nobody knew by then, that
+// week is this service's own limit, not proof that it failed: the refusal says until when (held_until). After it the id is
+// free, and for another week (rememberMs) a purchase with it says why: expired_unknown. That is what this service had found
+// out by the end of the hold, not what the chain shows: nobody asked again in that week, or nobody could say. The chain isn't
+// asked any more then. When the end was found out in time, there is no second week. Then the id is forgotten.
+//
+// An answer on the chain's word is given at once, also while the chain can still take that payment back (paid_provisional).
+// Once it can't, the chain is asked again, also when nobody comes by. What it says then goes along with that answer from there on, in
+// a header of its own (RECHECK_HEADER) next to the first one, which stays as it was:
+//   pending              not looked at again yet, or neither of the next two shown yet; never after decide-by
+//   paid_confirmed       the payment is there, for longer than the margin
+//   settlement_vanished  it isn't, and it can't land any more
+//   unresolved           after decide-by neither was shown, by a look that was carried out to its end
+// The first process that knows writes it down, and it stays that. Only the record comes of it: the buyer keeps the answer
+// and isn't charged.
 // A request that failed before its payment was sent frees the id. If a next request brings another payment, the chain is
 // asked about the first one all the same.
 //
@@ -64,7 +76,8 @@ const paymentIdentifierExtension = { [PAYMENT_IDENTIFIER]: declarePaymentIdentif
 // How the chain was read, on every answer that depended on it: a structured field, `branch=expired, verdict=free, …`. On a
 // purchase it says on what the id was freed.
 const CHECK_HEADER = "x-payment-id-check";
-const checkField = (check) => Object.entries(check).map(([k, v]) => `${k.replace(/_/g, "-")}=${v}`).join(", ");
+const RECHECK_HEADER = "x-payment-id-recheck";
+const checkField = (check) => Object.entries(check).map(([k, v]) => `${k.replace(/_/g, "-")}=${/^\d/.test(v) && typeof v === "string" ? `"${v}"` : v}`).join(", ");
 const KEPT_HEADERS = ["content-type", "payment-response", "cache-control", CHECK_HEADER];
 // What a retry hears that waited for a request that failed: that same answer.
 const FAILED_HEADERS = [...KEPT_HEADERS, "payment-required", "retry-after"];
@@ -123,6 +136,7 @@ const NOT_SENT = {
 };
 const UNKNOWN_END = { state: "unknown" };
 const UNREAD = { state: "unread" }; // the store didn't say what the id was used for
+const holdEnds = (use) => use.held ?? use.until; // when an id whose payment has an unknown end is let go
 // What a promise gives, or `late` when that takes longer than ms.
 const soon = (promise, ms, late) => {
   let timer;
@@ -135,9 +149,10 @@ const soon = (promise, ms, late) => {
 // A store that doesn't answer doesn't stop a purchase: this process's own memory then decides alone. Except that a request
 // with an id this process doesn't know hears "in a few seconds", until the store has been away for awayMs: another process may
 // have sold it already.
+// rememberMs: how long after holdMs an id whose payment had an unknown end is still known.
 // lock: src/payment-lock.js, so that a payment is sent once at a time and pays one answer, whatever ids or requests it comes with.
-function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs = [6_000, 30_000, 120_000], max = 20_000, stuckMs = 15 * 60_000, settleMs = 120_000, lookMs = 3000, store = null, service = "", rail = null, now = () => Date.now(), log = console, lock = createPaymentLock({ store, stuckMs, storeMs: settleMs, keepMs: holdMs, waitMs: lookMs, againMs: shareAgainMs, now, log }) } = {}) {
-  const used = new Map(); // buyer → { run, request, state: "sent" | "paid" | "refunded", payment: its fingerprint, terms: what the rail needs, ended: its request is over, at, until }; read later, not written down: looked, over, check
+function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs = [6_000, 30_000, 120_000], max = 20_000, stuckMs = 15 * 60_000, settleMs = 120_000, lookMs = 3000, store = null, service = "", rail = null, now = () => Date.now(), log = console, lock = createPaymentLock({ store, stuckMs, storeMs: settleMs, keepMs: holdMs, waitMs: lookMs, againMs: shareAgainMs, now, log }) } = {}) {
+  const used = new Map(); // buyer → { run, request, state: "sent" | "paid" | "refunded", payment: its fingerprint, terms: what the rail needs, ended: its request is over, at, held: until when the id is, until }; not written down: looked, over, check, noted
   const running = new Map(); // buyer → the request running now, see start()
   const unsent = new Map(); // buyer → the payment of a request that failed before it was sent: { payment, terms, at, until }
   const auths = new Map(); // authorization → { holder, answered, until }: the run it was sent for, or SHARED; answered on the chain's word
@@ -158,6 +173,9 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
   // The same use of an id: read again from the store it is another object.
   const same = (a, b) => a.state === b.state && a.run === b.run && a.at === b.at;
   const live = (map, key) => { const e = map.get(key); return e && e.until > now() ? e : null; };
+  // For a payment whose end isn't known. Written over when it is.
+  const heldFor = () => ({ held: now() + holdMs, until: now() + holdMs + rememberMs });
+  const letGo = (use) => use.state === "sent" && now() >= holdEnds(use);
   const warn = (what) => (err) => { log.warn?.(`[retry] ${what}: ${err.message}`); return null; };
   function put(map, key, entry, limit = max) {
     map.delete(key);
@@ -166,7 +184,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
   }
   setInterval(() => { const t = now(); for (const map of [used, running, unsent, auths]) for (const [key, e] of map) if (e.until <= t) map.delete(key); }, SWEEP_MS).unref();
 
-  const packed = ({ until, looked, over, check, ...entry }) => ({ status: 0, headers: {}, body: Buffer.from(JSON.stringify(entry)), until });
+  const packed = ({ until, looked, over, check, noted, ...entry }) => ({ status: 0, headers: {}, body: Buffer.from(JSON.stringify(entry)), until });
   const unpacked = (found) => ({ ...JSON.parse(found.body.toString("utf8")), until: found.until });
 
   // Writes down in the store what this run used the id for, as this process knows it by then. When the store can't be written to
@@ -180,19 +198,31 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
     });
   }
   // Writes down in the store that the id is this run's; false when another run was first. One run may come after a use that is
-  // over: the first that says so.
+  // over: the first that says so. after: the one that this run was told is over. A hold that ended needs no telling: the store
+  // may have been away when this run looked.
   async function first(buyer, entry, after) {
     const name = nameOf(buyer);
     const found = await store.claim(name, packed(entry));
     if (!found) return true;
     const there = unpacked(found);
-    if (!after || !same(there, after)) { put(used, buyer, there); return false; }
+    if (!(after && same(there, after)) && !letGo(there)) { put(used, buyer, there); return false; }
     // Once more when that fails: it may have been written all the same, and then it finds its own word.
-    const next = () => store.claim(`${name} after ${after.run} ${after.at}`, word(entry.run, now() + stuckMs));
+    const next = () => store.claim(`${name} after ${there.run} ${there.at}`, word(entry.run, now() + stuckMs));
     const was = await next().catch(next);
     if (was && was.body.toString("utf8") !== entry.run) return false;
-    put(used, buyer, entry);
-    await store.put(name, packed(entry), { kind: "small" }).catch((err) => { warn("id not stored")(err); save(buyer, entry.run); });
+    // Only over the use that was found: it may have run out just now, and then another run finds the name free.
+    const over = () => store.replace(name, (is) => same(unpacked(is), there), packed(entry));
+    try {
+      for (let tries = 1; !(await over()); tries++) {
+        const other = await store.claim(name, packed(entry));
+        if (!other) break;
+        // Still that use: only its end was written down meanwhile (endKnown).
+        if (tries < 3 && same(unpacked(other), there)) continue;
+        put(used, buyer, unpacked(other));
+        return false;
+      }
+      put(used, buyer, entry);
+    } catch (err) { warn("id not stored")(err); put(used, buyer, entry); save(buyer, entry.run); }
     return true;
   }
   // An authorization is about to be sent: writes down for which run, or that it is shared when it was sent for something else
@@ -296,21 +326,25 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
     // when nobody can say.
     async before(buyer) {
       const mine = live(used, buyer);
+      // Free by now, so another process may have used it again.
+      const over = mine && (mine.over || letGo(mine));
       // Sent by another process, that may have written since how it ended.
-      const waiting = mine?.state === "sent" && !mine.terms && !mine.ended;
-      if ((mine && !mine.over && !waiting) || !store) return mine;
+      const waiting = mine?.state === "sent" && !over && !mine.terms && !mine.ended;
+      // Its hold is over, and the store doesn't have it, or can't say: another process may know how it ended (endKnown).
+      const own = mine && letGo(mine) ? null : mine;
+      if ((mine && !over && !waiting) || !store) return mine;
       try {
         const found = await store.get(nameOf(buyer));
         away = null;
         const entry = found && found.until > now() ? unpacked(found) : null;
-        if (!entry) return mine;
+        if (!entry) return own;
         if (mine && same(mine, entry)) { if (entry.ended) mine.ended = true; return mine; }
         put(used, buyer, entry);
         return entry;
       } catch (err) {
         warn("store")(err);
         away ??= now();
-        return waiting || now() - away >= awayMs ? mine : UNREAD;
+        return waiting || now() - away >= awayMs ? own : UNREAD;
       }
     },
     // A run. save(): keeps the answer as it is now, for when only the chain knows that it was paid. go(next): the request's
@@ -346,10 +380,9 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
         holds.set(paymentPayload, hold); // let go by the hooks below: settled, failed, or notSent when this one stops it
         if (!mine) return undefined;
         const { buyer, request, payment, after } = mine;
-        const until = now() + holdMs;
         // older: the runs of this same payment before this one, where nobody can say how it ended (a network this can't read).
         if (after?.state === "sent" && !after.over) mine.older = [...(after.older ?? []), after.run].slice(-10);
-        const entry = { run: mine.run, request, state: "sent", payment, terms: rail?.describe(paymentPayload, requirements) ?? null, at: now(), until, ...(mine.older && { older: mine.older }) };
+        const entry = { run: mine.run, request, state: "sent", payment, terms: rail?.describe(paymentPayload, requirements) ?? null, at: now(), ...heldFor(), ...(mine.older && { older: mine.older }) };
         // The id first. When another process works for it too, one of the two payments is enough, and the first one there keeps
         // its authorization and its answer.
         if (store && !(await first(buyer, entry, after).catch((err) => { warn("id not stored")(err); return true; }))) {
@@ -371,7 +404,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
     },
     // Sent, but by a way that doesn't call beforeSettle.
     sent(buyer, { run, request, payment }) {
-      const entry = { run, request, state: "sent", payment, terms: null, ended: true, at: now(), until: now() + holdMs };
+      const entry = { run, request, state: "sent", payment, terms: null, ended: true, at: now(), ...heldFor() };
       put(used, buyer, entry);
       store?.put(nameOf(buyer), packed(entry), { kind: "small" }).catch(warn("id not stored"));
     },
@@ -382,6 +415,17 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
       if (entry?.run !== run || entry.state !== "sent") return;
       entry.ended = true;
       if (!entry.terms) store?.put(nameOf(buyer), packed(entry), { kind: "small" }).catch(warn("id not stored"));
+    },
+    // The chain showed how this payment ended, so that isn't unknown when its hold is over: no second week.
+    async endKnown(buyer, entry, tried = 0) {
+      if (!entry.held || (!tried && entry.noted)) return;
+      entry.until = entry.held;
+      entry.noted = true;
+      try { await store?.replace(nameOf(buyer), (found) => same(unpacked(found), entry), packed(entry)); } catch (err) {
+        warn("id not stored")(err);
+        if (tried < shareAgainMs.length) setTimeout(() => api.endKnown(buyer, entry, tried + 1), shareAgainMs[tried]).unref();
+        else entry.noted = false; // with the next request, then
+      }
     },
     // A payment that was found valid, but not sent: its request failed, or beforeSettle stopped it.
     async notSent({ paymentPayload, requirements }) {
@@ -442,10 +486,14 @@ function createUsedIds({ holdMs = 7 * 86_400_000, awayMs = 60_000, shareAgainMs 
 // chain knows of. Such a route sets res.locals.afterPaid to what it takes (plain JSON); that is kept with the answer and
 // comes back here as `work`, before the buyer gets the answer. When it throws, the buyer hears payment_landed.
 // onUnpaid({ work }): this payment didn't land and no longer can, so what the route did for it may go.
-function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max = 2000, maxBytes = 256 * 1024, maxTotalBytes = 64 * 1024 * 1024, waitMs = 60_000, maxWaiting = 200, stuckMs = 15 * 60_000, settleMs = 120_000, store = null, service = "", rail = null, onLanded = null, onUnpaid = null, awayMs, shareAgainMs, lookMs, now = () => Date.now(), log = console, lock, used = createUsedIds({ holdMs, awayMs, shareAgainMs, lookMs, stuckMs, settleMs, store, service, rail, now, log, lock }) } = {}) {
+// decideMs: how long after the margin it is decided at the latest whether a payment is there that an answer was given on while the
+// chain could still take it back. lagMs: how much later than the margin that is looked at first, for nodes that are a few seconds
+// behind; recheckAgainMs: the wait before the second time, twice as long each time after that.
+function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, rememberMs, decideMs = 3_600_000, lagMs = 5000, recheckAgainMs = 30_000, max = 2000, maxBytes = 256 * 1024, maxTotalBytes = 64 * 1024 * 1024, waitMs = 60_000, maxWaiting = 200, stuckMs = 15 * 60_000, settleMs = 120_000, store = null, service = "", rail = null, onLanded = null, onUnpaid = null, awayMs, shareAgainMs, lookMs = 3000, now = () => Date.now(), log = console, lock, used = createUsedIds({ holdMs, rememberMs, awayMs, shareAgainMs, lookMs, stuckMs, settleMs, store, service, rail, now, log, lock }) } = {}) {
   const scope = service ? `${service} ` : "";
   const answers = new Map(); // key → { status, headers, body, until }, oldest first
   const running = new Map(); // key → a promise of how that request ended: its answer when it failed, else true
+  const looks = new WeakMap(); // the recheck of an answer → what this process knows of it, see recheck()
   let waiting = 0;
   let total = 0; // bytes of all bodies in answers
 
@@ -466,7 +514,48 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
   const keep = (key, answer) => { forget(key); answers.set(key, answer); total += answer.body.length; prune(); };
   const kept = (key) => { const a = answers.get(key); return a && a.until > now() ? a : null; };
 
-  function give(res, a) {
+  // What is known by now of the payment under an answer that was given while the chain could still take it back. r goes with the
+  // answer: { run, terms, at: when it was sent, tx, from: when to look, by: from then on it is never "pending" any more }. null:
+  // nobody can say now: another process may have decided it and the store doesn't answer, or the time is up and this look
+  // didn't get to its end (within ms, or at all). The next one can say.
+  async function recheck(buyer, r, ms = 20_000) {
+    if (!looks.has(r)) looks.set(r, { terms: r.terms, at: r.at });
+    const mine = looks.get(r);
+    if (mine.said) return mine.said;
+    const name = `${scope}recheck ${buyer} ${r.run}`;
+    const read = (found) => (mine.said = JSON.parse(found.body.toString("utf8")));
+    try {
+      const there = await store?.get(name);
+      if (there) return read(there);
+      if (now() < r.from) return { verdict: "pending" };
+      const { state, tx, skipped, check: { verdict, ...check } = {} } = (await soon(used.outcome(mine), ms, null)) ?? { skipped: true };
+      const late = now() >= r.by;
+      const word = state === "never" ? "settlement_vanished" : state === "landed" && verdict === "paid" ? "paid_confirmed" : late && !skipped ? "unresolved" : null;
+      if (!word) return late ? null : { verdict: "pending" };
+      const said = { verdict: word, ...(word !== "unresolved" && check), ...(word === "paid_confirmed" && { transaction: tx }) };
+      const first = await store?.claim(name, { status: 0, headers: {}, body: Buffer.from(JSON.stringify(said)), until: r.by + ttlMs });
+      if (first) return read(first);
+      mine.said = said;
+      if (word === "settlement_vanished") log.error?.(`[retry] an answer was given on a payment that the chain took back (${r.tx})`);
+      if (word === "unresolved") log.warn?.(`[retry] an answer was given on a payment (${r.tx}), and it isn't known whether the chain kept it`);
+      return said;
+    } catch (err) { log.warn?.(`[retry] recheck: ${err.message}`); return null; }
+  }
+  // Looks by itself, so that it is decided when nobody asks again: also right at the time that it must be, and when nobody could
+  // say then, some more times while the answer is kept (until).
+  function watch(buyer, r, until, tried = 0) {
+    const next = recheckAgainMs * 2 ** (tried - 1);
+    const wait = !tried ? Math.max(r.from - now(), 0) : now() < r.by ? Math.min(next, r.by - now()) : next;
+    if (now() + wait >= until) return;
+    setTimeout(async () => {
+      const said = await recheck(buyer, r);
+      if (!said || said.verdict === "pending") watch(buyer, r, until, tried + 1);
+    }, wait).unref();
+  }
+
+  async function give(res, a, buyer) {
+    const said = a.recheck && await recheck(buyer, a.recheck, lookMs);
+    if (said) res.set(RECHECK_HEADER, checkField({ ...said, decide_by: Math.floor(a.recheck.by / 1000) }));
     // The stored answer carries its PAYMENT-RESPONSE, but nothing is paid now, and this request's own header is never
     // verified: no Fizzl Pass credit for it (src/fizzl-vault.js).
     res.locals.noVaultCredit = true;
@@ -520,7 +609,10 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     // Another process may have ended the purchase since this one looked for its answer.
     const own = async () => { const a = await inStore(key); if (a) keep(key, a); return a; };
     if (before === UNREAD) return NO_STORE;
+    if (before?.state === "sent" && !before.over && now() >= holdEnds(before)) Object.assign(before, { over: true, check: { verdict: "expired_unknown", held_until: Math.floor(holdEnds(before) / 1000) } });
     if (!before || before.over) {
+      // Again, for when the store couldn't take it then.
+      if (before && before.check?.verdict !== "expired_unknown") used.endKnown(buyer, before);
       const is = await used.sentByOthers(buyer, payment);
       return is ? landedAlone(is) : null;
     }
@@ -535,6 +627,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     }
     if (before.state === "refunded") return same ? null : MISMATCH;
     const is = await used.outcome(before);
+    if (is.state === "never" || is.state === "landed") used.endKnown(buyer, before);
     if (is.state === "never") {
       Object.assign(before, { over: true, check: is.check });
       await discard(waitingOf(buyer, before)); // the answer made for that payment goes too: another payment gets its own
@@ -564,13 +657,19 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       }
       const receipt = { success: true, transaction: is.tx, network: before.terms.network, payer: before.terms.from };
       const answer = { ...a, headers: { ...a.headers, "payment-response": Buffer.from(JSON.stringify(receipt)).toString("base64"), ...(is.check && { [CHECK_HEADER]: checkField(is.check) }) }, until: now() + ttlMs };
+      if (is.check?.verdict === "paid_provisional") {
+        const { margin_seconds: margin, observed_seconds: observed, event_block_time: since } = is.check;
+        // by: from the chain's time, so that two processes that give this answer name the same moment.
+        answer.recheck = { run: before.run, terms: before.terms, at: before.at, tx: is.tx, from: now() + (margin - observed + 1) * 1000 + lagMs, by: (since + margin) * 1000 + decideMs };
+        watch(buyer, answer.recheck, answer.until);
+      }
       keep(key, answer);
       used.paid(buyer, before, { after: toStore(key, answer) });
       return answer;
     }
     if (is.state === "open") return openUntil(is.until, now(), is.check);
-    if (before.terms) return is.unclear ? unclear(before.until) : NO_NODE;
-    if (before.payment !== payment) return unreadable(before.until);
+    if (before.terms) return is.unclear ? unclear(holdEnds(before)) : NO_NODE;
+    if (before.payment !== payment) return unreadable(holdEnds(before));
     // The chain takes it only once. But not while another process may still be settling it: then both could hear "settled". One
     // that stopped meanwhile never says so.
     return before.ended || now() - before.at > settleMs ? null : SETTLING;
@@ -583,14 +682,14 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
     // waiting retries, and the others wait for that one.
     for (;;) {
       const a = kept(key);
-      if (a) return give(res, a);
+      if (a) return give(res, a, buyer);
       const busy = used.known(buyer);
       if (busy && busy.request !== request) {
         // Its own answer may be in the store all the same: bought before a restart, or before ids were remembered.
         const own = await inStore(key).catch(none);
-        if (own) { keep(key, own); return give(res, own); }
+        if (own) { keep(key, own); return give(res, own, buyer); }
         const no = busy.state === "running" ? MISMATCH : await decide(key, buyer, request, payment, busy);
-        if (no) return give(res, no);
+        if (no) return give(res, no, buyer);
         continue;
       }
       const first = running.get(key);
@@ -598,7 +697,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       const left = until - now();
       const ended = left <= 0 || waiting >= maxWaiting ? false : await waitFor(first, res, left);
       if (res.destroyed || res.writableEnded) return undefined; // nobody to answer, and nothing is bought for them
-      if (ended.status) return give(res, ended);
+      if (ended.status) return give(res, ended, buyer);
       if (!ended) {
         res.set("Retry-After", "10");
         return res.status(409).json({ error: "This purchase is still running. Send the same request again in a few seconds for its answer; it is not charged twice." });
@@ -628,7 +727,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, max =
       answer = found ?? await decide(key, buyer, request, payment, before);
       mine.after = before;
     } catch (err) { mine.end(); finish(); throw err; }
-    if (answer) { mine.end(); finish(answer); return give(res, answer); }
+    if (answer) { mine.end(); finish(answer); return give(res, answer, buyer); }
     if (mine.after?.check) res.set(CHECK_HEADER, checkField(mine.after.check));
     // Hung up meanwhile: go on all the same. A CCD payment is on chain already, so stopping here would lose it.
     const send = res.send.bind(res);

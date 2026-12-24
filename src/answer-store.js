@@ -41,8 +41,9 @@ function open(key, sealed) {
 //   answer   what a buyer paid for (maxDayBytes)
 //   waiting  an answer whose payment was sent and not yet settled (maxDayWaitingBytes): gone as soon as it settles, but a
 //            buyer whose payments all fail leaves them behind for a day
-//   small    what each payment id and payment was used for (maxDaySmallBytes), kept up to a week. Redis needs about 2.5 times
-//            as much for entries this small: 37 MB, with every day of the week full, and what was written with `always` on top.
+//   small    what each payment id and payment was used for (maxDaySmallBytes), kept for a week, or two when nobody knows how
+//            the payment ended. Redis needs about 2.5 times as much for entries this small: 75 MB at the very most, with every
+//            day of the two weeks full of those, and what was written with `always` on top.
 //
 // { get(key) -> answer | null, put(key, answer, { kind, always }) (always: also when the day's limit is reached; for a few
 // words about a payment that was really made), claim(key, answer, { always }) -> what was there already (then nothing is

@@ -22,7 +22,12 @@
 //   verdict           held (unused and still valid), pending_finality (no payment, but inside the margin), free, paid, or
 //                     paid_provisional (paid, inside the margin)
 //   network, block, block_time     where it was read; block_time in seconds
-//   margin_seconds, observed_seconds   what "free" and "paid" need, and what there was at that block
+//   valid_before      unused and expired: the payment's own validBefore, which the count starts from (left out when it is
+//                     longer than the 15 digits a number in a structured header may have: "for ever")
+//   event_block, event_block_time   the others: the block that used or cancelled the authorization; the count starts there
+//   margin_rule, margin_seconds, observed_seconds   what "free" and "paid" need, and what there was at that block:
+//                     block_time minus valid_before or event_block_time (0 while validBefore is ahead), and more_than says that
+//                     it must be more than the margin: 60 is not enough, 61 is
 const RPCS = {
   'eip155:8453': ['https://base-rpc.publicnode.com', 'https://base.drpc.org', 'https://mainnet.base.org'],
   'eip155:137': ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
@@ -36,7 +41,7 @@ const AUTHORIZATION_STATE = '0xe94a0102'; // authorizationState(address,bytes32)
 const USED = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5'; // AuthorizationUsed(address,bytes32)
 const CANCELED = '0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81'; // AuthorizationCanceled(address,bytes32)
 const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'; // Transfer(address,address,uint256)
-const MARGIN = 60, MAX_OFF = 300;
+const MARGIN = 60, MAX_OFF = 300, LONGEST = 999_999_999_999_999;
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
 const hex = (n) => `0x${Math.max(0, Math.floor(n)).toString(16)}`;
@@ -65,7 +70,8 @@ function describePayment(payment, option) {
 }
 
 // maxPerMinute: look-ups over all buyers, maxPerPayer: for one of them, so that one can't use up the rest; the nodes are free
-// ones that other checks here use too. Past it: "unknown". maxMs: how long one look-up may take over all nodes together.
+// ones that other checks here use too. maxMs: how long one look-up may take over all nodes together. Past one of these:
+// "unknown", with skipped: it didn't get to its end, so a next one may say more.
 function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...args), timeoutMs = 3000, maxMs = 12_000, maxPerMinute = 60, maxPerPayer = 12, now = () => Date.now(), log = console } = {}) {
   let minute = 0, asked = 0;
   const byPayer = new Map();
@@ -121,16 +127,18 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     // At that same block, so its time and the nonce's state belong together.
     const state = await ask(url, 'eth_call', [{ to: p.asset, data: AUTHORIZATION_STATE + word(p.from) + word(p.nonce) }, hex(latest.number)]);
     if (!/^0x0{63}[01]$/.test(state)) return { state: 'unknown' };
-    // from: the time of what the answer rests on.
-    const checked = (branch, from, end) => {
+    // event: the block that the answer rests on; without one it rests on validBefore.
+    const checked = (branch, event, end) => {
+      const from = event ? event.time : p.validBefore;
       const observed = latest.time - from;
       const settled = observed > MARGIN;
-      const at = { network: p.network, block: latest.number, block_time: latest.time, margin_seconds: MARGIN, observed_seconds: Math.max(observed, 0) };
+      const since = event ? { event_block: event.number, event_block_time: event.time } : p.validBefore <= LONGEST ? { valid_before: p.validBefore } : {};
+      const at = { network: p.network, block: latest.number, block_time: latest.time, ...since, margin_rule: 'more_than', margin_seconds: MARGIN, observed_seconds: Math.max(observed, 0) };
       if (end) return { ...end, check: { branch, verdict: settled ? 'paid' : 'paid_provisional', ...at } };
       if (settled) return { state: 'never', check: { branch, verdict: 'free', ...at } };
       return { state: 'open', until: from + MARGIN, check: { branch, verdict: branch === 'unused' ? 'held' : 'pending_finality', ...at } };
     };
-    if (state.endsWith('0')) return checked(latest.time < p.validBefore ? 'unused' : 'expired', p.validBefore);
+    if (state.endsWith('0')) return checked(latest.time < p.validBefore ? 'unused' : 'expired');
     // Used, but for what? The payer can also cancel a nonce, or sign another transfer with it. A payment that landed did so
     // between the request and validBefore. since is by this service's own clock: when that runs ahead, look further back.
     const [first, last] = await Promise.all([blockAt(url, latest, since + Math.min(off, 0) - MARGIN), blockAt(url, latest, Math.min(p.validBefore, latest.time) + MARGIN)]);
@@ -139,14 +147,15 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
     if (!logs.length && latest.number > last) logs = await events(url, p, last + 1, latest.number).catch((err) => { log.warn?.(`[rail] ${p.network} ${new URL(url).host}: later blocks: ${err.message}`); return []; });
     if (logs.length !== 1) return { state: 'unknown' };
     const used = await block(url, logs[0].blockNumber);
-    if (logs[0].topics[0].toLowerCase() === CANCELED) return checked('cancelled', used.time);
+    if (logs[0].topics[0].toLowerCase() === CANCELED) return checked('cancelled', used);
+    if (!/^0x[0-9a-f]{64}$/i.test(logs[0].transactionHash)) throw new Error('eth_getLogs: no transaction hash');
     const receipt = await ask(url, 'eth_getTransactionReceipt', [logs[0].transactionHash]);
     // Circle's and Tether's tokens log the transfer right after the authorization it used. Only that one counts: the
     // payer can put several transfers in one transaction.
     const next = receipt.logs.find((l) => Number(l.logIndex) === Number(logs[0].logIndex) + 1);
     if (Number(receipt.status) !== 1 || !next || next.address.toLowerCase() !== p.asset || next.topics[0].toLowerCase() !== TRANSFER) return { state: 'unknown' };
     const paid = word(next.topics[1]) === word(p.from) && word(next.topics[2]) === word(p.to) && BigInt(next.data) === BigInt(p.value);
-    return paid ? checked('this_payment', used.time, { state: 'landed', tx: logs[0].transactionHash }) : checked('other_transfer', used.time);
+    return paid ? checked('this_payment', used, { state: 'landed', tx: logs[0].transactionHash }) : checked('other_transfer', used);
   }
 
   return {
@@ -157,7 +166,7 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
       const m = Math.floor(now() / 60_000);
       if (m !== minute) { minute = m; asked = 0; byPayer.clear(); }
       const his = (byPayer.get(p.from) ?? 0) + 1;
-      if (his > maxPerPayer || asked >= maxPerMinute) return { state: 'unknown' };
+      if (his > maxPerPayer || asked >= maxPerMinute) return { state: 'unknown', skipped: true };
       byPayer.set(p.from, his);
       asked += 1;
       let timer, late = false, unclear = false;
@@ -174,7 +183,7 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
         return unknown();
       };
       try {
-        return await Promise.race([walk(), new Promise((resolve) => { timer = setTimeout(() => { late = true; resolve(unknown()); }, maxMs); })]);
+        return await Promise.race([walk(), new Promise((resolve) => { timer = setTimeout(() => { late = true; resolve({ ...unknown(), skipped: true }); }, maxMs); })]);
       } finally { clearTimeout(timer); }
     },
   };
