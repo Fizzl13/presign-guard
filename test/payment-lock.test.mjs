@@ -52,6 +52,27 @@ test("one hold at a time; let go it is free, paid it stays used until its time",
   assert.equal((await a.take("eip155:8453:ambiguous")).refused, "ambiguous");
 });
 
+test("spent: only what paid, for as long as it counts, also when another process says so; it takes nothing", async () => {
+  let clock = 1_000_000;
+  const now = () => clock, store = shared(now);
+  const [a, b] = [1, 2].map(() => createPaymentLock({ store, now, keepMs: 1000, log: quiet }));
+  const alone = createPaymentLock({ now, keepMs: 1000, log: quiet });
+  const all = () => Promise.all([a, b, alone].map((l) => l.spent(KEY)));
+  assert.deepEqual(await all(), [false, false, false]);
+  const [x, y] = [await a.take(KEY), await alone.take(KEY)];
+  assert.deepEqual(await all(), [false, false, false], "in use isn't used");
+  assert.deepEqual([(await b.take(KEY)).refused, x.refused], ["in_use", null]);
+  await Promise.all([x.done(true), y.done(true)]);
+  await pause(5);
+  assert.deepEqual(await all(), [true, true, true]);
+  store.broken.add("get");
+  assert.deepEqual(await all(), [true, false, true], "the store doesn't say");
+  store.broken.clear();
+  clock += 1000;
+  assert.deepEqual(await all(), [false, false, false]);
+  assert.deepEqual(await states(a, b, alone), [null, null, null]);
+});
+
 test("many at once, over three processes: one gets it", async () => {
   const store = shared();
   const locks = [1, 2, 3].map(() => createPaymentLock({ store, log: quiet }));

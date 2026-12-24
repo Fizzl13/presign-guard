@@ -109,6 +109,8 @@ const refusal = (body, headers = {}) => ({ status: 409, headers: { "content-type
 const mismatch = (check) => refusal({ error: "This payment id was already used for another request. Nothing was charged for this one. Send it again with a new payment id.", code: "request_mismatch", check });
 const MISMATCH = mismatch();
 const ALREADY_PAID = refusal({ error: "This payment id already paid for this request, and its answer is no longer kept. Nothing was charged for this one. To buy it again, send it with a new payment id.", code: "already_paid" });
+// 409 and not 402: a client that only looks at the status signs a new payment for a 402, and would pay twice.
+const SPENT = refusal({ error: "This payment was already used: it paid for an earlier request. It was not sent again, and nothing was charged for this one. If you lost that answer and its request carried a payment id, repeat it exactly, with the same id: the answer is kept for a day. To buy again, start with a request without a payment.", code: "payment_already_used" });
 const iso = (ms) => new Date(Math.min(ms, 253_402_300_799_000)).toISOString(); // up to the year 9999
 const unreadable = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and this service can't tell whether it went through. Nothing was charged for this one. Look that payment up in your wallet: if it did not go through, send this request with a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "not_readable", held_until: iso(heldUntil) });
 const unclear = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and what the chain shows doesn't tell whether it went through. Nothing was charged for this one. Send the same request again in a minute. If this stays, look that payment up in your wallet: if it did not go through, use a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "chain_unclear", held_until: iso(heldUntil) }, { "retry-after": "30" });
@@ -202,13 +204,15 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
   // may have been away when this run looked.
   async function first(buyer, entry, after) {
     const name = nameOf(buyer);
-    const found = await store.claim(name, packed(entry));
+    // Once more when that fails: it may have been written all the same, and then it finds its own word.
+    const claim = () => store.claim(name, packed(entry));
+    const found = await claim().catch(claim);
     if (!found) return true;
     const there = unpacked(found);
+    if (there.run === entry.run) return true;
     if (!(after && same(there, after)) && !letGo(there)) { put(used, buyer, there); return false; }
-    // Once more when that fails: it may have been written all the same, and then it finds its own word.
     const next = () => store.claim(`${name} after ${there.run} ${there.at}`, word(entry.run, now() + stuckMs));
-    const was = await next().catch(next);
+    const was = await next().catch(next); // once more, as above
     if (was && was.body.toString("utf8") !== entry.run) return false;
     // Only over the use that was found: it may have run out just now, and then another run finds the name free.
     const over = () => store.replace(name, (is) => same(unpacked(is), there), packed(entry));
@@ -285,11 +289,26 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
 
   const api = {
     attach(resourceServer) {
+      resourceServer.onBeforeVerify(api.beforeVerify);
       resourceServer.onBeforeSettle(api.beforeSettle);
       resourceServer.onAfterSettle(api.settled);
       resourceServer.onVerifiedPaymentCanceled(api.notSent);
       resourceServer.onSettleFailure(api.failed);
       return api;
+    },
+    // Whether this payment gave its answer already, here or at another Fizzl service on this store. A slow store holds nobody
+    // up for long: whether the payment may be sent is asked again right before that (beforeSettle).
+    async spent(payment) {
+      const auth = authOf(payment, payment?.accepted);
+      let key = null;
+      try { key = keyOf(payment); } catch { /* refused by beforeSettle */ }
+      const onChain = async () => Boolean(auth && auth !== "unreadable") && Boolean(live(auths, auth)?.answered || (await store?.get(answeredName(auth)).catch(warn("store"))));
+      return soon(Promise.all([key ? lock.spent(key) : false, onChain()]).then((is) => is.includes(true)), lookMs, false);
+    },
+    // Over HTTP the middleware below has said so already. This is for the rest: a paid MCP tool.
+    async beforeVerify({ paymentPayload, transportContext }) {
+      if (transportContext?.request || !(await api.spent(paymentPayload).catch(() => false))) return undefined;
+      return { abort: true, ...NOT_SENT.used };
     },
     // A payment that is sent without beforeSettle (src/mpp-pay.cjs): it has its answer there. { refused }: it must not be sent
     // (src/payment-lock.js says why), else a hold on it: done(settled) says how it ended. A store that is slow holds nobody up
@@ -347,6 +366,12 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
         return waiting || now() - away >= awayMs ? own : UNREAD;
       }
     },
+    // What the store has of the id by now, over what this process remembered.
+    async reread(buyer) {
+      const there = await store?.get(nameOf(buyer)).catch(warn("store"));
+      if (there && there.until > now()) put(used, buyer, unpacked(there));
+      return live(used, buyer);
+    },
     // A run. save(): keeps the answer as it is now, for when only the chain knows that it was paid. go(next): the request's
     // own work, and nothing else, belongs to it. after: the use of the id that it comes after.
     start(buyer, request, payment, { save = async () => {} } = {}) {
@@ -372,8 +397,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
           if (mine) {
             Object.assign(mine, { stopped: true, lost: hold.refused === "in_use" });
             // Who sent it may have done so for this id: then the next request with it hears that.
-            const there = await store?.get(nameOf(mine.buyer)).catch(warn("store"));
-            if (there && there.until > now()) put(used, mine.buyer, unpacked(there));
+            await api.reread(mine.buyer);
           }
           return no(hold.refused);
         }
@@ -675,8 +699,8 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     return before.ended || now() - before.at > settleMs ? null : SETTLING;
   }
 
-  // payment: its fingerprint.
-  async function handle(req, res, next, key, buyer, request, payment) {
+  // payment: its fingerprint. sentNow: the payment itself.
+  async function handle(req, res, next, key, buyer, request, payment, sentNow) {
     const until = now() + waitMs;
     // A loop: a request that ended without an answer to give (it hung for stuckMs) leaves the purchase to one of the
     // waiting retries, and the others wait for that one.
@@ -722,9 +746,11 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     stuck.unref?.();
     let answer;
     try {
-      const [found, before] = await Promise.all([inStore(key).catch(none), used.before(buyer)]);
+      const [found, before, spent] = await Promise.all([inStore(key).catch(none), used.before(buyer), used.spent(sentNow)]);
       if (found) keep(key, found);
       answer = found ?? await decide(key, buyer, request, payment, before);
+      // Spent, perhaps by another process and for this same id: then that says more.
+      if (!answer && spent) answer = await decide(key, buyer, request, payment, await used.reread(buyer)) ?? SPENT;
       mine.after = before;
     } catch (err) { mine.end(); finish(); throw err; }
     if (answer) { mine.end(); finish(answer); return give(res, answer, buyer); }
@@ -766,13 +792,13 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     const header = req.get("payment-signature");
     const payment = header ? decodePayment(header) : null;
     const id = payment ? extractPaymentIdentifier(payment) : null;
-    if (!id) return next();
+    if (!id) return payment ? used.spent(payment).then((is) => (is ? give(res, SPENT) : next())).catch(next) : next();
     const input = req.body === undefined ? "" : sha(JSON.stringify(req.body));
     // A sealed answer (x402 Doctor's) only opens with the key it was sealed to: another key, or none, is
     // another answer, so the key is part of what a retry must repeat.
     const sealedKey = req.get("x-sealed-delivery");
     const sealed = sealedKey ? sha(sealedKey.trim()) : "-";
-    return handle(req, res, next, `${req.method} ${req.originalUrl} ${input} ${id} ${sealed} ${payerOf(payment)}`, buyerOf(payment, id), sha(`${req.method} ${req.originalUrl} ${input} ${sealed}`), fingerprint(payment)).catch(next);
+    return handle(req, res, next, `${req.method} ${req.originalUrl} ${input} ${id} ${sealed} ${payerOf(payment)}`, buyerOf(payment, id), sha(`${req.method} ${req.originalUrl} ${input} ${sealed}`), fingerprint(payment), payment).catch(next);
   }
 
   const paidOnes = () => [...answers.keys()].filter((key) => !key.startsWith("unpaid ")).length;

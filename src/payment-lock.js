@@ -140,6 +140,7 @@ function keyOf(p, network) {
 // word counts. When the store can't be told it is tried again later (againMs, the first three
 // within storeMs, while others still see that it is in use); but a strict done(true) then gives false, as
 // it does when another process holds the payment by now: no answer may be given, and the payment is let go.
+// spent(key): whether that payment paid for an answer already, without taking it.
 // within(hold, fn): code that fn runs may take the same payment once more, and gets this hold, when the store still says that
 // it is this one's.
 // storeMs: a hold counts this long for other processes, as this one may have stopped; while it goes on that is renewed four
@@ -281,8 +282,20 @@ function createPaymentLock({ store = null, stuckMs = 15 * 60_000, storeMs = 120_
     };
     return hold;
   }
+  // Whether a payment paid for an answer already, asked before any work is done for it again; whether it may be sent is still
+  // take()'s to say. false when nobody can say.
+  async function spent(key) {
+    const there = held.get(key);
+    if (there && there.until > now()) return there.used;
+    if (!store) return false;
+    try {
+      const found = await asked(store.get(nameOf(key)), { writes: false });
+      return Boolean(found && found.until > now() && read(found).used);
+    } catch (err) { warn(err); return false; }
+  }
   return {
     take,
+    spent,
     within: (hold, fn) => context.run(hold, fn),
     shared: Boolean(store),
     get up() {
