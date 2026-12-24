@@ -99,14 +99,14 @@ async function pay({ registered = true, tamper, activity } = {}) {
     const partial = await new NearClient(buyer).createPaymentPayload(2, req);
     const payload = { x402Version: 2, accepted: req, payload: partial.payload };
     const checked = tamper ? { ...req, ...tamper } : req;
-    return { req, state, verify: await facilitator.verify(payload, checked), settle: () => facilitator.settle(payload, checked) };
+    return { req, state, verify: await facilitator.verify(payload, checked), settle: (signedDelegateAction = payload.payload.signedDelegateAction) => facilitator.settle({ ...payload, payload: { signedDelegateAction } }, checked), signed: payload.payload.signedDelegateAction };
   } finally {
     server.close();
   }
 }
 
 test("the $0.01 check is 10000 units of USDC on NEAR; a buyer's signed delegate verifies and settles through our relayer", async () => {
-  const { req, state, verify, settle } = await pay();
+  const { req, state, verify, settle, signed } = await pay();
   assert.equal(req.asset, NEAR_USDC);
   assert.equal(req.amount, "10000");
   assert.equal(req.payTo, "x402fizzl.near");
@@ -117,8 +117,13 @@ test("the $0.01 check is 10000 units of USDC on NEAR; a buyer's signed delegate 
   assert.equal(settled.transaction, "9rTxHashOnNear111");
   assert.equal(state.submitted.length, 1);
   assert.equal(state.submitted[0].relayerId, "relay.x402fizzl.near");
-  const again = await settle();
-  assert.equal(again.success, false, "the same payment does not settle twice");
+  for (const again of [signed, ` ${signed}`, Buffer.concat([Buffer.from(signed, "base64"), Buffer.alloc(2)]).toString("base64")]) {
+    const { success, errorReason } = await settle(again);
+    assert.deepEqual([success, errorReason], [false, "duplicate_settlement"], "the same payment does not settle twice, in whatever form it comes");
+  }
+  assert.equal((await settle("eHg=")).errorReason, "invalid_payload");
+  assert.equal((await settle(null)).errorReason, "invalid_payload");
+  assert.equal(state.submitted.length, 1);
 });
 
 test("a payout account not registered on USDC, or a payment for another amount, is refused before anything is sent", async () => {

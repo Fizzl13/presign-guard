@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Check a change in Presign Guard before it is merged and after it is live. Use after changing code here, before opening or updating a pull request, and after a deploy. Covers the whole test set without network, starting the server without keys, the payment-id code that comes from x402-doctor, and live checks that never pay.
+description: Check a change in Presign Guard before it is merged and after it is live. Use after changing code here, before opening or updating a pull request, and after a deploy. Covers the whole test set without network, starting the server without keys, the payment lock and payment-id code that come from x402-doctor, and live checks that never pay.
 ---
 
 # Verify a change in Presign Guard
@@ -44,17 +44,18 @@ shows; a paid route answers with an error instead of a 402, because no facilitat
 it only means that the server runs.) Paid calls are for the tests, which bring a facilitator of their own. Stop the server by its
 process id.
 
-**The payment id** (`src/payment-retry.js`, `src/payment-rail.js`, `src/answer-store.js`, with `test/payment-id.test.mjs`,
-`test/payment-rail.test.mjs`, `test/answer-store.test.mjs`): these are copies. A change is made and reviewed in x402-doctor
+**The payment lock and the payment id** (`src/payment-lock.js`, `src/payment-retry.js`, `src/payment-rail.js`,
+`src/answer-store.js`, with `payment-lock`, `payment-id`, `payment-rail` and `answer-store` in `test`): these are copies. A change is made and reviewed in x402-doctor
 (https://github.com/Fizzl13/x402-doctor), then copied; never change them here. With that repository next to this one:
 
 ```sh
-node ../x402-doctor/.claude/skills/verify/scripts/copies.mjs . -     # says "same" six times
+node ../x402-doctor/.claude/skills/verify/scripts/copies.mjs . -     # says "same" eight times
 ```
 
 Its `verify` skill has the checks for that code (random buyers, a chain that takes back blocks, taking pieces out). Two of
 them also run on the copy: `race.mjs` and `reorg.mjs` with `src` as the first argument. What Presign Guard itself does around
-it is in `test/payment-id-server.test.mjs`.
+it is in `test/payment-id-server.test.mjs` and `test/credit-packs-server.test.mjs`. The same lock in `src/mpp-pay.cjs` (the
+Doctor's `lib/mpp-pay.js` with XRPL added) is brought over by hand; its tests are `mpp-pay` and `mpp-tempo-pull`.
 
 **Pages**: `node ../x402-doctor/.claude/skills/verify/scripts/pages.mjs /tmp/pages http://127.0.0.1:4493/` makes pictures on a
 laptop and a phone and reports errors, sideways scrolling and missing files. Look at the pictures as well. A new or changed

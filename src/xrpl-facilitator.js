@@ -7,9 +7,11 @@
 import { x402Facilitator } from "@x402/core/facilitator";
 import { ExactXrplScheme } from "@x402/xrpl/exact/facilitator";
 import { HTTPFacilitatorClient } from "@x402/core/server";
-import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-const { sharedXrpRate } = createRequire(import.meta.url)("./xrp-rate.cjs");
+import { keyOf, AMBIGUOUS } from "./payment-lock.js";
+const require = createRequire(import.meta.url);
+const { sharedXrpRate } = require("./xrp-rate.cjs");
+const { decode, hashes } = createRequire(require.resolve("@x402/xrpl"))("xrpl");
 
 export const XRPL_NETWORK = "xrpl:0";
 // The XRPL SourceTag for x402 payments: t54-built payers sign with it, @x402/xrpl payers may.
@@ -22,9 +24,10 @@ export const isT54Payload = (payload) => Boolean(payload && payload.payload && t
 
 
 // t54's hosted /settle is idempotent: the same settle request again returns its cached result. A replayed t54
-// payment (the same signed blob sent again) would then come back "settled" and buy a second answer. So each blob is
-// claimed once here, for a week (long past its LastLedgerSequence); a failed settle frees it for a retry. The local
-// @x402/xrpl path has the same guard in the library (duplicate_settlement).
+// payment (the same signed transaction sent again) would then come back "settled" and buy a second answer. So each
+// transaction is claimed once here, for a week (long past its LastLedgerSequence); a failed settle frees it for a retry. The
+// local @x402/xrpl path has the same guard in the library (duplicate_settlement). It is known by what is signed
+// (payment-lock.js), and looked up by the id the ledger gives it: not by the text it came in.
 const T54_CLAIM_MS = 7 * 24 * 3600 * 1000;
 function createClaims({ ttlMs = T54_CLAIM_MS, now = () => Date.now() } = {}) {
   const until = new Map();
@@ -48,13 +51,18 @@ function createClaims({ ttlMs = T54_CLAIM_MS, now = () => Date.now() } = {}) {
     },
   };
 }
-const blobKey = (payload) => createHash("sha256").update(String(payload.payload.signedTxBlob || "")).digest("hex");
+// null: it can't be read as a transaction, or it is too long or too deep for a payment (then nothing else here may try to
+// read it either).
+function keyFor({ payload }) {
+  const key = keyOf({ payload: { signedTxBlob: payload?.signedTxBlob } }, "xrpl:0");
+  return key.endsWith(`:${AMBIGUOUS}`) ? null : key;
+}
 
 // The claims live in memory, and t54's /verify also passes a blob that is already on the ledger (tested on testnet,
 // 13 Oct 2026), so after a restart a replayed payment would pass again. So verify first asks the ledger: a blob whose
 // transaction is already in a ledger was paid before. A blob whose settle failed in this process may be retried (t54
 // may have submitted it anyway), and a failed lookup lets the payment through (the claims still hold).
-export const txHash = (blob) => createHash("sha512").update(Buffer.concat([Buffer.from("54584E00", "hex"), Buffer.from(String(blob), "hex")])).digest().subarray(0, 32).toString("hex").toUpperCase();
+export const txHash = (blob) => hashes.hashSignedTx(decode(blob));
 const ledgerLookup = (rpcUrl) => async (blob) => {
   try {
     const res = await fetch(rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method: "tx", params: [{ transaction: txHash(blob) }] }), signal: AbortSignal.timeout(4000) });
@@ -72,14 +80,16 @@ export function createXrplFacilitator({ network = XRPL_NETWORK, wsUrl = "wss://x
   return {
     getSupported: async () => facilitator.getSupported(),
     async verify(payload, requirements) {
+      const key = keyFor(payload);
+      if (!key) return { isValid: false, invalidReason: "invalid_payload", payer: "" };
       if (!(remote && isT54Payload(payload))) return facilitator.verify(payload, requirements);
-      if (!claims.failedHere(blobKey(payload)) && (await onLedger(payload.payload.signedTxBlob))) return { isValid: false, invalidReason: "duplicate_settlement", payer: "" };
+      if (!claims.failedHere(key) && (await onLedger(payload.payload.signedTxBlob))) return { isValid: false, invalidReason: "duplicate_settlement", payer: "" };
       return remote.verify(payload, requirements);
     },
     async settle(payload, requirements) {
-      if (!(remote && isT54Payload(payload))) return facilitator.settle(payload, requirements);
-      const key = blobKey(payload);
-      if (!claims.claim(key)) return { success: false, transaction: "", network: payload.accepted?.network || network, payer: "", errorReason: "duplicate_settlement" };
+      const key = keyFor(payload);
+      if (key && !(remote && isT54Payload(payload))) return facilitator.settle(payload, requirements);
+      if (!key || !claims.claim(key)) return { success: false, transaction: "", network: payload.accepted?.network || network, payer: "", errorReason: key ? "duplicate_settlement" : "invalid_payload" };
       try {
         const result = await remote.settle(payload, requirements);
         if (!result || !result.success) claims.release(key);

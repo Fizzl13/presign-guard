@@ -13,6 +13,11 @@ import { normalizeRedisUrl } from "./fizzl-vault.js";
 
 const hash = (label, key) => crypto.createHash('sha256').update(`${label}\n${key}`).digest();
 const WHAT = { answer: 'answers', waiting: 'answers that wait for their payment', small: 'payment ids' };
+const CLAIMS = 5; // how often claim() starts again
+// In one step for Redis: another process can't write in between.
+const REPLACE = `if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) else redis.call('DEL', KEYS[1]) end
+return 1`;
 const nameOf = (key) => `fizzl-answers:${hash('fizzl-answer-name', key).toString('hex')}`;
 
 function seal(key, answer) {
@@ -41,7 +46,8 @@ function open(key, sealed) {
 //
 // { get(key) -> answer | null, put(key, answer, { kind, always }) (always: also when the day's limit is reached; for a few
 // words about a payment that was really made), claim(key, answer, { always }) -> what was there already (then nothing is
-// written) | null, always small, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
+// written) | null (then it is written), always small, replace(key, is, answer | null) -> whether it did: only when what is
+// there passes is(), and nobody changed it since, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
 // After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each.
 // null without a usable URL: the answers are then kept in memory only.
@@ -59,7 +65,8 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     client = createClient({ url, socket: { reconnectStrategy: (tries) => Math.min(tries * 200, 5000) } });
     client.on('error', (err) => log.warn(`[answers] redis: ${err.message}`));
     client.on('ready', () => { ready = true; pausedUntil = 0; connected(); });
-    client.on('end', () => { ready = false; });
+    // Lost, and trying to get it back: until 'ready' it is away ('end' only comes when it stops trying).
+    for (const gone of ['reconnecting', 'end']) client.on(gone, () => { ready = false; });
     await client.connect();
     client.unref?.();
   })().catch((err) => log.warn(`[answers] redis connect: ${err.message}`));
@@ -79,8 +86,9 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     await c.incrBy(was.day, -was.size);
     await c.expire(was.day, 2 * 86_400); // the count of an earlier day may be gone already, and this made a new one
   };
+  const secondsOf = (answer) => Math.ceil((answer.until - now()) / 1000);
   async function write(key, answer, { kind = 'answer', ifNew = false, always = false } = {}) {
-    const seconds = Math.ceil((answer.until - now()) / 1000);
+    const seconds = secondsOf(answer);
     if (seconds <= 0) return true;
     const sealed = seal(key, answer);
     const day = `fizzl-answers:${kind === 'answer' ? '' : `${kind}-`}bytes:${new Date(now()).toISOString().slice(0, 10)}`;
@@ -106,7 +114,26 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     get ready() { return ready; },
     get,
     async put(key, answer, options) { await write(key, answer, options); },
-    async claim(key, answer, { always = false } = {}) { return (await write(key, answer, { kind: 'small', ifNew: true, always })) ? null : get(key); },
+    async claim(key, answer, { always = false } = {}) {
+      // What was there may be gone by the time it is read. Then it is not claimed yet: null means that it is written.
+      for (let i = 0; i < CLAIMS; i++) {
+        if (await write(key, answer, { kind: 'small', ifNew: true, always })) return null;
+        const there = await get(key);
+        if (there) return there;
+      }
+      throw new Error('an entry came and went');
+    },
+    async replace(key, is, answer) {
+      const name = nameOf(key), was = await ask((c) => c.get(name));
+      if (!was || !is(open(key, was))) return false;
+      // It takes the place of one as small as itself, so the day's count stays as it is.
+      const next = answer ? [seal(key, answer), String(Math.max(1, secondsOf(answer)))] : [];
+      return ask(async (c) => {
+        const done = Number(await c.eval(REPLACE, { keys: [name], arguments: [was, ...next] })) === 1;
+        if (done && !answer) await giveBack(c, name);
+        return done;
+      });
+    },
     async del(key) { await ask(async (c) => { if (await c.del(nameOf(key))) await giveBack(c, nameOf(key)); }); },
   };
 }

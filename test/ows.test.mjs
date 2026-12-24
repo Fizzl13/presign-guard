@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { encode as encodeXrpl } from "ripple-binary-codec";
+import { BinaryParser } from "ripple-binary-codec/dist/serdes/binary-parser.js";
 import { serializeTransaction } from "viem";
 import * as k from "@solana/kit";
 import { isOwsContext, owsToCheck, owsResult, OwsUnchecked } from "../src/ows.js";
@@ -79,6 +80,30 @@ test("owsToCheck: a Solana or XRPL message is a message; one whose bytes are a w
   assert.equal(owsToCheck(ctx(sol, "sign_message", { transaction: { raw_hex: "deadbeef".repeat(8) } })).body.disguisedTransaction, undefined); // binary, not a transaction
   assert.equal(owsToCheck(ctx("xrpl:mainnet", "sign_message", { transaction: { raw_hex: encodeXrpl(XRPL_TX) } })).body.disguisedTransaction, "xrpl");
   assert.equal(owsToCheck(ctx("xrpl:mainnet", "sign_message", { transaction: { raw_hex: signIn } })).body.disguisedTransaction, undefined);
+});
+
+test("owsToCheck: an XRPL transaction is read as deep as one goes; what would take the library long is refused before it is read", (t) => {
+  const read = t.mock.method(BinaryParser.prototype, "readField").mock;
+  const ask = (type, raw_hex) => owsToCheck(ctx("xrpl:mainnet", type, { transaction: { raw_hex } })).body;
+  const memos = (n) => ({ Memos: [{ Memo: { MemoData: "AB".repeat(n) } }] });
+  // A batch, with a payment whose fees somebody else pays with several signers: five deep. And one of 8,000 bytes, but not longer.
+  const Signer = { Account: XRPL_TX.Account, SigningPubKey: "ED".padEnd(66, "0"), TxnSignature: "AB".repeat(64) };
+  const batch = { ...XRPL_TX, TransactionType: "Batch", RawTransactions: [{ RawTransaction: { ...XRPL_TX, SigningPubKey: "", ...memos(2), SponsorSignature: { SigningPubKey: "", Signers: [{ Signer }] } } }] };
+  delete batch.Destination; delete batch.Amount;
+  for (const tx of [batch, { ...XRPL_TX, ...memos(7_800) }]) assert.deepEqual(ask("sign_transaction", encodeXrpl(tx)).tx, tx);
+  assert.throws(() => ask("sign_transaction", encodeXrpl({ ...XRPL_TX, ...memos(8_000) })), /longer than the 8000 bytes/);
+  assert.equal(ask("sign_message", encodeXrpl({ ...XRPL_TX, ...memos(8_000) })).disguisedTransaction, "xrpl", "as a message it is still seen for what it is");
+  // Its type and account, at the top: with one of them, or with both somewhere inside, it isn't a transaction.
+  const { TransactionType, Account } = XRPL_TX;
+  for (const part of [{ TransactionType }, { Account }, { RawTransactions: [{ RawTransaction: XRPL_TX }] }]) assert.equal(ask("sign_message", encodeXrpl(part)).disguisedTransaction, undefined, JSON.stringify(part));
+  for (const raw of ["EA".repeat(100), "F9EA".repeat(50), `F9${"F3F1".repeat(50)}`, `F9${"2400000001".repeat(20)}F1`, `${encodeXrpl(XRPL_TX)}F9`, "F1".repeat(100), "8100".repeat(50), encodeXrpl({ ...XRPL_TX, RawTransactions: [{ RawTransaction: { Memos: [{ Memo: { Memos: [{ Memo: {} }] } }] } }] }), `F9${"EAE1".repeat(501)}`]) {
+    for (const type of ["sign_transaction", "sign_message"]) {
+      read.resetCalls();
+      if (type === "sign_message") assert.equal(ask(type, raw).disguisedTransaction, raw.startsWith("12") ? "xrpl" : undefined); // too deep, but a transaction
+      else assert.throws(() => ask(type, raw), { denied: true, message: /has more in it, or is put together in another way, than presign-guard reads/ });
+      assert.ok(read.callCount() > 0 && read.callCount() <= raw.length / 2, `${type} ${raw.slice(0, 12)}: ${read.callCount()}`); // each field, of a byte at least, once
+    }
+  }
 });
 
 test("OWS messages end to end: plain text allowed, binary needs a person, a disguised transaction is refused", async () => {

@@ -38,10 +38,11 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
   try {
     const base = `http://127.0.0.1:${port}`;
     await until(async () => (await fetch(`${base}/v1/credits/100`)).status === 402);
-    const pay = async (path, id) => {
+    let nonce = 0; // every payment its own, as a wallet does
+    const pay = async (path, id, n = ++nonce) => {
       const ask = JSON.parse(Buffer.from((await fetch(base + path)).headers.get("payment-required"), "base64").toString("utf8"));
       const accepted = ask.accepts.find((a) => a.network === "eip155:84532");
-      const payment = { x402Version: 2, resource: ask.resource, accepted, payload: { signature: "0x00", authorization: { from: BUYER, to: accepted.payTo, value: accepted.amount, validAfter: "0", validBefore: "99999999999", nonce: `0x${"1".repeat(64)}` } }, ...(id && { extensions: { "payment-identifier": { info: { required: false, id }, schema: {} } } }) };
+      const payment = { x402Version: 2, resource: ask.resource, accepted, payload: { signature: "0x00", authorization: { from: BUYER, to: accepted.payTo, value: accepted.amount, validAfter: "0", validBefore: "99999999999", nonce: `0x${n.toString(16).padStart(64, "0")}` } }, ...(id && { extensions: { "payment-identifier": { info: { required: false, id }, schema: {} } } }) };
       return fetch(base + path, { headers: { "payment-signature": b64(payment) } });
     };
     for (const path of ["/v1/credits/100", "/V1/credits/100", "/v1/Credits/1000"]) {
@@ -51,6 +52,15 @@ test("credit packs on the real server: no vault credit and no replayed key, in a
     }
     await new Promise((r) => setTimeout(r, 300));
     assert.deepEqual(await client.keys("fizzl-vault:*"), [], "a pack earns no vault credit");
+
+    // The same payment again: no second key, however the route is spelled.
+    const paid = settles;
+    for (const path of ["/v1/credits/100", "/V1/credits/1000"]) {
+      const res = await pay(path, undefined, 1);
+      assert.equal(res.status, 402, path);
+      assert.doesNotMatch(await res.text(), /credit_key/);
+    }
+    assert.equal(settles, paid);
 
     // The same payment id again: a new payment, a new key, never the first buyer's key.
     const id = "pay_order_0000000000000001";

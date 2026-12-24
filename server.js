@@ -34,6 +34,7 @@ import { createCheckRouter, x402Routes } from "./src/presign-guard.js";
 import { createAfuel } from "./src/afuel.js";
 import { createHolders } from "./src/afuel-holders.js";
 import { createPaymentRetry } from "./src/payment-retry.js";
+import { createPaymentLock } from "./src/payment-lock.js";
 import { createRail } from "./src/payment-rail.js";
 import { redisAnswerStore } from "./src/answer-store.js";
 import { owsPaymentRequired } from "./src/ows.js";
@@ -188,6 +189,10 @@ if (afuel.enabled && SOLANA) afuel.ensurePrice().catch(() => {});
 const holders = createHolders();
 // The usage log values AFUEL payments at the live AFUEL price, not as if AFUEL base units were USDC.
 setTokenPrice(afuel.mint, "AFUEL", () => afuel.usdPrice());
+// Paid answers, kept (encrypted) in the credits' Redis, so a restart loses neither them nor what a payment
+// (src/payment-lock.js) or a payment id was used for.
+const answers = process.env.CREDITS_REDIS_URL ? redisAnswerStore(process.env.CREDITS_REDIS_URL) : null;
+const paymentLock = createPaymentLock({ store: answers });
 // MPP (src/mpp-pay.cjs): the same Base USDC payment for agents that speak MPP, settled by
 // CDP like x402. Mainnet only, and only with its own MPP_SECRET. Prices come from ROUTES.
 const MPP = MAINNET && process.env.MPP_SECRET
@@ -199,6 +204,7 @@ const MPP = MAINNET && process.env.MPP_SECRET
     // CDP settles the Base payment (not whichever facilitator happens to be last in the list).
     facilitator: cdp,
     noteSent: (payment, requirements) => paymentRetry.noteSent(payment, requirements),
+    lock: paymentLock,
     // MPP_TEMPO_RECIPIENT adds the tempo method (USDC.e on Tempo, push mode; MPP_TEMPO_CHAIN 42431 = testnet).
     tempo: process.env.MPP_TEMPO_RECIPIENT ? { recipient: process.env.MPP_TEMPO_RECIPIENT, chainId: Number(process.env.MPP_TEMPO_CHAIN || 4217), rpc: process.env.MPP_TEMPO_RPC || undefined } : null,
     // The xrpl method of Ripple's xrpl-mpp-sdk (RLUSD, pull mode) to the same account as x402's xrpl:0; MPP_XRPL=off turns it off.
@@ -442,9 +448,8 @@ app.use(partnerKeys({ priceOf: routeUsd }));
 // again, without a second charge (src/payment-retry.js). /v1/check's body is parsed above; /v1/injection's here.
 const injectionJson = express.json({ limit: "160kb" });
 app.post("/v1/injection", (req, res, next) => injectionJson(req, res, () => next())); // a bad body still gets its 402 first, then 400 once paid
-// Kept (encrypted) in the credits' Redis too, so a restart loses neither the answers nor what an id was used for. An id
-// whose payment went out without word of its end is given free only when the chain says so (src/payment-rail.js).
-const paymentRetry = createPaymentRetry({ store: process.env.CREDITS_REDIS_URL ? redisAnswerStore(process.env.CREDITS_REDIS_URL) : null, service: "presign-guard", rail: createRail() });
+// An id whose payment went out without word of its end is given free only when the chain says so (src/payment-rail.js).
+const paymentRetry = createPaymentRetry({ store: answers, service: "presign-guard", rail: createRail(), lock: paymentLock });
 paymentRetry.attach(resourceServer);
 // Not for a credit pack: its answer is a key worth money, and a retry's payment isn't verified again.
 app.use((req, res, next) => (req.fizzlCredits || req.fizzlInternal || isPackRoute(req) ? next() : paymentRetry.middleware(req, res, next)));
@@ -471,7 +476,8 @@ const errorReporter = createErrorReporter({ dsn: process.env.SENTRY_DSN, service
 app.use(errorReporter.expressHandler());
 errorReporter.installProcessHooks();
 
-app.listen(PORT, () => {
+app.listen(PORT, (err) => {
+  if (err) throw err; // the port is taken: Express hands that to this function
   console.log(`presign-guard on :${PORT} (${NETWORK}${MAINNET ? ", MAINNET" : ""})`);
   // BACKGROUND_JOBS=off: a second copy (the old host while moving) answers requests but pings no one and settles no
   // MPP sessions (src/mpp-session.js).
