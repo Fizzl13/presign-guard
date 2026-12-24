@@ -784,6 +784,9 @@ test("a source is named only when it said something", async () => {
   for (const again of [1, 2]) assert.ok((await sources(delegate(LIST))).includes("chain-rpc"), again === 2 ? "also when it was asked a moment ago" : "asked");
   const transfer = { type: "approval", chainId: 8453, token: TOKEN, spender: REAL_PROXY, amount: "1000000" };
   assert.ok((await sources(transfer)).includes("chain-rpc"));
+  // Typed data that names no contract: nothing to ask GoPlus.
+  const nameless = { type: "signature", chainId: 8453, typedData: { primaryType: "Order", types: { Order: [{ name: "id", type: "uint256" }] }, domain: { name: "Foo" }, message: { id: 1 } } };
+  assert.deepEqual((await sources(nameless)).filter((s) => s === "goplus"), []);
   // A message is judged by rules; GoPlus is only asked about the site.
   const message = (origin) => ({ type: "message", message: "Sign in", ...(origin && { origin }) });
   assert.deepEqual((await sources(message())).filter((s) => s === "goplus"), []);
@@ -1284,6 +1287,11 @@ test("Jev second opinion: adds orange for a brand-imitating site name the lists 
     assert.ok(!codes(listed).includes("AI_LOOKALIKE_SITE"));
     // The real USDC is never asked about: no AI token reason.
     assert.ok(!codes(r).includes("AI_TOKEN_IMPERSONATION"));
+    // Nor is an opinion on that site missed when it doesn't come; one on another site is.
+    jevAnswers = { site_imitates_brand: "?", site_lure: "?" }; // nothing usable
+    const missed = async (origin, spender = GOOD) => (await check({ type: "approval", chainId: 8453, token: TOKEN, spender, amount: "1000000", origin })).body.reasons.find((x) => x.code === "SECOND_OPINION_UNAVAILABLE")?.details.not_judged;
+    assert.equal(await missed("metamask-login2.com"), undefined);
+    assert.deepEqual(await missed("a-new-app.example.com"), ["AI_LOOKALIKE_SITE", "AI_LURE_SITE"]);
   } finally { delete process.env.TYPESAFE_API_KEY; jevAnswers = {}; }
 });
 

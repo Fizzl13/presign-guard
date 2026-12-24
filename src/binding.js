@@ -136,6 +136,8 @@ export async function checkBinding(tx, signedAnswer, { signers = [], now = Date.
   if (actual.to !== b.tx.to) changed.push("to");
   if (actual.value !== b.tx.value) changed.push("value");
   changed.push(...changedData(b.tx.data, actual.data));
+  // Some wallets read `input`, others `data`: two different ones, and nobody knows what is signed.
+  if (tx.data != null && tx.input != null && String(tx.data).toLowerCase() !== String(tx.input).toLowerCase() && !changed.includes("data")) changed.push("data");
   // An EIP-7702 list hands accounts to contracts, and a check refuses a transaction with one: nobody looked at this list.
   if (tx.authorizationList !== undefined && tx.authorizationList !== null && !(Array.isArray(tx.authorizationList) && !tx.authorizationList.length)) changed.push("authorizationList");
   const expired = !(now < Date.parse(b.valid_until));

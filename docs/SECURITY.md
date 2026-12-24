@@ -48,7 +48,7 @@ Each one with the code that keeps it and the test files that try it. The words c
 | Rule | Code | Test |
 |---|---|---|
 | The most severe reason decides: any red is red, any orange is orange. Information never changes a verdict. | `src/presign-guard.js` | `presign-guard` |
-| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer also says what couldn't be checked (`not_checked`, `checks_complete`), an AI opinion that didn't come included, and names a source only when it said something. | `src/coverage.js`, `src/answered.js`, `src/jev.js` | `coverage`, `check-sanctions`, `jev`, `presign-guard` |
+| Green means "no problem found in what was checked", never "safe". A `/v1/check` answer also says what couldn't be checked (`not_checked`, `checks_complete`), an AI opinion that didn't come included (on a server that asks for one), and names a source only when it said something. | `src/coverage.js`, `src/answered.js`, `src/jev.js` | `coverage`, `check-sanctions`, `jev`, `presign-guard` |
 | A model's judgement can only add. In a transaction check it adds orange or information; it never makes a verdict green and never makes one red by itself. | `src/jev.js` | `jev` |
 | Text that is checked is data. This code never carries it out, and a model gets it as data, next to a question of ours. | `src/injection.js`, `src/jev.js` | `injection`, `jev` |
 | No verdict without the check it is about: the injection check without Jev, and a wallet screen without a sanctions list, are a 503 that costs nothing. | `src/injection.js`, `src/screen.js` | `injection`, `screen` |

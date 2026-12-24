@@ -1672,12 +1672,14 @@ async function analyzeAny(req) {
   if (req.kind === "contract_call") add("UNDECODED_CALL", "info", req.target, { selector: req.selector });
   if (req.malformed) add("MALFORMED_APPROVAL", "orange", req.target, { function: req.malformed, selector: req.selector, effect: `calls ${req.malformed}, but its arguments don't decode: a contract may still read them as an approval` });
 
-  // Only adds orange, and not where a phishing list already named the site.
+  // Only adds orange, and not where a phishing list already named the site: an opinion on it isn't missed then either.
   const ai = await aiSecond;
   const listedSite = reasons.some((r) => r.code === "PHISHING_SITE" || r.code === "LOOKALIKE_SITE");
+  const settled = (code) => listedSite && (code === "AI_LOOKALIKE_SITE" || code === "AI_LURE_SITE");
   for (const r of ai.reasons) {
-    if (listedSite && (r.code === "AI_LOOKALIKE_SITE" || r.code === "AI_LURE_SITE")) continue;
-    add(r.code, r.severity, r.subject, r.details);
+    const missed = r.details?.not_judged?.filter((code) => !settled(code));
+    if (settled(r.code) || missed?.length === 0) continue;
+    add(r.code, r.severity, r.subject, missed ? { ...r.details, not_judged: missed } : r.details);
   }
 
   // The agent's stated intent against what signing does: INTENT_MISMATCH is orange, a match an info line.
@@ -1779,7 +1781,7 @@ async function analyzeAny(req) {
       simulationReason: !req.from ? "not_sent" : !createSimulator().enabled ? "off" : !SIMULATED_CHAINS.includes(req.chainId) ? "out_of_scope" : "unavailable",
       history: Boolean(pastRecipients),
     }),
-    sources: [...new Set(["goplus", ...heard("chain-rpc"), ...(sim?.source === "rpc" ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used ? ["pg1"] : []), ...site.sources, ...(sim?.source === "alchemy" || pastRecipients || [...walletAges.values()].some(Boolean) ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
+    sources: [...new Set([...(subjects.size ? ["goplus"] : []), ...heard("chain-rpc"), ...(sim?.source === "rpc" ? ["chain-rpc"] : []), ...(ofacUsed ? ["ofac-sdn"] : []), ...(pg1Used ? ["pg1"] : []), ...site.sources, ...(sim?.source === "alchemy" || pastRecipients || [...walletAges.values()].some(Boolean) ? ["alchemy"] : []), ...ai.sources, ...intent.sources])],
     checkedAt: new Date().toISOString(),
   };
 }

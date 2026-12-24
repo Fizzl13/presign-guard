@@ -269,7 +269,7 @@ export async function parseXrplRequest(body) {
     if (!readable) throw new XrplValidationError("origin must be a URL or hostname");
     origin = originHost(body.origin); // none for a local, IP or single-label origin: nothing to look up
   }
-  return { network, tx, ...(origin && { origin }) };
+  return { network, tx, ...(origin && { origin }), ...(typeof body.intent === "string" && body.intent.trim() && { intent: true }) };
 }
 
 // Amount helpers: XRP is a string of drops; an issued token is { currency, issuer, value }.
@@ -793,6 +793,7 @@ export async function analyzeXrpl(req, { fetchImpl = globalThis.fetch } = {}) {
     siteSources = [...(domain?.found || domain?.unregistered ? ["rdap"] : []), ...(rep.list ? ["eth-phishing-detect"] : [])];
   }
 
+  if (req.intent) add("INTENT_NOT_COMPARED", "info");
   const sanctions = partySanctionsReasons(parties, { exclude: [tx.Account] });
   for (const r of sanctions.reasons) add(r.code, r.severity, r.subject, r.details);
 

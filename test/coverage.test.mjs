@@ -49,6 +49,9 @@ test("an opinion that was asked for and didn't come: not checked, for every requ
     assert.equal(cov.checks_complete, false);
     assert.ok(!checks(cov.checked).includes("intent"));
   }
+  // Nothing said about an intent that was sent: not checked, never silence.
+  const silent = evmCoverage({ ...approval, from: ME, intent: "swap" }, [], { simulation: { ok: true, changes: [] }, history: true });
+  assert.deepEqual([not(silent, "intent").because, silent.checks_complete], ["unavailable", false]);
 });
 
 test("a signature is never simulated; a chain without eth_simulateV1 is out of scope, not a failure", () => {

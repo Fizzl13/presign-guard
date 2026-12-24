@@ -136,6 +136,7 @@ export function evmCoverage(req, reasons, facts = {}) {
 
   if (req.intent) {
     if (has(reasons, "INTENT_MATCHES") || has(reasons, "INTENT_MISMATCH")) checked.push({ check: "intent", what: "The agent's stated intent against what signing does." });
+    else if (!has(reasons, "INTENT_UNAVAILABLE")) not.push({ check: "intent", because: "unavailable", why: UNAVAILABLE.INTENT_UNAVAILABLE[1] });
   } else {
     not.push({ check: "intent", because: "not_sent", send: "intent", why: "No intent: whether signing does what the agent meant wasn't checked." });
   }
@@ -150,6 +151,7 @@ export function genericCoverage(result) {
   const not = unavailableFrom(result.reasons ?? []);
   for (const r of result.reasons ?? []) {
     if (r.code === "SOLANA_LOOKUP_TABLES" && r.details?.read === false) not.push({ check: "lookup_tables", because: "unavailable", why: "The address lookup tables couldn't be read: what happens to the accounts they bring in is unknown." });
+    if (r.code === "INTENT_NOT_COMPARED") not.push({ check: "intent", because: "out_of_scope", why: "The intent isn't compared with an XRP Ledger transaction: read `subject` to see what signing does." });
     if (r.code === "SOLANA_SIMULATION_PARTIAL") not.push({ check: "simulation", because: "unavailable", why: "Not every account the transaction writes to could be read back." });
   }
   return finish(checked, not);

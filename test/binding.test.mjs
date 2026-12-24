@@ -60,6 +60,11 @@ test("checkBinding: MATCH for the same tx (wallet fields ignored), CHANGED names
   for (const none of [[], null, undefined]) assert.equal((await checkBinding({ ...input, authorizationList: none }, signed, { signers: pinned })).result, "MATCH");
   assert.equal((await checkBinding({ ...input, authorizationList: {} }, signed, { signers: pinned })).result, "CHANGED", "nor one that isn't a list");
 
+  // A wallet may read `input` where another reads `data`.
+  const two = await checkBinding({ ...input, input: approve(FROM, 2n ** 256n - 1n) }, signed, { signers: pinned });
+  assert.deepEqual([two.result, two.changed, two.sign_ok], ["CHANGED", ["data"], false]);
+  assert.equal((await checkBinding({ ...input, input: input.data.toUpperCase().replace("0X", "0x") }, signed, { signers: pinned })).result, "MATCH");
+
   const swapIn = request(ROUTER, swap(FROM, 2_000_000n));
   const swapSigned = await checked(swapIn);
   const recipient = await checkBinding({ ...swapIn, data: swap("0x7777777777777777777777777777777777777777", 2_000_000n) }, swapSigned, { signers: pinned });

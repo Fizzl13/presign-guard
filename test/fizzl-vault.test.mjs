@@ -8,6 +8,7 @@ import express from "express";
 import { createClient } from "redis";
 import { createPassVerifier } from "../src/fizzl-pass.js";
 import { createVault, memoryVault, redisVault, paidOf, usdOf, VAULT_SHARE } from "../src/fizzl-vault.js";
+import { freePort } from "./fixtures/free-port.mjs";
 
 const OWNER = "0x1111111111111111111111111111111111111111";
 const AGENT = "0x2222222222222222222222222222222222222222";
@@ -92,7 +93,7 @@ test("paidOf: only a settled, successful call counts", () => {
 
 const hasRedis = spawnSync("redis-server", ["--version"]).status === 0;
 test("the vault shares the credits store's Redis connection (atomic take over the pass wallets)", { skip: !hasRedis && "redis-server not installed" }, async () => {
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const port = await freePort();
   const proc = spawn("redis-server", ["--port", String(port), "--save", "", "--appendonly", "no"], { stdio: "ignore" });
   try {
     await new Promise((ok) => setTimeout(ok, 400));

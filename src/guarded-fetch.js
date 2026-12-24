@@ -62,7 +62,8 @@ export function guardedFetch(rawUrl, { method = "GET", headers = {}, body } = {}
     });
     // From the start to the last byte: a server that sends a little now and then doesn't hold a check up either.
     const limit = setTimeout(() => req.destroy(new Error(`timed out after ${TIMEOUT_MS / 1000}s`)), TIMEOUT_MS);
-    req.on("close", () => clearTimeout(limit));
+    // Closed without an answer or an error (Node does that when a server switches to another protocol).
+    req.on("close", () => { clearTimeout(limit); reject(new Error("closed without an answer")); });
     req.on("error", reject);
     // A reset after the answer started must never surface as an unhandled 'error' (it would stop the server).
     req.on("socket", (sock) => sock.on("error", () => {}));

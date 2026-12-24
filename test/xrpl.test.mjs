@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { loadPhishingList, resetPhishingList } from "../src/phishing-list.js";
 import { isXrplAddress, parseXrplRequest, analyzeXrpl } from "../src/xrpl.js";
+import { withCoverage } from "../src/coverage.js";
 
 const ME = "rMnHeutYALco8RYFVcmuU4BCgSzBpPEh32";
 const OTHER = "rDsbeomae4FXwgQTJp9Rs64Qg9vDiTCdBv";
@@ -361,6 +362,14 @@ test("checks and payment channels to someone else are orange; everyday types wit
   for (const t of ["PaymentChannelClaim", "DepositPreauth", "Clawback", "AMMClawback", "AMMDelete", "DIDSet", "DIDDelete", "OracleSet", "OracleDelete", "NFTokenModify"]) {
     assert.equal((await run({ TransactionType: t })).verdict, "green", t);
   }
+});
+
+test("an intent isn't compared with an XRP Ledger transaction, and the answer says so", async () => {
+  const pay = { TransactionType: "Payment", Destination: OTHER, Amount: "5000000" };
+  const sent = withCoverage(await run(pay, {}, { intent: "pay 5 XRP for a report" }));
+  assert.deepEqual(sent.not_checked.filter((n) => n.check === "intent").map((n) => n.because), ["out_of_scope"]);
+  for (const none of [undefined, "", "  "]) assert.ok(!withCoverage(await run(pay, {}, { intent: none })).not_checked.some((n) => n.check === "intent"));
+  assert.equal(sent.verdict, (await run(pay)).verdict);
 });
 
 test("origin: a site on MetaMask's phishing list is red, a look-alike name orange, and a list that can't be read is said", async (t) => {

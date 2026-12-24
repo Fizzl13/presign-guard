@@ -2,6 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns";
+import net from "node:net";
+import http from "node:http";
 import https from "node:https";
 import { EventEmitter } from "node:events";
 import { guardedFetch, guardedLookup, isPrivateIp } from "../src/guarded-fetch.js";
@@ -35,8 +37,9 @@ test("guarded fetch: 256 kB at most, 8 seconds in all, a redirect is an answer a
     const req = new EventEmitter();
     asked.push({ url: String(url), options });
     req.write = () => {};
-    req.destroy = (err) => { req.gone = true; req.emit("error", err); };
-    req.end = () => setImmediate(() => answer(req, onResponse));
+    const close = () => setImmediate(() => req.emit("close"));
+    req.destroy = (err) => { req.gone = true; req.emit("error", err); close(); };
+    req.end = () => setImmediate(() => answer(req, (res) => { res.on("end", close); onResponse(res); }));
     return req;
   });
   const reply = (status, chunks) => (req, onResponse) => {
@@ -50,6 +53,7 @@ test("guarded fetch: 256 kB at most, 8 seconds in all, a redirect is an answer a
   assert.equal((await guardedFetch("https://gateway.example/")).text.length, 256 * 1024);
   answer = reply(200, [...Array(256).fill(kb), Buffer.from("b")]);
   await assert.rejects(guardedFetch("https://gateway.example/"), /too large/);
+  for (let i = 0; i < 2; i++) await new Promise((r) => setImmediate(r)); // those two are closed before the clock is ours
   // A byte now and then keeps no connection open.
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let res, over = false;
@@ -69,4 +73,28 @@ test("guarded fetch: 256 kB at most, 8 seconds in all, a redirect is an answer a
   assert.equal((await guardedFetch("https://gateway.example/")).status, 302);
   assert.equal(asked.length, 4, "one request each");
   assert.ok(asked.every((a) => a.options.lookup === guardedLookup), "every connection asks guardedLookup");
+});
+
+// Node's own HTTP client against a server here (the address check is in the tests above).
+test("guarded fetch: every way a server ends it is an answer or an error, and leaves no timer behind", async (t) => {
+  const says = {
+    "/ok": (sock) => sock.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi"),
+    "/other-protocol": (sock) => sock.write("HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: other\r\n\r\n"),
+    "/cut": (sock) => sock.write("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhi", () => sock.destroy()),
+    "/nothing": (sock) => sock.end(),
+  };
+  const server = net.createServer((sock) => sock.on("error", () => {}).once("data", (d) => says[String(d).split(" ")[1]](sock)));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  t.mock.method(https, "request", (url, { method, headers }, onResponse) => http.request(`http://127.0.0.1:${server.address().port}${url.pathname}`, { method, headers, agent: false }, onResponse));
+  const open = new Set(), set = globalThis.setTimeout, clear = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", (f, ms, ...rest) => { const timer = set(f, ms, ...rest); if (ms === 8000) open.add(timer); return timer; });
+  t.mock.method(globalThis, "clearTimeout", (timer) => { open.delete(timer); return clear(timer); });
+  const start = Date.now();
+  const ask = (path) => guardedFetch(`https://gateway.example${path}`).then((r) => r.text, (err) => err);
+  assert.equal(await ask("/ok"), "hi");
+  for (const path of ["/other-protocol", "/cut", "/nothing"]) assert.ok(await ask(path) instanceof Error, path);
+  for (let i = 0; open.size && i < 100; i++) await new Promise((r) => set(r, 10)); // the connection closes a moment after its answer
+  assert.equal(open.size, 0, "no timer left");
+  assert.ok(Date.now() - start < 5000, "none of them waited for the time limit");
 });
