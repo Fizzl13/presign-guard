@@ -212,13 +212,16 @@ test("the authorization was spent on something else: the id is free once that is
   const first = await sign(w, CHECK, buyer, "pay_0123456789abcdef");
   assert.equal((await send(w, CHECK, encode(first))).status, 402);
   Object.assign(w, { mode: "ok", landed: { ...w.landed, value: "1" } });
-  const again = async () => send(w, CHECK, encode(await sign(w, CHECK, buyer, "pay_0123456789abcdef")));
+  let now; // the payment in the last request
+  const again = async () => send(w, CHECK, encode(now = await sign(w, CHECK, buyer, "pay_0123456789abcdef")));
   const held = await again();
   const { code, reason, check } = await held.json();
   assert.deepEqual([held.status, code, reason], [409, "payment_open", "pending_finality"]);
   assert.deepEqual([check.branch, check.block, check.margin_seconds], ["other_transfer", 5_000_000, 60]);
   assert.deepEqual([check.nonce, check.block_tag], [first.payload.authorization.nonce, "latest"], "the first payment's, not that of the one that came now");
-  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, asset="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", nonce="0x[0-9a-f]{64}", block-tag=latest, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
+  assert.notEqual(now.payload.authorization.nonce, check.nonce);
+  assert.equal(check.nonce_sent, now.payload.authorization.nonce, "and that one next to it");
+  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, asset="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", nonce="0x[0-9a-f]{64}", block-tag=latest, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+, nonce-sent="0x[0-9a-f]{64}"$/);
   assert.equal(w.settles, 1);
   // The count is written after the answer.
   const name = "verdict-evidence presign-guard", entry = () => w.kept.get(nameOf(name));
@@ -228,7 +231,8 @@ test("the authorization was spent on something else: the id is free once that is
   await w.start();
   const free = await again();
   assert.equal(free.status, 200);
-  assert.match(free.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=free, .*margin-seconds=60, observed-seconds=(79|80|81), evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
+  assert.match(free.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=free, .*margin-seconds=60, observed-seconds=(79|80|81), evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+, note="The payment with nonce 0x[0-9a-f]{64} can't go through any more: its nonce went to another transfer\. This says nothing about any other payment\.", nonce-sent="0x[0-9a-f]{64}"$/);
+  assert.ok(free.headers.get("x-payment-id-check").endsWith(`nonce-sent="${now.payload.authorization.nonce}"`));
   // Anyone can read the counts, and they outlive a restart.
   const { payment_verdicts: seen } = await (await fetch(`${w.base}/health`)).json();
   assert.deepEqual([seen.live_scope, ...["pending_finality", "free", "held"].map((v) => seen.verdicts[v].live_count)], ["presign-guard", 1, 1, 0]);

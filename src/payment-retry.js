@@ -33,7 +33,8 @@
 //              unknown refused (409) too. On a network this can't read the same payment may go again, once the request that
 //                      sent it is over: a chain takes it only once, and nothing is ever given there on the
 //                      chain's word
-//            What was read, and where, goes along with every answer it decided: CHECK_HEADER, and `check` in a refusal.
+//            What was read, and where, goes along with every answer it decided: CHECK_HEADER, and `check` in a refusal. With it goes
+//            the nonce of the payment in the request itself, and on a request that got the id what became of the earlier one
 //   paid     settled: the id stays with that purchase, also when its answer is no longer kept
 //   refunded a CCD transfer that was sent back: the same request may go again
 // All of it ends after a week (holdMs); answers are kept for a day (ttlMs). For a payment whose end nobody knew by then, that
@@ -87,7 +88,31 @@ const paymentIdentifierExtension = { [PAYMENT_IDENTIFIER]: declarePaymentIdentif
 // purchase it says on what the id was freed.
 const CHECK_HEADER = "x-payment-id-check";
 const RECHECK_HEADER = "x-payment-id-recheck";
-const checkField = (check) => Object.entries(check).map(([k, v]) => `${k.replace(/_/g, "-")}=${/^\d/.test(v) && typeof v === "string" ? `"${v}"` : v}`).join(", ");
+const checkField = (check) => Object.entries(check).map(([k, v]) => `${k.replace(/_/g, "-")}=${typeof v === "string" && /^\d| /.test(v) ? `"${v}"` : v}`).join(", ");
+// The same in words, for the request that gets the id: not only that it is free, but what became of the payment that was read.
+// Named by its nonce, and nothing about any other one: an id can have more signatures than these two (one of them let go after a
+// week with an unknown end, one that never got as far as being sent), and this request's own payment may fail or hang too. One that
+// ran out leaves its nonce free, so a buyer can sign that nonce again with a later end: there the end is named as well. An agent does
+// what it reads here, so nothing says that signing again is safe.
+const FATES = {
+  expired: ({ valid_before }) => ` and valid-before ${valid_before} ran out unused, so it can't go through any more. This says nothing about any other payment, also not about one with the same nonce.`,
+  cancelled: () => " was cancelled before it was used, so it can't go through any more. This says nothing about any other payment.",
+  other_transfer: () => " can't go through any more: its nonce went to another transfer. This says nothing about any other payment.",
+};
+const noted = (check) => {
+  if (check.verdict === "free" && FATES[check.branch]) return { ...check, note: `The payment with nonce ${check.nonce}${FATES[check.branch](check)}` };
+  if (check.verdict !== "expired_unknown") return check;
+  const one = check.nonce ? `the payment with nonce ${check.nonce}` : "the earlier payment with this id";
+  return { ...check, note: `This service never found out whether ${one} went through, and it still can if it hasn't run out. Look it up before you sign another one.` };
+};
+// The nonce of the payment in this request, next to the one that was read: with a new signature those two differ, and only this
+// service sees both. It is this request's own: whoever hears a kept answer sent another one than the request that it was made for.
+// Whatever a buyer wrote there, only 64 hex digits are repeated.
+const nonceSent = (payment) => {
+  const found = /^(?:0x)?([0-9a-f]{64})$/i.exec(text(payment?.payload?.authorization?.nonce));
+  return found && `0x${found[1].toLowerCase()}`;
+};
+const withSent = (field, nonce) => field.replace(/, nonce-sent="0x[0-9a-f]{64}"$/, "") + (nonce ? `, nonce-sent="${nonce}"` : "");
 const RETENTION_HEADER = "x-payment-retention";
 const KEPT_HEADERS = ["content-type", "payment-response", "cache-control", CHECK_HEADER];
 // What a retry hears that waited for a request that failed: that same answer.
@@ -774,15 +799,18 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     }, wait).unref();
   }
 
-  async function give(res, a, buyer) {
+  // payment: the one in this request.
+  async function give(res, a, buyer, payment) {
     const said = a.recheck && graded(await recheck(buyer, a.recheck, lookMs), a.recheck);
     if (said) res.set(RECHECK_HEADER, checkField({ ...said, decide_by: Math.floor(a.recheck.by / 1000) }));
     // The stored answer carries its PAYMENT-RESPONSE, but nothing is paid now, and this request's own header is never
     // verified: no Fizzl Pass credit for it (src/fizzl-vault.js).
     res.locals.noVaultCredit = true;
     res.status(a.status);
-    for (const [name, value] of Object.entries(a.headers)) res.setHeader(name, value);
-    return res.end(a.says ? JSON.stringify({ ...a.says, retention }) : a.body);
+    const nonce = nonceSent(payment);
+    for (const [name, value] of Object.entries(a.headers)) res.setHeader(name, name === CHECK_HEADER ? withSent(value, nonce) : value);
+    const check = a.says?.check && { ...a.says.check, ...(nonce && { nonce_sent: nonce }) };
+    return res.end(a.says ? JSON.stringify({ ...a.says, ...(check && { check }), retention }) : a.body);
   }
 
   const answerOf = (res, sent, names) => {
@@ -906,14 +934,14 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     // waiting retries, and the others wait for that one.
     for (;;) {
       const a = kept(key);
-      if (a) return give(res, a, buyer);
+      if (a) return give(res, a, buyer, sentNow);
       const busy = used.known(buyer);
       if (busy && busy.request !== request) {
         // Its own answer may be in the store all the same: bought before a restart, or before ids were remembered.
         const own = await inStore(key).catch(none);
-        if (own) { keep(key, own); return give(res, own, buyer); }
+        if (own) { keep(key, own); return give(res, own, buyer, sentNow); }
         const no = busy.state === "running" ? MISMATCH : await decide(key, buyer, request, payment, busy);
-        if (no) return give(res, no, buyer);
+        if (no) return give(res, no, buyer, sentNow);
         continue;
       }
       const first = running.get(key);
@@ -921,9 +949,9 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
       const left = until - now();
       const ended = left <= 0 || waiting >= maxWaiting ? false : await waitFor(first, res, left);
       if (res.destroyed || res.writableEnded) return undefined; // nobody to answer, and nothing is bought for them
-      if (ended.status) return give(res, ended, buyer);
+      if (ended.status) return give(res, ended, buyer, sentNow);
       if (!ended) {
-        return give(res, STILL_RUNNING, buyer);
+        return give(res, STILL_RUNNING, buyer, sentNow);
       }
     }
     let ended;
@@ -952,8 +980,8 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
       if (!answer && spent) answer = await decide(key, buyer, request, payment, await used.reread(buyer));
       Object.assign(mine, { after: before, spent });
     } catch (err) { mine.end(); finish(); throw err; }
-    if (answer) { mine.end(); finish(answer); return give(res, answer, buyer); }
-    if (mine.after?.check) res.set(CHECK_HEADER, checkField(mine.after.check));
+    if (answer) { mine.end(); finish(answer); return give(res, answer, buyer, sentNow); }
+    if (mine.after?.check) res.set(CHECK_HEADER, withSent(checkField(noted(mine.after.check)), nonceSent(sentNow)));
     if (mine.after?.check?.verdict === "free" && mine.after.payment === payment) used.neverWent(sentNow);
     // Hung up meanwhile: go on all the same. A CCD payment is on chain already, so stopping here would lose it.
     const send = res.send.bind(res);
