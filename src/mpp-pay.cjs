@@ -495,9 +495,10 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     if (inFlight.has(paid.nonce)) return notTaken(req, res, route, paid, 'This authorization is already being used.', { why: 'payment_in_use' }).catch(next);
     inFlight.add(paid.nonce);
     const done = () => inFlight.delete(paid.nonce);
-    // A facilitator may refuse a payment with an HTTP error too (@x402/core's VerifyError): its reason counts just the same.
+    // A facilitator may refuse a payment with an HTTP error too (@x402/core's VerifyError): its reason counts just the same. One
+    // that is in trouble (429, 5xx) or doesn't answer goes to the log, below.
     const verdict = () => paid.facilitator.verify(paid.paymentPayload, paid.requirements).catch((err) => {
-      if (!err?.invalidReason) throw err;
+      if (!err?.invalidReason || err.statusCode === 429 || err.statusCode >= 500) throw err;
       return { isValid: false, invalidReason: err.invalidReason, invalidMessage: err.invalidMessage };
     });
     refusalOf(paid.paymentPayload, { before: true }).then((no) => no || verdict()).then((v) => {
@@ -545,7 +546,7 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
         return res;
       };
       next();
-    }, (err) => { done(); log.warn(`MPP verify failed on ${route}: ${err.message}`); return notTaken(req, res, route, paid, 'The payment could not be checked right now. Try again.'); }).catch(next);
+    }, (err) => { done(); log.warn(`MPP verify failed on ${route}: ${err.message}`); return notTaken(req, res, route, paid, 'The payment could not be checked right now. Try again.', { why: err.invalidReason }); }).catch(next);
   }
 
   return { middleware, challengeFor, header, readCredential, methods, tempo: tempoCfg && { chainId: tempoCfg.chainId, network: tempoCfg.name, currency: tempoCfg.currency, recipient: tempoCfg.recipient }, xrpl: xrplCfg && { network: xrplCfg.network, currency: JSON.stringify({ currency: RLUSD_HEX, issuer: xrplCfg.issuer }), recipient: xrplCfg.recipient } };

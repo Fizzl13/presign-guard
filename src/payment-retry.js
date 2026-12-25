@@ -421,7 +421,7 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
     // "Internal Server Error" of it (@x402/mcp). Handed over as a payment that isn't valid, the reason stays there too.
     async notVerified({ error }) {
       if (!mcpCall.getStore()) return;
-      if (!error?.invalidReason) log.warn?.(`[retry] a payment over MCP could not be checked: ${error?.message}`);
+      if (!error?.invalidReason || error.statusCode === 429 || error.statusCode >= 500) log.warn?.(`[retry] a payment over MCP could not be checked: ${JSON.stringify(String(error?.message).slice(0, 200))}`);
       return { recovered: true, result: { isValid: false, invalidReason: text(error?.message) } };
     },
     // How this payment stands: "used" when it gave its answer already, here or at another Fizzl service on this store, "in_use"

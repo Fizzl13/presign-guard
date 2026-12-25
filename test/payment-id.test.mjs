@@ -879,10 +879,13 @@ test("a paid MCP tool: a facilitator that refuses with an HTTP error, or gives n
     fault = new FacilitatorResponseError("not JSON");
     lines.length = 0;
     assert.deepEqual((([no, over]) => [no.status, over.error])(await both()), [502, "not JSON"], "over HTTP that stays x402's own answer");
-    assert.deepEqual(lines, ["[retry] a payment over MCP could not be checked: not JSON"], "a facilitator in trouble can be seen in the log");
+    assert.deepEqual(lines, ["[retry] a payment over MCP could not be checked: \"not JSON\""], "a facilitator in trouble can be seen in the log");
     fault = new VerifyError(400, { isValid: false, invalidReason: "insufficient_funds" });
     assert.equal((await both())[1].error, "insufficient_funds");
     assert.equal(lines.length, 1, "a payment that is refused is no trouble");
+    fault = new VerifyError(500, { isValid: false, invalidReason: "unexpected_verify_error", invalidMessage: "HTTP request\nfailed" });
+    assert.equal((await both())[1].error, "unexpected_verify_error: HTTP request\nfailed");
+    assert.equal(lines[1], "[retry] a payment over MCP could not be checked: \"unexpected_verify_error: HTTP request\\nfailed\"");
     assert.equal(s.counts().served, 0);
   } finally { s.close(); }
 });
