@@ -21,7 +21,10 @@
 //   branch            unused, expired, cancelled, other_transfer or this_payment
 //   verdict           held (unused and still valid), pending_finality (no payment, but inside the margin), free, paid, or
 //                     paid_provisional (paid, inside the margin)
-//   network, block, block_time     where it was read; block_time in seconds
+//   network, asset, nonce          which authorization was read: of the buyer's own address (the id is only his), on that token
+//                     contract. A new signature with the same id has another nonce, and the chain says something else about that one
+//   block_tag, block, block_time   where it was read: the node's latest block, not a finalized one, so the margin below is
+//                     what stands between; block_time in seconds
 //   valid_before      unused and expired: the payment's own validBefore, which the count starts from (left out when it is
 //                     longer than the 15 digits a number in a structured header may have: "for ever")
 //   event_block, event_block_time   the others: the block that used or cancelled the authorization; the count starts there
@@ -45,6 +48,12 @@ const MARGIN = 60, MAX_OFF = 300, LONGEST = 999_999_999_999_999;
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const word = (hex) => hex.toLowerCase().replace(/^0x/, '').padStart(64, '0');
 const hex = (n) => `0x${Math.max(0, Math.floor(n)).toString(16)}`;
+
+// Which payment (describePayment) it was about, for a buyer who knows his own address; and that with the end of it, for one who
+// looks it up himself: not used yet says nothing before validBefore is more than the margin ago.
+const namesOf = ({ network, asset, nonce }) => ({ network, asset, nonce });
+const endOf = ({ validBefore }) => (validBefore <= LONGEST ? { valid_before: validBefore } : {});
+const lookUp = (p) => ({ ...namesOf(p), ...endOf(p) });
 
 // Which authorization a payment carries, by what is signed and by the server's own option, never by what the buyer's payload
 // says around it: the same one has the same name here, however it was written. null: it carries none, as on every network but
@@ -132,8 +141,8 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
       const from = event ? event.time : p.validBefore;
       const observed = latest.time - from;
       const settled = observed > MARGIN;
-      const since = event ? { event_block: event.number, event_block_time: event.time } : p.validBefore <= LONGEST ? { valid_before: p.validBefore } : {};
-      const at = { network: p.network, block: latest.number, block_time: latest.time, ...since, margin_rule: 'more_than', margin_seconds: MARGIN, observed_seconds: Math.max(observed, 0) };
+      const since = event ? { event_block: event.number, event_block_time: event.time } : endOf(p);
+      const at = { ...namesOf(p), block_tag: 'latest', block: latest.number, block_time: latest.time, ...since, margin_rule: 'more_than', margin_seconds: MARGIN, observed_seconds: Math.max(observed, 0) };
       if (end) return { ...end, check: { branch, verdict: settled ? 'paid' : 'paid_provisional', ...at } };
       if (settled) return { state: 'never', check: { branch, verdict: 'free', ...at } };
       return { state: 'open', until: from + MARGIN, check: { branch, verdict: branch === 'unused' ? 'held' : 'pending_finality', ...at } };
@@ -189,4 +198,4 @@ function createRail({ rpcs = RPCS, fetchImpl = (...args) => globalThis.fetch(...
   };
 }
 
-export { createRail, describePayment, authorizationOf, RPCS, MARGIN };
+export { createRail, describePayment, lookUp, authorizationOf, RPCS, MARGIN };

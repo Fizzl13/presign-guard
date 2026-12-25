@@ -209,14 +209,16 @@ test("the authorization was spent on something else: the id is free once that is
   const w = await world(t);
   const buyer = privateKeyToAccount(generatePrivateKey());
   w.mode = "lost";
-  assert.equal((await send(w, CHECK, encode(await sign(w, CHECK, buyer, "pay_0123456789abcdef")))).status, 402);
+  const first = await sign(w, CHECK, buyer, "pay_0123456789abcdef");
+  assert.equal((await send(w, CHECK, encode(first))).status, 402);
   Object.assign(w, { mode: "ok", landed: { ...w.landed, value: "1" } });
   const again = async () => send(w, CHECK, encode(await sign(w, CHECK, buyer, "pay_0123456789abcdef")));
   const held = await again();
   const { code, reason, check } = await held.json();
   assert.deepEqual([held.status, code, reason], [409, "payment_open", "pending_finality"]);
   assert.deepEqual([check.branch, check.block, check.margin_seconds], ["other_transfer", 5_000_000, 60]);
-  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
+  assert.deepEqual([check.nonce, check.block_tag], [first.payload.authorization.nonce, "latest"], "the first payment's, not that of the one that came now");
+  assert.match(held.headers.get("x-payment-id-check"), /^branch=other_transfer, verdict=pending_finality, network=eip155:8453, asset="0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", nonce="0x[0-9a-f]{64}", block-tag=latest, block=5000000, .*observed-seconds=\d+, evidence=test_only, live-count=0, live-scope=presign-guard, verdict-version=1, live-since=\d+, live-as-of=\d+$/);
   assert.equal(w.settles, 1);
   // The count is written after the answer.
   const name = "verdict-evidence presign-guard", entry = () => w.kept.get(nameOf(name));

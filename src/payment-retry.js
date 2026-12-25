@@ -78,7 +78,7 @@
 // In memory, and with a store (src/answer-store.js) also outside this process, so a restart doesn't lose them.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { authorizationOf } from "./payment-rail.js";
+import { authorizationOf, lookUp } from "./payment-rail.js";
 import { createPaymentLock, keyOf, endOf, AMBIGUOUS } from "./payment-lock.js";
 import { PAYMENT_IDENTIFIER, declarePaymentIdentifierExtension, extractPaymentIdentifier } from "@x402/extensions/payment-identifier";
 
@@ -186,8 +186,10 @@ function notAgain(res, { standing = null, own = null, retention } = {}) {
 }
 const iso = (ms) => new Date(Math.min(ms, 253_402_300_799_000)).toISOString(); // up to the year 9999
 const unreadable = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and this service can't tell whether it went through. Nothing was charged for this one. Look that payment up in your wallet: if it did not go through, send this request with a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "not_readable", held_until: iso(heldUntil) });
-const unclear = (heldUntil) => refusal({ error: `An earlier payment with this id was sent, and what the chain shows doesn't tell whether it went through. Nothing was charged for this one. Send the same request again in a minute. If this stays, look that payment up in your wallet: if it did not go through, use a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "chain_unclear", held_until: iso(heldUntil) }, { "retry-after": "30" });
-const NO_NODE = refusal({ error: "An earlier payment with this id was sent, and this service can't look up right now whether it went through. Nothing was charged for this one. Send the same request again in a minute; to buy it separately now, use a new payment id.", code: "payment_unknown", reason: "chain_not_read" }, { "retry-after": "30" });
+// terms: of that earlier payment (the rail's). The buyer can look it up on chain himself, but only by its own nonce: the payment
+// he sends now with the same id may be another one.
+const unclear = (heldUntil, terms) => refusal({ error: `An earlier payment with this id was sent, and what the chain shows doesn't tell whether it went through. Nothing was charged for this one. Send the same request again in a minute. If this stays, look that payment up in your wallet: if it did not go through, use a new payment id. This id is held until ${iso(heldUntil)}; that is this service's own limit, not proof that the payment failed.`, code: "payment_unknown", reason: "chain_unclear", held_until: iso(heldUntil), earlier_payment: lookUp(terms) }, { "retry-after": "30" });
+const noNode = (terms) => refusal({ error: "An earlier payment with this id was sent, and this service can't look up right now whether it went through. Nothing was charged for this one. Send the same request again in a minute; to buy it separately now, use a new payment id.", code: "payment_unknown", reason: "chain_not_read", earlier_payment: lookUp(terms) }, { "retry-after": "30" });
 const NO_STORE = refusal({ error: "This service can't look up right now what this payment id was used for, or its answer. Nothing was charged for this one. Send the same request again in a few seconds.", code: "payment_unknown", reason: "no_store" }, { "retry-after": "10" });
 const STILL_RUNNING = refusal({ error: "This purchase is still running. Send the same request again in a few seconds for its answer; it is not charged twice.", code: "payment_id_in_use", reason: "still_running" }, { "retry-after": "10" });
 const SETTLING = refusal({ error: "An earlier request with this payment id may still be settling its payment. Nothing was charged for this one. Send the same request again in a few seconds.", code: "payment_open", reason: "still_settling" }, { "retry-after": "10" });
@@ -829,7 +831,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
     const own = async () => { const a = await inStore(key); if (a) keep(key, a); return a; };
     if (before === UNREAD) return NO_STORE;
     if (before?.state === "sent" && !before.over && now() >= holdEnds(before)) {
-      Object.assign(before, { over: true, check: graded({ verdict: "expired_unknown", held_until: Math.floor(holdEnds(before) / 1000) }, before) });
+      Object.assign(before, { over: true, check: graded({ verdict: "expired_unknown", held_until: Math.floor(holdEnds(before) / 1000), ...(before.terms && lookUp(before.terms)) }, before) });
     }
     if (!before || before.over) {
       // Again, for when the store couldn't take it then.
@@ -890,7 +892,7 @@ function createPaymentRetry({ ttlMs = 86_400_000, holdMs = 7 * 86_400_000, remem
       return answer;
     }
     if (is.state === "open") return openUntil(is.until, now(), is.check);
-    if (before.terms) return is.unclear ? unclear(holdEnds(before)) : NO_NODE;
+    if (before.terms) return is.unclear ? unclear(holdEnds(before), before.terms) : noNode(before.terms);
     if (before.payment !== payment) return unreadable(holdEnds(before));
     // The chain takes it only once. But not while another process may still be settling it: then both could hear "settled". One
     // that stopped meanwhile never says so.
