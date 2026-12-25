@@ -495,7 +495,12 @@ function createMppPay({ secret, realm, recipient, routes, facilitator, noteSent 
     if (inFlight.has(paid.nonce)) return notTaken(req, res, route, paid, 'This authorization is already being used.', { why: 'payment_in_use' }).catch(next);
     inFlight.add(paid.nonce);
     const done = () => inFlight.delete(paid.nonce);
-    refusalOf(paid.paymentPayload, { before: true }).then((no) => no || paid.facilitator.verify(paid.paymentPayload, paid.requirements)).then((v) => {
+    // A facilitator may refuse a payment with an HTTP error too (@x402/core's VerifyError): its reason counts just the same.
+    const verdict = () => paid.facilitator.verify(paid.paymentPayload, paid.requirements).catch((err) => {
+      if (!err?.invalidReason) throw err;
+      return { isValid: false, invalidReason: err.invalidReason, invalidMessage: err.invalidMessage };
+    });
+    refusalOf(paid.paymentPayload, { before: true }).then((no) => no || verdict()).then((v) => {
       if (v?.says) { done(); return stop(res, v); }
       if (!v || !v.isValid) { done(); return notTaken(req, res, route, paid, `Payment not accepted: ${(v && (v.invalidMessage || v.invalidReason)) || 'invalid'}.`, { why: v?.invalidReason }); }
       // xrpl: the payer is the Payment's account; a credential that names another source is someone else's Payment.

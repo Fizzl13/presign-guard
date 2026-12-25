@@ -10,6 +10,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactEvmScheme as ExactEvmClient } from "@x402/evm/exact/client";
 import { x402Client } from "@x402/core/client";
 import { FacilitatorResponseError } from "@x402/core/server";
+import { VerifyError } from "@x402/core/types";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, createUsedIds, paymentIdentifierExtension } from "../src/payment-retry.js";
@@ -854,7 +855,8 @@ test("a paid MCP tool: a payment that may have paid already gets the reason as a
 
 test("a paid MCP tool: a facilitator that refuses with an HTTP error, or gives no answer: the reason stays, as over HTTP", async () => {
   let fault;
-  const s = await boot({ onVerify: async () => { throw fault; } });
+  const lines = [];
+  const s = await boot({ onVerify: async () => { throw fault; }, log: { warn: (line) => lines.push(line) } });
   const accepts = await s.server.buildPaymentRequirements({ scheme: "exact", price: "$0.01", network: BASE, payTo: PAY_TO });
   const run = createPaymentWrapper(s.server, { accepts, resource: { url: "mcp://tool/signal", description: "test" } })(async () => { throw new Error("no work for a payment that isn't valid"); });
   try {
@@ -875,7 +877,12 @@ test("a paid MCP tool: a facilitator that refuses with an HTTP error, or gives n
       assert.deepEqual([http.status, no.code, no.reason, says.code, says.reason, "accepts" in says], [409, code, reason, code, reason, false], why + words);
     }
     fault = new FacilitatorResponseError("not JSON");
+    lines.length = 0;
     assert.deepEqual((([no, over]) => [no.status, over.error])(await both()), [502, "not JSON"], "over HTTP that stays x402's own answer");
+    assert.deepEqual(lines, ["[retry] a payment over MCP could not be checked: not JSON"], "a facilitator in trouble can be seen in the log");
+    fault = new VerifyError(400, { isValid: false, invalidReason: "insufficient_funds" });
+    assert.equal((await both())[1].error, "insufficient_funds");
+    assert.equal(lines.length, 1, "a payment that is refused is no trouble");
     assert.equal(s.counts().served, 0);
   } finally { s.close(); }
 });

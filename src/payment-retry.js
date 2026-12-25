@@ -420,7 +420,9 @@ function createUsedIds({ holdMs = 7 * 86_400_000, rememberMs = 7 * 86_400_000, a
     // A facilitator may refuse a payment with an HTTP error, or not answer. Over HTTP the 402 says so; the MCP library makes
     // "Internal Server Error" of it (@x402/mcp). Handed over as a payment that isn't valid, the reason stays there too.
     async notVerified({ error }) {
-      if (mcpCall.getStore()) return { recovered: true, result: { isValid: false, invalidReason: text(error?.message) } };
+      if (!mcpCall.getStore()) return;
+      if (!error?.invalidReason) log.warn?.(`[retry] a payment over MCP could not be checked: ${error?.message}`);
+      return { recovered: true, result: { isValid: false, invalidReason: text(error?.message) } };
     },
     // How this payment stands: "used" when it gave its answer already, here or at another Fizzl service on this store, "in_use"
     // when another request has it now, "forgotten" when it ran out so long ago that nobody here would know, else null. A slow
