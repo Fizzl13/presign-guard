@@ -10,6 +10,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { ExactEvmScheme as ExactEvmClient } from "@x402/evm/exact/client";
 import { x402Client } from "@x402/core/client";
 import { FacilitatorResponseError } from "@x402/core/server";
+import { VerifyError } from "@x402/core/types";
 import { appendPaymentIdentifierToExtensions } from "@x402/extensions/payment-identifier";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { createPaymentRetry, createUsedIds, paymentIdentifierExtension } from "../src/payment-retry.js";
@@ -819,7 +820,7 @@ test("a paid MCP tool: a payment that may have paid already gets the reason as a
     assert.deepEqual(rest, unclear);
     assert.match(error, /it isn't known whether it went through/);
     settling = async () => {}; settles = false;
-    for (reason of ["", "duplicate_settlement", "already_settling", "invalid_exact_evm_failed_to_get_receipt", "invalid_exact_evm_transfer_event_mismatch", "invalid_exact_evm_failed_to_execute_transfer", "settle_exact_svm_block_height_exceeded", "smart_wallet_deployment_failed", "unexpected_settle_error", "invalid_exact_evm_transaction_failed", "invalid_exact_svm_transaction_failed", "transaction_failed", "settlement_failed", "invalid_exact_avm_confirmation_failed", "settle_exact_stellar_transaction_submission_retryable", "post_settlement_transfer_not_confirmed", "unknown_settlement_error", "transaction_failed: Connection closed", "transaction_failed: tesSUCCESS", "transaction_failed: tefPAST_SEQ", "transaction_failed: Transaction failed, temBAD_AMOUNT: Malformed: Bad amount.", "transaction_failed: The latest ledger sequence 12 is greater than the transaction's LastLedgerSequence (11). Preliminary result: tefMAX_LEDGER"]) assert.deepEqual(says(await one(await sign()))[1], unclear, reason);
+    for (reason of ["", "duplicate_settlement", "already_settling", "settle_failed", "settle_failed: busy", "unknown_error: busy", "invalid_exact_evm_failed_to_get_receipt", "invalid_exact_evm_transfer_event_mismatch", "invalid_exact_evm_failed_to_execute_transfer", "settle_exact_svm_block_height_exceeded", "smart_wallet_deployment_failed", "unexpected_settle_error", "invalid_exact_evm_transaction_failed", "invalid_exact_svm_transaction_failed", "transaction_failed", "settlement_failed", "invalid_exact_avm_confirmation_failed", "settle_exact_stellar_transaction_submission_retryable", "post_settlement_transfer_not_confirmed", "unknown_settlement_error", "transaction_failed: Connection closed", "transaction_failed: tesSUCCESS", "transaction_failed: tefPAST_SEQ", "transaction_failed: Transaction failed, temBAD_AMOUNT: Malformed: Bad amount.", "transaction_failed: The latest ledger sequence 12 is greater than the transaction's LastLedgerSequence (11). Preliminary result: tefMAX_LEDGER"]) assert.deepEqual(says(await one(await sign()))[1], unclear, reason);
     reason = "invalid_exact_evm_nonce_already_used";
     assert.deepEqual(says(await one(await sign()))[1], { code: "payment_already_used", reason: "used_on_chain" });
     refuses = reason;
@@ -850,6 +851,43 @@ test("a paid MCP tool: a payment that may have paid already gets the reason as a
     for (const call of [one, two]) for (const payment of [paid, await sign(from / 1000 + 300)]) assert.deepEqual(says(await call(payment))[1], { code: "payment_unknown", reason: "retention_expired" });
     assert.equal(told.length, times, "before any work");
   } finally { s.close(); t.close(); }
+});
+
+test("a paid MCP tool: a facilitator that refuses with an HTTP error, or gives no answer: the reason stays, as over HTTP", async () => {
+  let fault;
+  const lines = [];
+  const s = await boot({ onVerify: async () => { throw fault; }, log: { warn: (line) => lines.push(line) } });
+  const accepts = await s.server.buildPaymentRequirements({ scheme: "exact", price: "$0.01", network: BASE, payTo: PAY_TO });
+  const run = createPaymentWrapper(s.server, { accepts, resource: { url: "mcp://tool/signal", description: "test" } })(async () => { throw new Error("no work for a payment that isn't valid"); });
+  try {
+    const url = `${s.base}/signal/BTC-USDT`;
+    const both = async () => {
+      const header = await pay(url, privateKeyToAccount(generatePrivateKey())), payment = JSON.parse(Buffer.from(header, "base64").toString());
+      return [await get(url, header), (await s.retry.overMcp(payment, () => run({}, { _meta: { "x402/payment": payment } }))).structuredContent];
+    };
+    for (const why of ["invalid_exact_evm_payload_authorization_valid_before: valid before expired: 1", "Facilitator verify failed (503): busy"]) {
+      fault = new Error(why);
+      const [http, says] = await both();
+      const offer = JSON.parse(Buffer.from(http.headers.get("payment-required"), "base64").toString());
+      assert.deepEqual([http.status, offer.error, says.error, says.accepts], [402, why, why, accepts]);
+    }
+    for (const [why, code, reason] of [["invalid_exact_evm_nonce_already_used", "payment_already_used", "used_on_chain"], ["permit2_invalid_nonce", "payment_already_used", "used_on_chain"], ["duplicate_settlement", "payment_unknown", "settlement_unclear"], ["already_settling", "payment_unknown", "settlement_unclear"]]) for (const words of ["", ": in the facilitator's own words"]) {
+      fault = new Error(why + words);
+      const [http, says] = await both(), no = await http.json();
+      assert.deepEqual([http.status, no.code, no.reason, says.code, says.reason, "accepts" in says], [409, code, reason, code, reason, false], why + words);
+    }
+    fault = new FacilitatorResponseError("not JSON");
+    lines.length = 0;
+    assert.deepEqual((([no, over]) => [no.status, over.error])(await both()), [502, "not JSON"], "over HTTP that stays x402's own answer");
+    assert.deepEqual(lines, ["[retry] a payment over MCP could not be checked: \"not JSON\""], "a facilitator in trouble can be seen in the log");
+    fault = new VerifyError(400, { isValid: false, invalidReason: "insufficient_funds" });
+    assert.equal((await both())[1].error, "insufficient_funds");
+    assert.equal(lines.length, 1, "a payment that is refused is no trouble");
+    fault = new VerifyError(500, { isValid: false, invalidReason: "unexpected_verify_error", invalidMessage: "HTTP request\nfailed" });
+    assert.equal((await both())[1].error, "unexpected_verify_error: HTTP request\nfailed");
+    assert.equal(lines[1], "[retry] a payment over MCP could not be checked: \"unexpected_verify_error: HTTP request\\nfailed\"");
+    assert.equal(s.counts().served, 0);
+  } finally { s.close(); }
 });
 
 test("a used payment on a route that costs nothing changes nothing there, and one that can't be read gets its 402", async () => {

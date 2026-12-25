@@ -173,6 +173,8 @@ test("lists the free quick checks and the paid tools with their prices", async (
   assert.deepEqual(tools.find((t) => t.name === "screen_wallet").inputSchema.required, ["address"]);
   assert.match(tools.find((t) => t.name === "presign_check").description, /\$0\.01/);
   assert.match(tools.find((t) => t.name === "presign_check_explain").description, /\$0\.03/);
+  // Only HTTP takes the XRP Ledger and NEAR.
+  for (const t of tools) assert.doesNotMatch(t.description, /via x402 in [^)]*(RLUSD|XRP|NEAR)/, t.name);
   assert.deepEqual(tools.find((t) => t.name === "presign_check").inputSchema.required.sort(), ["type"], "chainId is only required for EVM checks (parseRequest enforces it), not for type xrpl");
   assertAnnotated(tools);
   await client.close();

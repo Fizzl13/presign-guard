@@ -412,7 +412,7 @@ app.use((req, res, next) => { if (isPackRoute(req)) res.locals.noVaultCredit = t
 app.use(vault.creditBack());
 app.get("/v1/vault", vault.balanceHandler());
 const allowFreeQuick = async (ip, req) => { const { key, factor } = await limitKeyOf(passVerifier, req, ip); return freeLimiter(key, factor); };
-app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, xrpl: XRPL, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: PAY_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore, overMcp: (payment, call) => paymentRetry.overMcp(payment, call) }));
+app.use(createMcpRouter({ resourceServer, network: NETWORK, payTo: PAY_TO, solana: SOLANA, algorand: ALGORAND, stellar: STELLAR, xlayer: XLAYER, monad: MONAD, extraEvm: PAY_EVM, signer: SIGNER, publicUrl: PUBLIC_URL, limiter: freeLimiter, feedback, pass: passVerifier, vault, credits: creditStore, overMcp: (payment, call) => paymentRetry.overMcp(payment, call) }));
 // Free token verdict over HTTP, also for the live demo on fizzl.eu (CORS), before the paywall.
 app.use("/v1/token/quick", fizzlCors);
 app.use(createTokenQuickRouter({ allowFree: allowFreeQuick }));
