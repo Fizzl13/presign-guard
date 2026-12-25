@@ -1,7 +1,7 @@
 // src/payment-rail.js: what the chain says of one payment, against a node made of plain objects.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRail, describePayment, authorizationOf } from "../src/payment-rail.js";
+import { createRail, describePayment, lookUp, authorizationOf } from "../src/payment-rail.js";
 
 const NET = "eip155:8453";
 const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -107,7 +107,7 @@ test("cancelled after it had expired: found too, and free once that is a minute 
 });
 
 test("check: where it was read, in the chain's own time", async () => {
-  const at = { network: NET, block: 5_000_000, margin_rule: "more_than", margin_seconds: 60 };
+  const at = { network: NET, asset: USDC, nonce: NONCE, block_tag: "latest", block: 5_000_000, margin_rule: "more_than", margin_seconds: 60 };
   assert.deepEqual((await node({ age: 361 }).ask()).check, { branch: "expired", verdict: "free", ...at, block_time: SENT + 361, valid_before: SENT + 300, observed_seconds: 61 });
   assert.deepEqual((await node({ age: 299 }).ask()).check, { branch: "unused", verdict: "held", ...at, block_time: SENT + 299, valid_before: SENT + 300, observed_seconds: 0 });
   // The block of the event, a block every 2 s: 10 s after the payment was sent.
@@ -117,6 +117,26 @@ test("check: where it was read, in the chain's own time", async () => {
   assert.deepEqual((await node({ age: 60, used: true, tx: [event(USED), transfer(OTHER, 10000)] }).ask()).check, { branch: "other_transfer", verdict: "pending_finality", ...event10 });
   // "For ever" has more digits than a number in a structured header may have.
   for (const [validBefore, there] of [[999_999_999_999_999, true], [1e15, false], [Number(2n ** 256n - 1n), false]]) assert.equal("valid_before" in (await node({ age: 60 }).ask({ ...terms, validBefore })).check, there);
+});
+
+test("check: names the authorization that was read, by its own nonce", async () => {
+  // Two signatures for one payment id have a nonce each, and the chain can say something else about either.
+  const second = `0x${"08".repeat(32)}`;
+  const one = node({ age: 400 });
+  for (const nonce of [NONCE, second]) {
+    const { check: c } = await one.ask({ ...terms, nonce });
+    assert.deepEqual([c.network, c.asset, c.nonce, c.verdict], [NET, USDC, nonce, "free"]);
+    const call = one.seen.filter(([, method]) => method === "eth_call").at(-1)[2];
+    assert.equal(call[0].to, c.asset);
+    assert.ok(call[0].data.endsWith(c.nonce.slice(2)), "the nonce in it is the one that was asked about");
+    assert.equal(Number(call[1]), c.block, "at the block that it names");
+    assert.equal(one.seen.find(([, method]) => method === "eth_getBlockByNumber")[2][0], c.block_tag);
+  }
+});
+
+test("what somebody needs to look a payment up himself: its names and its end, and neither the payer nor an endless number", () => {
+  assert.deepEqual(lookUp({ ...terms, nonce: NONCE, validBefore: 999_999_999_999_999 }), { network: NET, asset: USDC, nonce: NONCE, valid_before: 999_999_999_999_999 });
+  assert.deepEqual(lookUp({ ...terms, nonce: NONCE, validBefore: 1e15 }), { network: NET, asset: USDC, nonce: NONCE });
 });
 
 test("check: whoever does the subtraction again gets observed_seconds, and the rule gives the verdict", async () => {

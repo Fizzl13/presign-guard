@@ -27,9 +27,14 @@ const chain = (says = { state: "open", until: Math.floor(Date.now() / 1000) + 30
   return rail;
 };
 // What src/payment-rail.js says with an answer, and how that reads in X-Payment-Id-Check.
+const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", FIRST = `0x${"0a".repeat(32)}`;
+// The nonce that a payment header (pay) carries, and how the payment that it is reads in a header.
+const nonceIn = (header) => JSON.parse(Buffer.from(header, "base64")).payload.authorization.nonce;
+const endIn = (header) => Number(JSON.parse(Buffer.from(header, "base64")).payload.authorization.validBefore);
+const named = (header) => `network=${BASE}, asset="${USDC}", nonce="${nonceIn(header)}", valid-before=${endIn(header)}`;
 const byDate = (branch) => ["unused", "expired"].includes(branch);
-const checked = (branch, verdict, observed, block_time = 1_800_000_000) => ({ branch, verdict, network: BASE, block: 45_000_000, block_time, ...(byDate(branch) ? { valid_before: block_time - observed } : { event_block: 44_999_000, event_block_time: block_time - observed }), margin_rule: "more_than", margin_seconds: 60, observed_seconds: observed });
-const field = (branch, verdict, observed, time = 1_800_000_000) => `branch=${branch}, verdict=${verdict}, network=${BASE}, block=45000000, block-time=${time}, ${byDate(branch) ? `valid-before=${time - observed}` : `event-block=44999000, event-block-time=${time - observed}`}, margin-rule=more_than, margin-seconds=60, observed-seconds=${observed}`;
+const checked = (branch, verdict, observed, block_time = 1_800_000_000) => ({ branch, verdict, network: BASE, asset: USDC, nonce: FIRST, block_tag: "latest", block: 45_000_000, block_time, ...(byDate(branch) ? { valid_before: block_time - observed } : { event_block: 44_999_000, event_block_time: block_time - observed }), margin_rule: "more_than", margin_seconds: 60, observed_seconds: observed });
+const field = (branch, verdict, observed, time = 1_800_000_000) => `branch=${branch}, verdict=${verdict}, network=${BASE}, asset="${USDC}", nonce="${FIRST}", block-tag=latest, block=45000000, block-time=${time}, ${byDate(branch) ? `valid-before=${time - observed}` : `event-block=44999000, event-block-time=${time - observed}`}, margin-rule=more_than, margin-seconds=60, observed-seconds=${observed}`;
 const outside = new AsyncResource("another request"); // code run in it belongs to no request here
 // Redis as src/answer-store.js offers it, shared by "processes".
 const shared = (now = Date.now) => {
@@ -1888,6 +1893,26 @@ test("the chain was read, but leaves doubt: the refusal says that, and how long 
   } finally { s.close(); }
 });
 
+test("nobody can say how the earlier payment ended: the refusal names that payment, not the one that came now", async () => {
+  for (const [says, reason] of [[{ state: "unknown", unclear: true }, "chain_unclear"], [{ state: "unknown" }, "chain_not_read"]]) {
+    const store = shared();
+    const [s, two] = [await boot({ settleOk: () => false, rail: chain(says), store }), await boot({ rail: chain(says), store })];
+    try {
+      const buyer = privateKeyToAccount(generatePrivateKey()), id = "pay_0123456789abcdef", url = `${s.base}/signal/BTC-USDT`;
+      const first = await pay(url, buyer, id), second = await pay(url, buyer, id);
+      assert.notEqual(nonceIn(first), nonceIn(second));
+      await get(url, first);
+      // The same payment, another one with the same id, and that one at another process.
+      for (const [at, header] of [[s, first], [s, second], [two, second]]) {
+        const r = await get(`${at.base}/signal/BTC-USDT`, header), body = await r.json();
+        assert.deepEqual([r.status, body.reason, body.earlier_payment, r.headers.get("x-payment-id-check")], [409, reason, { network: BASE, asset: USDC, nonce: nonceIn(first), valid_before: endIn(first) }, null]);
+        assert.ok(!JSON.stringify(body).toLowerCase().includes(buyer.address.slice(2).toLowerCase()), "the buyer knows his own address");
+      }
+      assert.equal(two.counts().settled, 0);
+    } finally { s.close(); two.close(); }
+  }
+});
+
 test("a payment that landed without an answer to give: the refusal says where that was read", async () => {
   let settles = false;
   const s = await boot({ settleOk: () => settles, rail: chain({ state: "landed", tx: "0xabc", check: checked("this_payment", "paid", 90) }) });
@@ -2093,13 +2118,13 @@ test("an id that is let go after its week, and a payment that somebody else sent
   const s = await boot({ settleOk: () => false, store, now, evidence, rail: chain({ state: "unknown" }) });
   try {
     const url = `${s.base}/signal/BTC-USDT`;
-    const ask = async (buyer) => { const r = await get(url, await pay(url, buyer, id)); return [r.status, undated(r.headers.get("x-payment-id-check"))]; };
+    const ask = async (buyer, header) => { const r = await get(url, header ?? await pay(url, buyer, id)); return [r.status, undated(r.headers.get("x-payment-id-check"))]; };
     for (const before of [0, 1]) {
-      const buyer = privateKeyToAccount(generatePrivateKey());
-      await ask(buyer);
+      const buyer = privateKeyToAccount(generatePrivateKey()), first = await pay(url, buyer, id);
+      await ask(buyer, first);
       const until = (clock += 7 * day) / 1000;
       await evidence.refresh();
-      assert.deepEqual(await ask(buyer), [402, `verdict=expired_unknown, held-until=${until}${seen(before)}`]);
+      assert.deepEqual(await ask(buyer), [402, `verdict=expired_unknown, held-until=${until}, ${named(first)}${seen(before)}`]);
     }
   } finally { s.close(); }
   let work = "fail";
@@ -2354,13 +2379,14 @@ test("a payment whose end nobody knows holds its id for a week; for a week after
     const s = await start();
     try {
       const buyer = privateKeyToAccount(generatePrivateKey()), id = "pay_0123456789abcdef";
-      const ask = async (at, pair = "BTC-USDT") => { const url = `${at.base}/signal/${pair}`; const res = await get(url, await pay(url, buyer, id)); return [res.status, res.headers.get("x-payment-id-check"), await res.json()]; };
-      assert.deepEqual((await ask(s)).slice(0, 2), [402, null]);
+      const ask = async (at, pair = "BTC-USDT", header) => { const url = `${at.base}/signal/${pair}`; const res = await get(url, header ?? await pay(url, buyer, id)); return [res.status, res.headers.get("x-payment-id-check"), await res.json()]; };
+      const first = await pay(`${s.base}/signal/BTC-USDT`, buyer, id);
+      assert.deepEqual((await ask(s, "BTC-USDT", first)).slice(0, 2), [402, null]);
       clock = from + 7 * day - 1;
       const [status, , body] = await ask(s);
       assert.equal(status, 409);
       if (body.held_until) assert.equal(body.held_until, new Date(from + 7 * day).toISOString());
-      const free = [402, `verdict=expired_unknown, held-until=${from / 1000 + 7 * 86_400}`];
+      const free = [402, `verdict=expired_unknown, held-until=${from / 1000 + 7 * 86_400}${rail ? `, ${named(first)}` : ""}`]; // which payment that was, for whoever wants to look himself
       clock = from + 14 * day - 1;
       const asked = rail?.asked.length;
       const two = await start();
