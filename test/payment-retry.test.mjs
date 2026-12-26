@@ -105,8 +105,8 @@ test("a stored answer earns no Fizzl Pass credit, whatever its header says", asy
     assert.ok(once > 0, "the payment itself earns credit");
     const other = JSON.parse(Buffer.from(header, "base64").toString());
     other.accepted.amount = "1000000000";
-    for (const h of [header, Buffer.from(JSON.stringify(other)).toString("base64")]) {
-      assert.equal((await get(url, h)).status, 200);
+    for (const [h, status] of [[header, 200], [Buffer.from(JSON.stringify(other)).toString("base64"), 409]]) { // not on other terms
+      assert.equal((await get(url, h)).status, status);
       await settle();
       assert.equal(await store.balance([wallet]), once);
     }
