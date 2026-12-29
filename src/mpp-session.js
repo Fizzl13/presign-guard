@@ -83,7 +83,7 @@ export function createMppSession({ operatorKey, recipient, secret, realm, routes
   const mppx = create({
     secretKey,
     realm,
-    methods: [tempo.session({ account, recipient, operator: account.address, chainId, currency: known.currency, store, settlementSchedule, suggestedDeposit })],
+    methods: [tempo.session({ account, recipient, operator: account.address, chainId, currencies: [known.currency], store, settlementSchedule, suggestedDeposit })],
   });
 
   const prices = new Map(Object.entries(routes).map(([route, price]) => [route, String(price).replace(/^\$/, "")]));
