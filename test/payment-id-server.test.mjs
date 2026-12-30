@@ -134,7 +134,7 @@ const encode = (p) => ({ "payment-signature": Buffer.from(JSON.stringify(p)).toS
 async function sign(w, route, buyer, id) {
   const asked = decode((await send(w, route)).headers.get("payment-required"));
   const payment = await new x402Client().register(BASE, new ExactEvmScheme(buyer)).createPaymentPayload({ ...asked, accepts: asked.accepts.filter((a) => a.network === BASE) });
-  appendPaymentIdentifierToExtensions(payment.extensions, id);
+  if (id) appendPaymentIdentifierToExtensions(payment.extensions, id);
   return payment;
 }
 const CHECK = { path: "/v1/check", body: { type: "approval", chainId: 8453, token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", spender: "0x2222222222222222222222222222222222222222", amount: "1000000" } };
@@ -157,6 +157,23 @@ test("the server stops while a payment settles, and it landed: the next one give
   }
   assert.equal(w.settles, 1);
   assert.ok(![...w.kept].flat().join().includes("pay_0123456789abcdef"), "the id is not in Redis in the clear");
+});
+
+test("nobody says how a payment ended, and it landed: the same request gets its answer, with an id or without", { timeout: 60_000 }, async (t) => {
+  const w = await world(t);
+  for (const id of ["pay_0123456789abcdef", null]) {
+    const payment = await sign(w, CHECK, privateKeyToAccount(generatePrivateKey()), id);
+    w.mode = "lost"; w.landed = null; w.settles = 0;
+    const lost = await send(w, CHECK, encode(payment));
+    assert.deepEqual([lost.status, lost.headers.get("retry-after"), (await lost.json()).code], [409, "10", "payment_unknown"], id ? "with an id" : "without one");
+    const other = await send(w, { ...CHECK, body: { ...CHECK.body, amount: "2000000" } }, encode(payment));
+    assert.equal(other.status, 409, "it buys nothing else");
+    const r = await send(w, CHECK, encode(payment));
+    assert.equal(r.status, 200);
+    assert.equal(decode(r.headers.get("payment-response")).transaction, TX);
+    assert.ok((await r.json()).verdict);
+    assert.equal(w.settles, 1);
+  }
 });
 
 // One authorization, as a payment over x402 with an id and as one over MPP.
@@ -210,7 +227,7 @@ test("the authorization was spent on something else: the id is free once that is
   const buyer = privateKeyToAccount(generatePrivateKey());
   w.mode = "lost";
   const first = await sign(w, CHECK, buyer, "pay_0123456789abcdef");
-  assert.equal((await send(w, CHECK, encode(first))).status, 402);
+  assert.equal((await send(w, CHECK, encode(first))).status, 409);
   Object.assign(w, { mode: "ok", landed: { ...w.landed, value: "1" } });
   let now; // the payment in the last request
   const again = async () => send(w, CHECK, encode(now = await sign(w, CHECK, buyer, "pay_0123456789abcdef")));
@@ -243,7 +260,7 @@ test("one payment over x402 and over MPP: its answer over MPP is the only one", 
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "lost";
-  assert.equal((await send(w, CHECK, encode(payment))).status, 402);
+  assert.equal((await send(w, CHECK, encode(payment))).status, 409);
   w.mode = "ok";
   assert.equal((await overMpp()).status, 200);
   const again = await send(w, CHECK, encode(payment));
@@ -255,7 +272,7 @@ test("the other way round: its answer over x402 came first, on the chain's word,
   const w = await world(t);
   const { payment, overMpp } = await signBoth(w, privateKeyToAccount(generatePrivateKey()));
   w.mode = "lost";
-  assert.equal((await send(w, CHECK, encode(payment))).status, 402);
+  assert.equal((await send(w, CHECK, encode(payment))).status, 409);
   w.mode = "ok"; // the facilitator would say "settled" now
   assert.equal((await send(w, CHECK, encode(payment))).status, 200);
   assert.deepEqual(await refused(await overMpp()), USED);
