@@ -11,6 +11,8 @@
 // Only the HTTP paywall offers AFUEL (withAfuel on its routes, attach on its resource server); the MCP tools keep
 // their fixed accepts[].
 
+import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
 export const AFUEL_MINT = "8Qj1i5Q8DJ1HJW2rEpdzED47jNi2f5XvaqwykqQQpump";
 export const AFUEL_DECIMALS = 6;
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -63,8 +65,8 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   let inflight = null;
   // After a failed refresh (e.g. the public RPC or Jupiter answering 429), wait before trying again: 1 minute, then
   // doubling up to 10 minutes. Without this every paid request started a new refresh while the cache was stale, a
-  // retry storm of three RPC calls each that kept the shared public RPC rate-limited (20 Dec 2026: 100+ 429s an hour
-  // on x402 Doctor, which has the same code).
+  // retry storm (three RPC calls each at the time, now one) that kept the shared public RPC rate-limited (20 Dec 2026:
+  // 100+ 429s an hour on x402 Doctor, which has the same code).
   let failures = 0;
   let failedAt = 0;
 
@@ -94,18 +96,12 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     return out;
   }
 
-  // The bonding curve is the pump.fun-owned owner of one of the mint's largest token accounts.
+  // The curve's address follows from the mint, so one plain account read is enough. (Until 31 Dec 2026 it was looked up
+  // through getTokenLargestAccounts, a call the public RPC refuses with 429 every time: AFUEL was not offered for days.)
   async function curvePrice() {
-    const largest = (await rpc("getTokenLargestAccounts", [mint]))?.value ?? [];
-    const holders = (await rpc("getMultipleAccounts", [largest.slice(0, 3).map((a) => a.address), { encoding: "jsonParsed" }]))?.value ?? [];
-    for (const h of holders) {
-      const owner = h?.data?.parsed?.info?.owner;
-      if (!owner) continue;
-      const acct = (await rpc("getAccountInfo", [owner, { encoding: "base64" }]))?.value;
-      if (acct?.owner !== PUMP_PROGRAM) continue;
-      return curvePriceSol(Buffer.from(acct.data[0], "base64"));
-    }
-    return null;
+    const [curve] = await getProgramDerivedAddress({ programAddress: address(PUMP_PROGRAM), seeds: ["bonding-curve", getAddressEncoder().encode(address(mint))] });
+    const acct = (await rpc("getAccountInfo", [curve, { encoding: "base64" }]))?.value;
+    return acct?.owner === PUMP_PROGRAM ? curvePriceSol(Buffer.from(acct.data[0], "base64")) : null;
   }
 
   async function refresh() {

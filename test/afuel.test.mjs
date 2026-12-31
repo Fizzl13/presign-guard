@@ -225,6 +225,35 @@ test('a failed price refresh backs off (1 min, doubling up to 10 min) instead of
   } finally { console.error = errors; }
 });
 
+test('the price comes from the bonding curve with one plain account read, at the address that follows from the mint', async () => {
+  const CURVE = 'Cc57Gnu3MyNLh1d4PR29NMAiFHyneDcRXUEF1ZRdKDKJ'; // read on mainnet, 31 Dec 2026
+  const data = Buffer.alloc(206);
+  data.writeBigUInt64LE(1_000_000_000_000_000n, 8); // a billion tokens
+  data.writeBigUInt64LE(32_000_000_000n, 16); // 32 SOL
+  const priceWith = async (account) => {
+    const asked = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).includes('jup.ag')) return { ok: true, status: 200, json: async () => ({ So11111111111111111111111111111111111111112: { usdPrice: 60 } }) };
+      const { method, params } = JSON.parse(init.body);
+      asked.push([method, params[0]]);
+      if (method !== 'getAccountInfo') return { ok: false, status: 429 }; // as the public RPC does for getTokenLargestAccounts
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result: { value: account } }) };
+    };
+    const errors = console.error;
+    console.error = () => {};
+    try { return { price: await createAfuel({ env: { AFUEL_PAYMENTS: 'on' }, fetchImpl }).priceFor(0.01), asked }; } finally { console.error = errors; }
+  };
+  const curve = { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', data: [data.toString('base64'), 'base64'] };
+  const good = await priceWith(curve);
+  assert.deepEqual(good.asked, [['getAccountInfo', CURVE]]);
+  assert.deepEqual(good.price, { asset: AFUEL_MINT, amount: afuelAmount(0.01, 32 / 1e9 * 60, 25) });
+  assert.equal((await priceWith(null)).price, null, 'no such account');
+  assert.equal((await priceWith({ ...curve, owner: '11111111111111111111111111111111' })).price, null, 'not an account of pump.fun');
+  const done = Buffer.from(data);
+  done.writeUInt8(1, 48);
+  assert.equal((await priceWith({ ...curve, data: [done.toString('base64'), 'base64'] })).price, null, 'a completed curve has no price of its own');
+});
+
 test('a refresh that finds no price at all (no Jupiter price, no curve) backs off too', async () => {
   let t = 5_000_000;
   let jupiter = 0;
