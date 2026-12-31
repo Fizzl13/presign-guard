@@ -254,6 +254,41 @@ test('the price comes from the bonding curve with one plain account read, at the
   assert.equal((await priceWith({ ...curve, data: [done.toString('base64'), 'base64'] })).price, null, 'a completed curve has no price of its own');
 });
 
+test("what a 402 asked stays good for ten minutes, for that dollar price only, also when the price moved or is gone", async () => {
+  let t = 1_000_000_000_000;
+  const afuel = createAfuel({ env: { AFUEL_PAYMENTS: "on" }, fetchImpl: async () => ({ ok: false, status: 503 }), now: () => t });
+  const server = { buildPaymentRequirementsFromOptions: async (options) => options };
+  afuel.attach(server);
+  const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+  const { route } = afuel.withAfuel({ route: { accepts: ["$0.01", "$0.05"].map((price) => ({ scheme: "exact", network: SOL, payTo: "x", price })) } });
+  // The amounts asked, with a payment in the request that names `amount` of `asset`.
+  const asks = async (amount, asset = AFUEL_MINT) => {
+    const header = amount && Buffer.from(JSON.stringify({ x402Version: 2, accepted: { asset, amount } })).toString("base64");
+    const options = await server.buildPaymentRequirementsFromOptions(route.accepts, { adapter: { getHeader: (n) => (n === "payment-signature" ? header : undefined) } });
+    return options.filter((o) => o.price?.asset === AFUEL_MINT).map((o) => o.price.amount);
+  };
+  afuel.setPriceForTest(0.001);
+  const [cent, five] = await asks();
+  afuel.setPriceForTest(0.002);
+  const [centNow, fiveNow] = [afuelAmount(0.01, 0.002, 25), afuelAmount(0.05, 0.002, 25)];
+  assert.notEqual(centNow, cent);
+  assert.deepEqual(await asks(), [centNow, fiveNow], "without a payment: the price of now");
+  assert.deepEqual(await asks(cent), [cent, fiveNow], "the amount that was asked for one cent, and only there");
+  assert.deepEqual(await asks(five), [centNow, five]);
+  assert.deepEqual(await asks("1"), [centNow, fiveNow], "an amount nobody asked");
+  assert.deepEqual(await asks(cent, "another-coin"), [centNow, fiveNow]);
+  afuel.setPriceForTest(null);
+  const errors = console.error;
+  console.error = () => {};
+  try { assert.deepEqual(await asks(cent), [cent], "no price any more: only what was asked"); } finally { console.error = errors; }
+  afuel.setPriceForTest(0.002);
+  t += 10 * 60_000 - 1;
+  afuel.setPriceForTest(0.002);
+  assert.deepEqual(await asks(cent), [cent, fiveNow]);
+  t += 1;
+  assert.deepEqual(await asks(cent), [centNow, fiveNow], "after ten minutes it is over, also for who kept asking");
+});
+
 test('a refresh that finds no price at all (no Jupiter price, no curve) backs off too', async () => {
   let t = 5_000_000;
   let jupiter = 0;

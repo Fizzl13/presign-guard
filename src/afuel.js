@@ -19,6 +19,7 @@ const SOL_MINT = "So11111111111111111111111111111111111111112";
 const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const REFRESH_MS = 60_000;
 const MAX_AGE_MS = 5 * 60_000;
+const QUOTE_MS = 10 * 60_000; // the 402 gives a buyer 5 minutes; twice that leaves room for asking again
 const BACKOFF_MAX_MS = 10 * 60_000;
 /** Marks the AFUEL options, so attach() can leave them out while there is no price. */
 const AFUEL_OPTION = Symbol.for("fizzl.afuel-option");
@@ -46,6 +47,16 @@ function asksForAfuel(context) {
   const adapter = context?.adapter;
   const values = [adapter?.getHeader?.("x-pay-with"), adapter?.getQueryParam?.("payWith")];
   return values.some((v) => String(Array.isArray(v) ? v[0] : (v ?? "")).trim().toLowerCase() === "afuel");
+}
+
+/** The amount of AFUEL that the payment in this request names (x402 v2), or null. */
+function paidAmount(context, mint) {
+  const header = context?.adapter?.getHeader?.("payment-signature");
+  if (!header) return null;
+  try {
+    const { asset, amount } = JSON.parse(Buffer.from(String(Array.isArray(header) ? header[0] : header), "base64").toString("utf8")).accepted;
+    return asset === mint && typeof amount === "string" ? amount : null;
+  } catch { return null; }
 }
 
 /** AFUEL base units for a dollar price at a given AFUEL price in USD, after the discount; at least 1. */
@@ -155,6 +166,23 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     return p ? { asset: mint, amount: afuelAmount(usd, p, discountPct) } : null;
   }
 
+  // The price moves every minute, and a payment has to name the amount of one of the options exactly. So what a 402 asked stays
+  // good for QUOTE_MS: for a buyer who signs slowly, and for one who paid, heard nothing and comes back with the same payment.
+  // Kept in memory: after a restart that buyer gets a new 402.
+  const quotes = new Map(); // "usd amount" -> until when
+  function quote(usd, { amount }) {
+    const at = now();
+    for (const [key, until] of quotes) if (until <= at) quotes.delete(key);
+    quotes.set(`${usd} ${amount}`, at + QUOTE_MS);
+  }
+  /** What this request has to pay: the amount its payment names, when a 402 asked that lately for the same dollar price. */
+  async function offerFor(usd, named) {
+    if (named && quotes.get(`${usd} ${named}`) > now()) return { asset: mint, amount: named };
+    const price = await priceFor(usd);
+    if (price) quote(usd, price);
+    return price;
+  }
+
   /** The AFUEL option next to a USDC-on-Solana option, or null when that option has no plain dollar price. */
   function optionFor(solanaOption) {
     const usd = usdOf(solanaOption.price);
@@ -168,7 +196,7 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
         if (!price) throw new Error("no fresh AFUEL price");
         return price;
       },
-      [AFUEL_OPTION]: () => priceFor(usd),
+      [AFUEL_OPTION]: (named) => offerFor(usd, named),
     };
   }
 
@@ -198,9 +226,10 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
       const kept = [];
       const afuelFirst = [];
       const wantsAfuel = asksForAfuel(context);
+      const named = paidAmount(context, mint);
       for (const option of options) {
         if (!option?.[AFUEL_OPTION]) { kept.push(option); continue; }
-        const price = await option[AFUEL_OPTION]();
+        const price = await option[AFUEL_OPTION](named);
         if (price) (wantsAfuel ? afuelFirst : kept).push({ scheme: option.scheme, network: option.network, payTo: option.payTo, price });
       }
       return build([...afuelFirst, ...kept], context);
