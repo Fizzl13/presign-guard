@@ -37,6 +37,8 @@ test("llms.txt follows llmstxt.org: a title, a summary, and the agent links", ()
 
 test("the homepage carries valid JSON-LD with the per-check price", () => {
   const html = fs.readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
+  assert.match(html, /<script src="\/pay-again\.js"><\/script>/, "its pay button goes through pay-again.js");
+  assert.match(fs.readFileSync(new URL("../server.js", import.meta.url), "utf8"), /app\.get\("\/pay-again\.js", servePayAgain\)/);
   const ld = JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1]);
   assert.equal(ld["@type"], "WebApplication");
   assert.equal(ld.url, "https://presign-guard.fizzl.eu/");

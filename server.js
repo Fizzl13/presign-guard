@@ -7,6 +7,7 @@ import { createRefusalLog } from "./src/refusal-log.js";
 import { createErrorReporter } from "./src/error-report.js";
 import express from "express";
 import { securityHeaders } from "./src/security-headers.js";
+import { servePayAgain } from "./src/pay-again.js";
 import { securityTxtRoute } from "./src/security-txt.js";
 import { headGuard } from "./src/head-guard.js";
 import { nohumansClaim } from "./src/nohumans-claim.js";
@@ -274,6 +275,7 @@ historySelfTest().catch(() => {});
 walletAgeSelfTest().catch(() => {});
 const HOME = fileURLToPath(new URL("./public/index.html", import.meta.url));
 app.get("/", (req, res, next) => (res.vary("Accept"), req.accepts(["json", "html"]) === "html" ? res.sendFile(HOME) : next()));
+app.get("/pay-again.js", servePayAgain); // for the pay button on the homepage
 // For search engines: the homepage is the one page to index.
 app.get("/robots.txt", (_req, res) => res.type("text/plain").send(`User-agent: *\nAllow: /\n\nSitemap: ${PUBLIC_URL}/sitemap.xml\n`));
 const SITEMAP_PATHS = ["/", "/llms.txt", "/skill.md", "/openapi.json"];
