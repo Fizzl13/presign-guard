@@ -121,7 +121,16 @@ Without an id one signed payment pays one answer too (`src/payment-lock.js`): it
 | `payment_unknown` | `retention_expired` | it ran out longer ago than used payments are remembered: nobody here can tell whether it paid for something |
 | `payment_unknown` | `settlement_unclear` | it was sent, for this request or an earlier one, and it isn't known whether it went through |
 
-**A payment that was sent, and nobody said how that ended**, may be sent again as it is: when it goes through then, it buys. When the facilitator refuses it that second time (it ran out, or there is no money for it any more), that can be because it went through the first time. So that is a 409 `settlement_unclear` too, and only one that was never sent, or was refused with a clear reason, gets a 402. The first answer over HTTP is x402's own 402 with the facilitator's reason in `PAYMENT-RESPONSE`, and nothing in it to sign.
+**A payment that was sent, and nobody said how that ended** (the facilitator timed out, for example), gets a 409 `settlement_unclear` at once, with `Retry-After` and the facilitator's own reason in `PAYMENT-RESPONSE`. Don't sign a new payment. Send the same request again, with the same payment:
+
+- With an id it goes as described above.
+- Without one, the service has kept the answer it made. When the chain shows that the payment landed, you get that answer, for a day. While it can still land it may be sent once more as it is: when it goes through then, it buys.
+- When the chain shows that it never landed and can't any more, you get new terms.
+- Another request with that payment is refused until then, also with a 409 `settlement_unclear`.
+
+Not for a credit pack, whose answer is a key worth money: nothing is kept for it, and its 409 has no `Retry-After`. Look that payment up in your wallet, and write to frits@fizzl.eu with its transaction when it went through and you got no key.
+
+Where the chain can't be read (every network but the EVM ones above), nobody can tell. A facilitator that refuses the payment the second time (it ran out, or there is no money for it any more) may do so because it went through the first time, so that stays a 409. The first 409 says that as well: sending the same payment again is the only way to find out there. Only a payment that was never sent, or was refused with a clear reason, gets a 402.
 
 **How long that is remembered** goes along with every answer over HTTP to a request of which the x402 payment was looked at (not when the request itself is wrong), in seconds, and with a refusal also in its JSON as `retention` (`used_payment_seconds`, `payment_id_seconds`, `answer_seconds`):
 
@@ -131,7 +140,7 @@ X-Payment-Retention: used-payment=604800, payment-id=604800, answer=86400
 
 - `used-payment` counts from when the payment was used, or from when it ran out (`validBefore`) when that is later. So until a week after it ran out this service also knows that a payment was *not* used here, and leaves it to the facilitator. From then on it says `retention_expired`, of every payment that old, used or not: never that it was used, and never "sign a new one". (An end more than a year away counts as a year.)
 - That a payment was sent and nobody said how it ended is remembered as long.
-- `payment-id` and `answer`: how long an id stays with its purchase, and its answer is kept. Both are 0 for a payment without an id, and in a refusal over MCP or MPP: there an answer can't be fetched again.
+- `payment-id` and `answer`: how long an id stays with its purchase, and its answer is kept. Both are 0 for a payment without an id (the answer to one that nobody knows the end of is kept all the same, see above), and in a refusal over MCP or MPP: there an answer can't be fetched again.
 - On Solana, Stellar, Algorand, NEAR and the XRP Ledger a payment doesn't say when it runs out in a way that is read here. There the week counts from its use, and an older one goes to the facilitator, that refuses what the chain has.
 - `used_on_chain` depends on the facilitator's word for it (`…_nonce_already_used`, `permit2_invalid_nonce`), and so does `settlement_unclear` (`settlement_pending`, `…_transaction_failed`, `duplicate_settlement`, no reason at all and others). One that words it in another way still leads to a 402.
 

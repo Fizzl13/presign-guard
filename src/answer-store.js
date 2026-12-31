@@ -5,7 +5,8 @@
 //
 // The answer is a buyer's, so Redis only gets it encrypted (AES-256-GCM). Both the entry's name and the encryption key
 // are hashes of the retry's own key, which holds the payment-identifier the buyer's client chose. That id is not
-// stored, so what is in Redis can only be read by someone who also has the id (a client should pick a random one). What is
+// stored, so what is in Redis can only be read by someone who also has the id (a client should pick a random one). An answer to a
+// payment without an id is kept only when nobody said how that payment ended; its names hold the payment and the whole request. What is
 // kept about a payment itself is named after that payment, which is public on chain: only a random number or "shared".
 import crypto from "node:crypto";
 import zlib from "node:zlib";
@@ -46,8 +47,8 @@ function open(key, sealed) {
 //            day of the two weeks full of those, and what was written with `always` on top.
 //
 // { get(key) -> answer | null, put(key, answer, { kind, always }) (always: also when the day's limit is reached; for a few
-// words about a payment that was really made), claim(key, answer, { always }) -> what was there already (then nothing is
-// written) | null (then it is written), always small, replace(key, is, answer | null) -> whether it did: only when what is
+// words about a payment that was really made), claim(key, answer, { kind, always }) -> what was there already (then nothing is
+// written) | null (then it is written), small unless a kind is given, replace(key, is, answer | null) -> whether it did: only when what is
 // there passes is(), and nobody changed it since, del(key) }; all reject when Redis doesn't answer within timeoutMs. Right after the start
 // (startMs) they wait for the first connection, also at most timeoutMs: an answer lost in a restart is asked again then.
 // After one late answer all of them reject at once for pauseMs: a purchase asks a few times, and shouldn't wait for each. get,
@@ -117,10 +118,10 @@ function redisAnswerStore(rawUrl, { log = console, connect = null, timeoutMs = 2
     get ready() { return ready; },
     get,
     async put(key, answer, options) { await write(key, answer, options); },
-    async claim(key, answer, { always = false, aside = false } = {}) {
+    async claim(key, answer, { kind = 'small', always = false, aside = false } = {}) {
       // What was there may be gone by the time it is read. Then it is not claimed yet: null means that it is written.
       for (let i = 0; i < CLAIMS; i++) {
-        if (await write(key, answer, { kind: 'small', ifNew: true, always, aside })) return null;
+        if (await write(key, answer, { kind, ifNew: true, always, aside })) return null;
         const there = await get(key, { aside });
         if (there) return there;
       }
