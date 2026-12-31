@@ -2,17 +2,19 @@
 // payment at each click. When the answer to a payment got lost (nobody can say yet whether it went through, or the connection
 // broke off), a second click would pay a second time. This stands between the button and the network (it wraps the page's
 // fetch, and touches only requests that carry a payment):
-//   - each payment gets a payment id (x402's payment-identifier), so that its answer can be fetched again;
-//   - while the service says that the outcome isn't known (a 409 with Retry-After), and when no answer comes at all, the same
-//     request goes again with the same payment, for three minutes. The same payment can't be charged twice;
-//   - the signed payment is kept in the tab (sessionStorage) until its end is known. At the next click, also after a reload,
-//     that one goes first: only when it did not go through, the new one is sent.
+//   - each payment gets a payment id (x402's payment-identifier) where the service takes one, so that its answer can be fetched
+//     again;
+//   - while no whole answer comes, and while the service says to ask again (a 409 with Retry-After), the same request goes again
+//     with the same payment, for about three minutes. The same payment can't be charged twice;
+//   - the signed payment is kept in the tab (sessionStorage) until an answer came, or a 402: it did not go through. At the next
+//     click, also after a reload, that one goes first. When the service can't tell how it ended, or says that it was used, the
+//     new payment only goes after the person looked in the wallet and said so.
 // Written in x402 Doctor and copied to Presign Guard and Ichimoku Signal. It has to work on its own: no
 // imports, and its text goes into an inline script.
 function payAgain(window) {
   "use strict";
   var send = window.fetch.bind(window), ID = "payment-identifier", NAME = "fizzl-payment:";
-  var FOR_MS = 180000, WAIT_MS = 10000, ANSWER_MS = 95000;
+  var FOR_MS = 180000, WAIT_MS = 10000, ANSWER_MS = 95000, LOOK_MS = 600000;
   var wait = function (ms) { return new Promise(function (done) { window.setTimeout(done, ms); }); };
 
   // Storage can be off or full: then the payment is kept for as long as the page is open.
@@ -59,32 +61,43 @@ function payAgain(window) {
     line.textContent = text;
   }
 
+  // One try: the whole answer, or null. An answer that breaks off halfway is no answer.
   async function once(p) {
     var stop = new window.AbortController(), timer = window.setTimeout(function () { stop.abort(); }, ANSWER_MS);
     try {
-      return await send(p.url, { method: p.method, headers: Object.assign({}, p.headers, { "PAYMENT-SIGNATURE": p.payment }), body: p.body === null ? undefined : p.body, cache: "no-store", signal: stop.signal });
+      var res = await send(p.url, { method: p.method, headers: Object.assign({}, p.headers, { "PAYMENT-SIGNATURE": p.payment }), body: p.body === null ? undefined : p.body, cache: "no-store", signal: stop.signal });
+      var bytes = await res.arrayBuffer(), init = { status: res.status, statusText: res.statusText, headers: res.headers };
+      return { status: res.status, ok: res.ok, headers: res.headers, make: function () { return new window.Response(bytes.byteLength ? bytes : null, init); } };
     } catch (e) { return null; } finally { window.clearTimeout(timer); }
   }
-  // Sends one payment until its end is known: the response that says it, or null when it still isn't known. doubt: it was
-  // sent before, and nobody said how that ended.
+  // Sends one payment until something is known: { res, over }, or { res: null } when nothing came. over: this payment is done
+  // with, so it needn't be kept. doubt: it was sent before, and nobody said how that ended.
   async function toTheEnd(p, doubt) {
     var until = window.Date.now() + FOR_MS;
     for (;;) {
       var res = await once(p), pause = WAIT_MS;
-      // Not an end: no answer at all, a 409 with Retry-After, and what stands in front of the service (502 and up). Once there
-      // is doubt, only an answer to the payment itself is one: not a 429, a 403 or a 500.
-      if (!res || res.status > 501 || (res.status === 409 && res.headers.get("retry-after"))) doubt = true;
-      else if (!doubt || res.ok || [400, 402, 409, 422].indexOf(res.status) >= 0) return res;
-      if (res) pause = Math.min(30, Math.max(2, Number(res.headers.get("retry-after")) || 10)) * 1000;
-      if (window.Date.now() + pause > until) return null;
-      say("Your payment was sent. Waiting to hear whether it went through. Please don't pay again.");
+      if (res) {
+        var again = res.headers.get("retry-after"), service = res.headers.get("x-payment-retention") !== null;
+        // An answer, or a clear no.
+        if (res.ok || res.status === 402) return { res: res, over: true };
+        // Used, or nobody knows, and asking again right away won't help.
+        if (res.status === 409 && !again) return { res: res, over: false };
+        // What the service itself says of the request (it names what it keeps of a payment) comes without a charge. The rest is
+        // what stands in front of it: a gateway, a limit.
+        if (res.status !== 409 && (service || (!doubt && res.status < 502))) return { res: res, over: !doubt };
+        pause = Math.min(30, Math.max(2, Number(again) || 10)) * 1000;
+      }
+      doubt = true;
+      if (window.Date.now() + pause > until) return { res: null, over: false };
+      say("Waiting to hear whether your payment went through. Please don't pay again.");
       await wait(pause);
     }
   }
-  async function words(res) {
-    try { var body = await res.clone().json(); return typeof body.error === "string" ? body.error : typeof body.message === "string" ? body.message : ""; } catch (e) { return ""; }
+  async function said(res) {
+    try { var body = await res.make().json(); return { code: body.code, text: typeof body.error === "string" ? body.error : typeof body.message === "string" ? body.message : "" }; } catch (e) { return { text: "" }; }
   }
-  var UNKNOWN = "Your payment was sent, but it is still not known whether it went through. Please don't pay a second time somewhere else. Press the pay button again in a few minutes: your wallet asks for a signature again, but this page first looks at the payment you already sent, and only sends the new one if that did not go through. If you were charged and get no answer, write to frits@fizzl.eu.";
+  var UNKNOWN = "It is still not known whether your payment went through. Please don't pay a second time somewhere else. Press the pay button again in ten minutes: your wallet asks for a signature again, but this page first looks at the payment you already sent. If you were charged and get no answer, write to frits@fizzl.eu.";
+  var LOOK = "\n\nLook in your wallet before you go on. If the money left, press Cancel and write to frits@fizzl.eu with the transaction.\n\nOnly press OK to pay now with a new payment.";
 
   // Which purchase it is: the same page and question, on whatever network it is paid (?pay= only chooses the page's network).
   function keyOf(method, url, body) {
@@ -95,27 +108,32 @@ function payAgain(window) {
 
   async function pay(p, key) {
     try {
-      var earlier = store.get(key);
+      var earlier = store.get(key), last, words;
       if (earlier && earlier.payment !== p.payment) {
-        var first = await toTheEnd(earlier, true);
-        if (!first) throw new Error(UNKNOWN);
-        // A 402 is a clear no: that payment did not go through, so the new one may.
-        if (first.status !== 402) {
-          store.end(key);
-          if (first.ok) return first;
-          throw new Error((await words(first)) || "Your earlier payment was looked at first, and the service answered " + first.status + ". The new payment was not sent.");
-        }
+        last = await toTheEnd(earlier, true);
+        words = last.res ? await said(last.res) : { text: "" };
+        if (last.res && last.res.ok) { store.end(key); return last.res; }
+        if (!last.res || last.res.status === 409) {
+          // Nobody knows: the person may, but not while that payment can still go through.
+          var unknown = !last.res || words.code === "payment_unknown";
+          if (unknown && window.Date.now() - earlier.at < LOOK_MS) throw new Error(words.text || UNKNOWN);
+          say("");
+          if (!window.confirm((words.text || "An earlier payment for this was sent, and it is not known whether it went through.") + LOOK)) throw new Error("The new payment was not sent. " + (words.text || UNKNOWN));
+        } else if (last.res.status !== 402) return last.res; // it can't be sold right now: the new payment stays here, and the earlier one kept
       }
       // Kept before it is sent: a page that is closed in between still knows.
+      p.at = window.Date.now();
       store.set(key, p);
-      var res = await toTheEnd(p, false);
-      if (!res) throw new Error(UNKNOWN);
-      store.end(key);
-      if (res.status === 409) throw new Error((await words(res)) || "The service refused this payment (409).");
-      return res;
+      last = await toTheEnd(p, false);
+      if (last.over) store.end(key);
+      if (!last.res) throw new Error(UNKNOWN);
+      if (last.res.status === 409) throw new Error((await said(last.res)).text || UNKNOWN);
+      return last.res;
     } finally { say(""); }
   }
 
+  // Clicks while a payment for the same thing is under way get its answer: one purchase.
+  var busy = {};
   window.fetch = async function (input, init) {
     var request = null, payment = null;
     try {
@@ -127,7 +145,8 @@ function payAgain(window) {
     var headers = {}, body = request.method === "GET" || request.method === "HEAD" ? null : await request.clone().text();
     request.headers.forEach(function (value, name) { if (name !== "payment-signature") headers[name] = value; });
     var key = keyOf(request.method, request.url, body);
-    return pay({ url: request.url, method: request.method, headers: headers, body: body, payment: named(payment) }, key);
+    if (!busy[key]) busy[key] = pay({ url: request.url, method: request.method, headers: headers, body: body, payment: named(payment) }, key).finally(function () { delete busy[key]; });
+    return (await busy[key]).make();
   };
 }
 
