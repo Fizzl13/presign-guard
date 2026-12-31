@@ -396,7 +396,7 @@ function sources() {
   const asked = { jupiter: 0, coinbase: 0, curve: 0 };
   const on = {
     refuse: () => ({ ok: false, status: 429 }),
-    hang: (init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason))),
+    hang: (init) => new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(init.signal.reason))),
     jupiter: () => json({ So11111111111111111111111111111111111111112: { usdPrice: 60 } }),
     coinbase: () => json({ data: { amount: '59', base: 'SOL', currency: 'USD' } }),
     curve: () => json({ jsonrpc: '2.0', id: 1, result: { value: { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', data: [data.toString('base64'), 'base64'] } } }),
@@ -440,9 +440,15 @@ test('Jupiter is asked before its wait is over when there is no price without it
 test('a price source that hangs is given up, and many requests at once ask each source once', () => quietly(async () => {
   const s = sources();
   s.on.jupiter = s.on.hang;
+  const { coinbase, curve } = s.on;
+  let busy = false;
+  let together = false;
+  s.on.coinbase = async () => { busy = true; await new Promise((r) => setTimeout(r, 10)); busy = false; return coinbase(); };
+  s.on.curve = () => { together = busy; return curve(); };
   const make = () => createAfuel({ env: { AFUEL_PAYMENTS: 'on' }, fetchImpl: s.fetchImpl, priceTimeoutMs: 20 });
   const prices = await Promise.all(Array.from({ length: 50 }, ((afuel) => () => afuel.priceFor(0.01))(make())));
   assert.deepEqual(prices, Array(50).fill(s.costs(59)));
+  assert.ok(together, 'the curve is asked while Coinbase is still busy');
   assert.deepEqual(s.asked, { jupiter: 1, coinbase: 1, curve: 1 });
   s.on.coinbase = s.on.hang;
   assert.equal(await make().priceFor(0.01), null);
