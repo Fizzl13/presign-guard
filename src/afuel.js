@@ -66,7 +66,7 @@ export function afuelAmount(usd, afuelUsd, discountPct) {
   return BigInt(Math.max(1, Math.ceil((discounted / afuelUsd) * 10 ** AFUEL_DECIMALS))).toString();
 }
 
-export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, now = () => Date.now(), priceTimeoutMs = PRICE_TIMEOUT_MS } = {}) {
   const enabled = env.AFUEL_PAYMENTS === "on";
   const mint = env.AFUEL_MINT?.trim() || AFUEL_MINT;
   const discountPct = Math.min(90, Math.max(0, Number(env.AFUEL_DISCOUNT_PCT ?? 25) || 0));
@@ -109,7 +109,7 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
 
   async function jupiterPrices(ids) {
     const headers = env.JUPITER_API_KEY ? { "x-api-key": env.JUPITER_API_KEY } : {};
-    const res = await fetchImpl(`https://api.jup.ag/price/v3?ids=${ids.join(",")}`, { headers, signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
+    const res = await fetchImpl(`https://api.jup.ag/price/v3?ids=${ids.join(",")}`, { headers, signal: AbortSignal.timeout(priceTimeoutMs) });
     if (!res.ok) throw new Error(`Jupiter price API HTTP ${res.status}`);
     const body = await res.json();
     const out = {};
@@ -122,11 +122,11 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
 
   /** What one SOL costs in USD at Coinbase: a public price, no key. */
   async function coinbaseSolUsd() {
-    const res = await fetchImpl("https://api.coinbase.com/v2/prices/SOL-USD/spot", { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
+    const res = await fetchImpl("https://api.coinbase.com/v2/prices/SOL-USD/spot", { signal: AbortSignal.timeout(priceTimeoutMs) });
     if (!res.ok) throw new Error(`Coinbase price API HTTP ${res.status}`);
     const { base, currency, amount } = (await res.json())?.data ?? {};
-    const usd = Number(amount);
-    if (base !== "SOL" || currency !== "USD" || !(usd > 0 && Number.isFinite(usd))) throw new Error("Coinbase price API: no SOL price");
+    const usd = typeof amount === "string" ? Number(amount) : NaN;
+    if (base !== "SOL" || currency !== "USD" || !(usd >= 1 && usd <= 100_000)) throw new Error("Coinbase price API: no SOL price");
     return usd;
   }
 
@@ -140,26 +140,33 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
 
   async function refresh() {
     const reasons = [];
-    try {
-      let prices = {};
-      if (jupiter.waiting()) reasons.push("Jupiter failed lately");
-      else {
-        try {
-          prices = await jupiterPrices([mint, SOL_MINT]);
-          jupiter.worked();
-        } catch (err) {
-          jupiter.failed();
-          reasons.push(err.message);
-        }
+    const noted = (err) => { reasons.push(err.message); return null; };
+    let curve; // read once, whoever gives the SOL price
+    const inSol = () => (curve ??= curvePrice().then((sol) => sol || noted(new Error("no price from the bonding curve")), noted));
+    const times = (sol, solUsd, solPriceFrom) => (sol && solUsd ? { usd: sol * solUsd, source: "bonding-curve", solPriceFrom } : null);
+
+    async function throughJupiter() {
+      let prices;
+      try {
+        prices = await jupiterPrices([mint, SOL_MINT]);
+        jupiter.worked();
+      } catch (err) {
+        jupiter.failed();
+        return noted(err);
       }
-      if (prices[mint]) return fresh({ usd: prices[mint], source: "jupiter" });
-      const solUsd = prices[SOL_MINT] ?? await coinbaseSolUsd();
-      const inSol = await curvePrice();
-      if (inSol) return fresh({ usd: inSol * solUsd, source: "bonding-curve", solPriceFrom: prices[SOL_MINT] ? "jupiter" : "coinbase" });
-      reasons.push("no price from Jupiter or the bonding curve");
-    } catch (err) {
-      reasons.push(err.message);
+      if (prices[mint]) return { usd: prices[mint], source: "jupiter" };
+      return prices[SOL_MINT] ? times(await inSol(), prices[SOL_MINT], "jupiter") : noted(new Error("no price from Jupiter"));
     }
+    async function throughCoinbase() {
+      if (curve && !(await curve)) return null;
+      const [sol, solUsd] = await Promise.all([inSol(), coinbaseSolUsd().catch(noted)]);
+      return times(sol, solUsd, "coinbase");
+    }
+
+    // Jupiter is left alone while it waits, unless there is no price without it.
+    const later = jupiter.waiting();
+    const price = (later ? null : await throughJupiter()) ?? (await throughCoinbase()) ?? (later ? await throughJupiter() : null);
+    if (price) return fresh(price);
     // Logged on the first failure and then every 10th, not on each retry.
     const failures = refreshing.failed();
     if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, reasons.join("; "));
@@ -255,7 +262,7 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
       const named = paidAmount(context, mint);
       for (const option of options) {
         if (!option?.[AFUEL_OPTION]) { kept.push(option); continue; }
-        const price = await option[AFUEL_OPTION](named);
+        const price = await option[AFUEL_OPTION](named).catch(() => null); // whatever is wrong with AFUEL, USDC stays
         if (price) (wantsAfuel ? afuelFirst : kept).push({ scheme: option.scheme, network: option.network, payTo: option.payTo, price });
       }
       return build([...afuelFirst, ...kept], context);
@@ -305,10 +312,12 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     ensurePrice,
     usdPrice,
     priceFor,
-    // offered: a 402 asked now has the AFUEL option (an older price is refreshed first, when the sources answer).
+    // fresh: there is a price of at most five minutes old, so a 402 can offer AFUEL. Asking also starts a refresh when it is due:
+    // else a service without paid requests for a while would look as if it had no price.
     status: () => {
       if (!enabled) return { on: false };
-      const out = { on: true, mint, discountPct, offered: usdPrice() !== null };
+      ensurePrice().catch(() => {});
+      const out = { on: true, mint, discountPct, fresh: Boolean(usdPrice()) };
       if (fixedUsd) return { ...out, usd: fixedUsd, source: "fixed" };
       if (!cache) return { ...out, usd: null };
       return { ...out, usd: cache.usd, source: cache.source, ...(cache.solPriceFrom ? { solPriceFrom: cache.solPriceFrom } : {}), ageMs: now() - cache.at };
