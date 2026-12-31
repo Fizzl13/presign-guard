@@ -45,11 +45,11 @@ it only means that the server runs.) Paid calls are for the tests, which bring a
 process id.
 
 **The payment lock and the payment id** (`src/payment-lock.js`, `src/payment-retry.js`, `src/payment-rail.js`,
-`src/answer-store.js`, `src/verdict-evidence.js`, with `payment-lock`, `payment-id`, `payment-rail`, `answer-store` and `verdict-evidence` in `test`): these are copies. A change is made and reviewed in x402-doctor
+`src/answer-store.js`, `src/verdict-evidence.js`, and `src/pay-again.js` for the browser, with `payment-lock`, `payment-id`, `payment-rail`, `answer-store`, `verdict-evidence` and `pay-again` in `test`): these are copies. A change is made and reviewed in x402-doctor
 (https://github.com/Fizzl13/x402-doctor), then copied; never change them here. With that repository next to this one:
 
 ```sh
-node ../x402-doctor/.claude/skills/verify/scripts/copies.mjs . -     # says "same" ten times
+node ../x402-doctor/.claude/skills/verify/scripts/copies.mjs . -     # says "same" twelve times
 ```
 
 Its `verify` skill has the checks for that code (random buyers, a chain that takes back blocks, taking pieces out). Two of
