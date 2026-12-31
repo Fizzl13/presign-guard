@@ -128,6 +128,8 @@ Without an id one signed payment pays one answer too (`src/payment-lock.js`): it
 - When the chain shows that it never landed and can't any more, you get new terms.
 - Another request with that payment is refused until then, also with a 409 `settlement_unclear`.
 
+Not for a credit pack, whose answer is a key worth money: nothing is kept for it, and its 409 has no `Retry-After`. Look that payment up in your wallet, and write to frits@fizzl.eu with its transaction when it went through and you got no key.
+
 Where the chain can't be read (every network but the EVM ones above), nobody can tell. A facilitator that refuses the payment the second time (it ran out, or there is no money for it any more) may do so because it went through the first time, so that stays a 409. The first 409 says that as well: sending the same payment again is the only way to find out there. Only a payment that was never sent, or was refused with a clear reason, gets a 402.
 
 **How long that is remembered** goes along with every answer over HTTP to a request of which the x402 payment was looked at (not when the request itself is wrong), in seconds, and with a refusal also in its JSON as `retention` (`used_payment_seconds`, `payment_id_seconds`, `answer_seconds`):
