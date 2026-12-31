@@ -5,7 +5,7 @@
 // payments through PayAI settle (tested 7 Nov 2026).
 //
 // Off unless AFUEL_PAYMENTS=on: the Solana payout wallet needs an AFUEL token account first, or settlement fails.
-// Price: Jupiter's price API, else the pump.fun bonding curve on-chain (in SOL, times Jupiter's SOL price).
+// Price: Jupiter's price API, else the pump.fun bonding curve on-chain (in SOL, times the SOL price of Jupiter, else of Coinbase).
 // Without a fresh price (older than 5 minutes) the AFUEL option is left out of the 402, and USDC stays as it was.
 //
 // Only the HTTP paywall offers AFUEL (withAfuel on its routes, attach on its resource server); the MCP tools keep
@@ -21,6 +21,7 @@ const REFRESH_MS = 60_000;
 const MAX_AGE_MS = 5 * 60_000;
 const QUOTE_MS = 10 * 60_000; // the 402 gives a buyer 5 minutes; twice that leaves room for asking again
 const BACKOFF_MAX_MS = 10 * 60_000;
+const PRICE_TIMEOUT_MS = 3_000; // a buyer can be waiting for the 402
 /** Marks the AFUEL options, so attach() can leave them out while there is no price. */
 const AFUEL_OPTION = Symbol.for("fizzl.afuel-option");
 
@@ -78,8 +79,20 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   // doubling up to 10 minutes. Without this every paid request started a new refresh while the cache was stale, a
   // retry storm (three RPC calls each at the time, now one) that kept the shared public RPC rate-limited (20 Dec 2026:
   // 100+ 429s an hour on x402 Doctor, which has the same code).
-  let failures = 0;
-  let failedAt = 0;
+  const refreshing = backoff();
+  // Jupiter waits on its own: while it refuses, Coinbase's SOL price keeps AFUEL on offer. (31 Dec 2026: Jupiter's keyless API
+  // answered 429 again and again, and AFUEL dropped out of the 402 for a quarter of an hour at a time.)
+  const jupiter = backoff();
+
+  function backoff() {
+    let failures = 0;
+    let failedAt = 0;
+    return {
+      waiting: () => failures > 0 && now() - failedAt < Math.min(BACKOFF_MAX_MS, REFRESH_MS * 2 ** (failures - 1)),
+      failed: () => { failedAt = now(); return ++failures; },
+      worked: () => { failures = 0; },
+    };
+  }
 
   async function rpc(method, params) {
     const res = await fetchImpl(rpcUrl, {
@@ -96,7 +109,7 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
 
   async function jupiterPrices(ids) {
     const headers = env.JUPITER_API_KEY ? { "x-api-key": env.JUPITER_API_KEY } : {};
-    const res = await fetchImpl(`https://api.jup.ag/price/v3?ids=${ids.join(",")}`, { headers, signal: AbortSignal.timeout(5_000) });
+    const res = await fetchImpl(`https://api.jup.ag/price/v3?ids=${ids.join(",")}`, { headers, signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`Jupiter price API HTTP ${res.status}`);
     const body = await res.json();
     const out = {};
@@ -105,6 +118,16 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
       if (typeof p === "number" && p > 0) out[id] = p;
     }
     return out;
+  }
+
+  /** What one SOL costs in USD at Coinbase: a public price, no key. */
+  async function coinbaseSolUsd() {
+    const res = await fetchImpl("https://api.coinbase.com/v2/prices/SOL-USD/spot", { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`Coinbase price API HTTP ${res.status}`);
+    const { base, currency, amount } = (await res.json())?.data ?? {};
+    const usd = Number(amount);
+    if (base !== "SOL" || currency !== "USD" || !(usd > 0 && Number.isFinite(usd))) throw new Error("Coinbase price API: no SOL price");
+    return usd;
   }
 
   // The curve's address follows from the mint, so one plain account read is enough. (Until 31 Dec 2026 it was looked up
@@ -116,39 +139,42 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   }
 
   async function refresh() {
+    const reasons = [];
     try {
-      const prices = await jupiterPrices([mint, SOL_MINT]);
-      if (prices[mint]) {
-        cache = { at: now(), usd: prices[mint], source: "jupiter" };
-        failures = 0;
-        return;
+      let prices = {};
+      if (jupiter.waiting()) reasons.push("Jupiter failed lately");
+      else {
+        try {
+          prices = await jupiterPrices([mint, SOL_MINT]);
+          jupiter.worked();
+        } catch (err) {
+          jupiter.failed();
+          reasons.push(err.message);
+        }
       }
-      const inSol = prices[SOL_MINT] ? await curvePrice() : null;
-      if (inSol) {
-        cache = { at: now(), usd: inSol * prices[SOL_MINT], source: "bonding-curve" };
-        failures = 0;
-        return;
-      }
-      failed("no price from Jupiter or the bonding curve");
+      if (prices[mint]) return fresh({ usd: prices[mint], source: "jupiter" });
+      const solUsd = prices[SOL_MINT] ?? await coinbaseSolUsd();
+      const inSol = await curvePrice();
+      if (inSol) return fresh({ usd: inSol * solUsd, source: "bonding-curve", solPriceFrom: prices[SOL_MINT] ? "jupiter" : "coinbase" });
+      reasons.push("no price from Jupiter or the bonding curve");
     } catch (err) {
-      failed(err.message);
+      reasons.push(err.message);
     }
+    // Logged on the first failure and then every 10th, not on each retry.
+    const failures = refreshing.failed();
+    if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, reasons.join("; "));
   }
 
-  // Logged on the first failure and then every 10th, not on each retry.
-  function failed(reason) {
-    failures++;
-    failedAt = now();
-    if (failures === 1 || failures % 10 === 0) console.error(`AFUEL price refresh failed (${failures} in a row):`, reason);
+  function fresh(price) {
+    cache = { at: now(), ...price };
+    refreshing.worked();
   }
-
-  const backoffMs = () => (failures ? Math.min(BACKOFF_MAX_MS, REFRESH_MS * 2 ** (failures - 1)) : 0);
 
   /** Refreshes the cached price when it is older than a minute. Never throws. */
   async function ensurePrice() {
     if (!enabled || fixedUsd) return;
     if (cache && now() - cache.at < REFRESH_MS) return;
-    if (failures && now() - failedAt < backoffMs()) return;
+    if (refreshing.waiting()) return;
     inflight ??= refresh().finally(() => { inflight = null; });
     await inflight;
   }
@@ -279,7 +305,14 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     ensurePrice,
     usdPrice,
     priceFor,
-    status: () => (enabled ? { on: true, mint, discountPct, ...(cache ? { usd: cache.usd, source: cache.source, ageMs: now() - cache.at } : fixedUsd ? { usd: fixedUsd, source: "fixed" } : { usd: null }) } : { on: false }),
+    // offered: a 402 asked now has the AFUEL option (an older price is refreshed first, when the sources answer).
+    status: () => {
+      if (!enabled) return { on: false };
+      const out = { on: true, mint, discountPct, offered: usdPrice() !== null };
+      if (fixedUsd) return { ...out, usd: fixedUsd, source: "fixed" };
+      if (!cache) return { ...out, usd: null };
+      return { ...out, usd: cache.usd, source: cache.source, ...(cache.solPriceFrom ? { solPriceFrom: cache.solPriceFrom } : {}), ageMs: now() - cache.at };
+    },
     setPriceForTest: (usd) => { cache = usd === null ? null : { at: now(), usd, source: "test" }; },
   };
 }

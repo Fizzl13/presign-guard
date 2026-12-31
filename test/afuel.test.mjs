@@ -179,8 +179,10 @@ test("withHint keeps resource.description within CDP's 500 characters: full hint
 test('a failed price refresh backs off (1 min, doubling up to 10 min) instead of retrying on every request', async () => {
   let t = 1_000_000;
   let calls = 0;
+  let coinbase = 0;
   let ok = false;
   const fetchImpl = async (url) => {
+    if (url.includes('api.coinbase.com')) { coinbase++; return { ok: false, status: 429, json: async () => ({}) }; }
     calls++;
     if (!ok) return { ok: false, status: 429, json: async () => ({}) };
     return { ok: true, status: 200, json: async () => ({ [AFUEL_MINT]: { usdPrice: 0.00002 }, So11111111111111111111111111111111111111112: { usdPrice: 150 } }) };
@@ -207,6 +209,7 @@ test('a failed price refresh backs off (1 min, doubling up to 10 min) instead of
     for (let i = 0; i < 10; i++) { await afuel.priceFor(0.01); t += 10 * 60_000; }
     assert.equal(calls, 13, 'never more often than every 10 minutes');
     assert.equal(logged.filter((l) => /AFUEL price refresh failed/.test(l)).length, 2, 'logged on the 1st and 10th failure only');
+    assert.equal(coinbase, calls, 'the second source waits just as long');
     ok = true;
     t += 10 * 60_000;
     assert.ok(await afuel.priceFor(0.01), 'a price again once the API answers');
@@ -294,6 +297,7 @@ test('a refresh that finds no price at all (no Jupiter price, no curve) backs of
   let jupiter = 0;
   const fetchImpl = async (url) => {
     if (String(url).includes('jup.ag')) { jupiter++; return { ok: true, status: 200, json: async () => ({}) }; }
+    if (String(url).includes('coinbase.com')) return { ok: true, status: 200, json: async () => ({ data: { amount: '60', base: 'SOL', currency: 'USD' } }) };
     return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result: { value: [] } }) };
   };
   const errors = console.error;
@@ -307,5 +311,74 @@ test('a refresh that finds no price at all (no Jupiter price, no curve) backs of
     await afuel.priceFor(0.01);
     assert.equal(jupiter, 2);
     assert.ok(logged.some((l) => /no price from Jupiter or the bonding curve/.test(l)), 'logged');
+  } finally { console.error = errors; }
+});
+
+test('while Jupiter refuses, the SOL price comes from Coinbase and AFUEL stays on offer; Jupiter is asked again at its own pace', async () => {
+  const curve = Buffer.alloc(206);
+  curve.writeBigUInt64LE(1_000_000_000_000_000n, 8); // a billion tokens
+  curve.writeBigUInt64LE(32_000_000_000n, 16); // 32 SOL
+  let t = 1_000_000_000;
+  const asked = { jupiter: 0, coinbase: 0, rpc: 0 };
+  let jupiter = () => ({ ok: false, status: 429 });
+  let coinbase = () => ({ ok: true, status: 200, json: async () => ({ data: { amount: '59.08', base: 'SOL', currency: 'USD' } }) });
+  const fetchImpl = async (url) => {
+    const { host } = new URL(url);
+    if (host === 'api.jup.ag') { asked.jupiter++; return jupiter(); }
+    if (host === 'api.coinbase.com') { asked.coinbase++; return coinbase(); }
+    asked.rpc++;
+    return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: 1, result: { value: { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', data: [curve.toString('base64'), 'base64'] } } }) };
+  };
+  const errors = console.error;
+  const logged = [];
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    const afuel = createAfuel({ env: { AFUEL_PAYMENTS: 'on' }, fetchImpl, now: () => t });
+    assert.equal(afuel.status().offered, false, 'nothing read yet');
+    const atCoinbase = { asset: AFUEL_MINT, amount: afuelAmount(0.01, 32 / 1e9 * 59.08, 25) };
+    for (let minute = 0; minute <= 60; minute++) {
+      assert.deepEqual(await afuel.priceFor(0.01), atCoinbase, `minute ${minute}`);
+      const { offered, source, solPriceFrom, ageMs } = afuel.status();
+      assert.deepEqual({ offered, source, solPriceFrom, ageMs }, { offered: true, source: 'bonding-curve', solPriceFrom: 'coinbase', ageMs: 0 });
+      t += 60_000;
+    }
+    assert.equal(asked.coinbase, 61, 'once a minute');
+    assert.equal(asked.jupiter, 9, 'after 1, 2, 4, 8 and then every 10 minutes');
+    assert.deepEqual(logged, [], 'a price was found each time: nothing to report');
+
+    // Jupiter answers again: its SOL price is used, and Coinbase is left alone.
+    jupiter = () => ({ ok: true, status: 200, json: async () => ({ So11111111111111111111111111111111111111112: { usdPrice: 60 } }) });
+    t += 10 * 60_000;
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(await afuel.priceFor(0.01), { asset: AFUEL_MINT, amount: afuelAmount(0.01, 32 / 1e9 * 60, 25) });
+      assert.equal(afuel.status().solPriceFrom, 'jupiter');
+      t += 60_000;
+    }
+    assert.equal(asked.coinbase, 61);
+    assert.equal(asked.jupiter, 12, 'each minute again');
+
+    // Neither answers: the last price is used for five minutes and then AFUEL is out, with both reasons in the log.
+    jupiter = () => { throw new Error('Jupiter timed out'); };
+    coinbase = () => ({ ok: false, status: 503 });
+    for (let i = 0; i < 5; i++) { assert.ok(await afuel.priceFor(0.01), `${i + 1} minutes old`); t += 60_000; }
+    assert.equal(await afuel.priceFor(0.01), null);
+    assert.equal(afuel.status().offered, false);
+    assert.match(logged[0], /1 in a row\): Jupiter timed out; Coinbase price API HTTP 503/);
+  } finally { console.error = errors; }
+});
+
+test('a Coinbase answer that is not a SOL price in dollars gives no AFUEL price', async () => {
+  const errors = console.error;
+  console.error = () => {};
+  try {
+    for (const data of [undefined, null, {}, { amount: '59', base: 'SOL', currency: 'EUR' }, { amount: '59', base: 'BTC', currency: 'USD' }, ...['0', '-1', '', 'abc', 'Infinity', null].map((amount) => ({ amount, base: 'SOL', currency: 'USD' }))]) {
+      const asked = [];
+      const fetchImpl = async (url) => {
+        asked.push(new URL(url).host);
+        return url.includes('jup.ag') ? { ok: false, status: 429 } : { ok: true, status: 200, json: async () => ({ data }) };
+      };
+      assert.equal(await createAfuel({ env: { AFUEL_PAYMENTS: 'on' }, fetchImpl }).priceFor(0.01), null, JSON.stringify(data));
+      assert.deepEqual(asked, ['api.jup.ag', 'api.coinbase.com']);
+    }
   } finally { console.error = errors; }
 });
