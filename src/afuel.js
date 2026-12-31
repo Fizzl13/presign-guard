@@ -11,12 +11,15 @@
 // Only the HTTP paywall offers AFUEL (withAfuel on its routes, attach on its resource server); the MCP tools keep
 // their fixed accepts[].
 
+import { address, getAddressEncoder, getProgramDerivedAddress } from "@solana/kit";
+
 export const AFUEL_MINT = "8Qj1i5Q8DJ1HJW2rEpdzED47jNi2f5XvaqwykqQQpump";
 export const AFUEL_DECIMALS = 6;
 const SOL_MINT = "So11111111111111111111111111111111111111112";
 const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const REFRESH_MS = 60_000;
 const MAX_AGE_MS = 5 * 60_000;
+const QUOTE_MS = 10 * 60_000; // the 402 gives a buyer 5 minutes; twice that leaves room for asking again
 const BACKOFF_MAX_MS = 10 * 60_000;
 /** Marks the AFUEL options, so attach() can leave them out while there is no price. */
 const AFUEL_OPTION = Symbol.for("fizzl.afuel-option");
@@ -46,6 +49,16 @@ function asksForAfuel(context) {
   return values.some((v) => String(Array.isArray(v) ? v[0] : (v ?? "")).trim().toLowerCase() === "afuel");
 }
 
+/** The amount of AFUEL that the payment in this request names (x402 v2), or null. */
+function paidAmount(context, mint) {
+  const header = context?.adapter?.getHeader?.("payment-signature");
+  if (!header) return null;
+  try {
+    const { asset, amount } = JSON.parse(Buffer.from(String(Array.isArray(header) ? header[0] : header), "base64").toString("utf8")).accepted;
+    return asset === mint && typeof amount === "string" ? amount : null;
+  } catch { return null; }
+}
+
 /** AFUEL base units for a dollar price at a given AFUEL price in USD, after the discount; at least 1. */
 export function afuelAmount(usd, afuelUsd, discountPct) {
   const discounted = (usd * (100 - discountPct)) / 100;
@@ -63,8 +76,8 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
   let inflight = null;
   // After a failed refresh (e.g. the public RPC or Jupiter answering 429), wait before trying again: 1 minute, then
   // doubling up to 10 minutes. Without this every paid request started a new refresh while the cache was stale, a
-  // retry storm of three RPC calls each that kept the shared public RPC rate-limited (20 Dec 2026: 100+ 429s an hour
-  // on x402 Doctor, which has the same code).
+  // retry storm (three RPC calls each at the time, now one) that kept the shared public RPC rate-limited (20 Dec 2026:
+  // 100+ 429s an hour on x402 Doctor, which has the same code).
   let failures = 0;
   let failedAt = 0;
 
@@ -94,18 +107,12 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     return out;
   }
 
-  // The bonding curve is the pump.fun-owned owner of one of the mint's largest token accounts.
+  // The curve's address follows from the mint, so one plain account read is enough. (Until 31 Dec 2026 it was looked up
+  // through getTokenLargestAccounts, a call the public RPC refuses with 429 every time: AFUEL was not offered for days.)
   async function curvePrice() {
-    const largest = (await rpc("getTokenLargestAccounts", [mint]))?.value ?? [];
-    const holders = (await rpc("getMultipleAccounts", [largest.slice(0, 3).map((a) => a.address), { encoding: "jsonParsed" }]))?.value ?? [];
-    for (const h of holders) {
-      const owner = h?.data?.parsed?.info?.owner;
-      if (!owner) continue;
-      const acct = (await rpc("getAccountInfo", [owner, { encoding: "base64" }]))?.value;
-      if (acct?.owner !== PUMP_PROGRAM) continue;
-      return curvePriceSol(Buffer.from(acct.data[0], "base64"));
-    }
-    return null;
+    const [curve] = await getProgramDerivedAddress({ programAddress: address(PUMP_PROGRAM), seeds: ["bonding-curve", getAddressEncoder().encode(address(mint))] });
+    const acct = (await rpc("getAccountInfo", [curve, { encoding: "base64" }]))?.value;
+    return acct?.owner === PUMP_PROGRAM ? curvePriceSol(Buffer.from(acct.data[0], "base64")) : null;
   }
 
   async function refresh() {
@@ -159,6 +166,23 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
     return p ? { asset: mint, amount: afuelAmount(usd, p, discountPct) } : null;
   }
 
+  // The price moves every minute, and a payment has to name the amount of one of the options exactly. So what a 402 asked stays
+  // good for QUOTE_MS: for a buyer who signs slowly, and for one who paid, heard nothing and comes back with the same payment.
+  // Kept in memory: after a restart that buyer gets a new 402.
+  const quotes = new Map(); // "usd amount" -> until when
+  function quote(usd, { amount }) {
+    const at = now();
+    for (const [key, until] of quotes) if (until <= at) quotes.delete(key);
+    quotes.set(`${usd} ${amount}`, at + QUOTE_MS);
+  }
+  /** What this request has to pay: the amount its payment names, when a 402 asked that lately for the same dollar price. */
+  async function offerFor(usd, named) {
+    if (named && quotes.get(`${usd} ${named}`) > now()) return { asset: mint, amount: named };
+    const price = await priceFor(usd);
+    if (price) quote(usd, price);
+    return price;
+  }
+
   /** The AFUEL option next to a USDC-on-Solana option, or null when that option has no plain dollar price. */
   function optionFor(solanaOption) {
     const usd = usdOf(solanaOption.price);
@@ -172,7 +196,7 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
         if (!price) throw new Error("no fresh AFUEL price");
         return price;
       },
-      [AFUEL_OPTION]: () => priceFor(usd),
+      [AFUEL_OPTION]: (named) => offerFor(usd, named),
     };
   }
 
@@ -202,9 +226,10 @@ export function createAfuel({ env = process.env, fetchImpl = globalThis.fetch, n
       const kept = [];
       const afuelFirst = [];
       const wantsAfuel = asksForAfuel(context);
+      const named = paidAmount(context, mint);
       for (const option of options) {
         if (!option?.[AFUEL_OPTION]) { kept.push(option); continue; }
-        const price = await option[AFUEL_OPTION]();
+        const price = await option[AFUEL_OPTION](named);
         if (price) (wantsAfuel ? afuelFirst : kept).push({ scheme: option.scheme, network: option.network, payTo: option.payTo, price });
       }
       return build([...afuelFirst, ...kept], context);
