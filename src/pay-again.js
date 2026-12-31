@@ -15,6 +15,7 @@ function payAgain(window) {
   "use strict";
   var send = window.fetch.bind(window), ID = "payment-identifier", NAME = "fizzl-payment:";
   var FOR_MS = 180000, WAIT_MS = 10000, ANSWER_MS = 95000, LOOK_MS = 600000;
+  var BUSY = ["payment_in_use", "payment_id_in_use", "payment_open"];
   var wait = function (ms) { return new Promise(function (done) { window.setTimeout(done, ms); }); };
 
   // Storage can be off or full: then the payment is kept for as long as the page is open.
@@ -80,8 +81,8 @@ function payAgain(window) {
         var again = res.headers.get("retry-after"), service = res.headers.get("x-payment-retention") !== null;
         // An answer, or a clear no.
         if (res.ok || res.status === 402) return { res: res, over: true };
-        // Used, or nobody knows, and asking again right away won't help.
-        if (res.status === 409 && !again) return { res: res, over: false };
+        // Used, or nobody knows, and asking again right away won't help. Still being paid: that is a wait, also without its header.
+        if (res.status === 409 && !again && BUSY.indexOf((await said(res)).code) < 0) return { res: res, over: false };
         // What the service itself says of the request (it names what it keeps of a payment) comes without a charge. The rest is
         // what stands in front of it: a gateway, a limit.
         if (res.status !== 409 && (service || (!doubt && res.status < 502))) return { res: res, over: !doubt };
@@ -96,7 +97,10 @@ function payAgain(window) {
   async function said(res) {
     try { var body = await res.make().json(); return { code: body.code, text: typeof body.error === "string" ? body.error : typeof body.message === "string" ? body.message : "" }; } catch (e) { return { text: "" }; }
   }
-  var UNKNOWN = "It is still not known whether your payment went through. Please don't pay a second time somewhere else. Press the pay button again in ten minutes: your wallet asks for a signature again, but this page first looks at the payment you already sent. If you were charged and get no answer, write to frits@fizzl.eu.";
+  var LATER = " Press the pay button again in ten minutes: your wallet asks for a signature again, but this page first looks at the payment you already sent. If you were charged and get no answer, write to frits@fizzl.eu.";
+  var UNKNOWN = "It is still not known whether your payment went through. Please don't pay a second time somewhere else." + LATER;
+  // The service's own words, and when to come back while nobody knows.
+  var words = function (what) { return what.text ? what.text + (what.code === "payment_unknown" ? LATER : "") : UNKNOWN; };
   var LOOK = "\n\nLook in your wallet before you go on. If the money left, press Cancel and write to frits@fizzl.eu with the transaction.\n\nOnly press OK to pay now with a new payment.";
 
   // Which purchase it is: the same page and question, on whatever network it is paid (?pay= only chooses the page's network).
@@ -108,17 +112,17 @@ function payAgain(window) {
 
   async function pay(p, key) {
     try {
-      var earlier = store.get(key), last, words;
+      var earlier = store.get(key), last, what;
       if (earlier && earlier.payment !== p.payment) {
         last = await toTheEnd(earlier, true);
-        words = last.res ? await said(last.res) : { text: "" };
+        what = last.res ? await said(last.res) : { text: "" };
         if (last.res && last.res.ok) { store.end(key); return last.res; }
         if (!last.res || last.res.status === 409) {
           // Nobody knows: the person may, but not while that payment can still go through.
-          var unknown = !last.res || words.code === "payment_unknown";
-          if (unknown && window.Date.now() - earlier.at < LOOK_MS) throw new Error(words.text || UNKNOWN);
+          var unknown = !last.res || what.code === "payment_unknown";
+          if (unknown && window.Date.now() - earlier.at < LOOK_MS) throw new Error(words(what));
           say("");
-          if (!window.confirm((words.text || "An earlier payment for this was sent, and it is not known whether it went through.") + LOOK)) throw new Error("The new payment was not sent. " + (words.text || UNKNOWN));
+          if (!window.confirm((what.text || "An earlier payment for this was sent, and it is not known whether it went through.") + LOOK)) throw new Error("The new payment was not sent. If the earlier one did not leave your wallet, press the pay button again and choose OK, or open this page in a new tab.");
         } else if (last.res.status !== 402) return last.res; // it can't be sold right now: the new payment stays here, and the earlier one kept
       }
       // Kept before it is sent: a page that is closed in between still knows.
@@ -127,7 +131,7 @@ function payAgain(window) {
       last = await toTheEnd(p, false);
       if (last.over) store.end(key);
       if (!last.res) throw new Error(UNKNOWN);
-      if (last.res.status === 409) throw new Error((await said(last.res)).text || UNKNOWN);
+      if (last.res.status === 409) throw new Error(words(await said(last.res)));
       return last.res;
     } finally { say(""); }
   }

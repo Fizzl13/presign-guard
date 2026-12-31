@@ -321,9 +321,21 @@ test("pay again: nobody knows and asking won't help: no new payment, and no ques
   try {
     const unknown = async () => new Response(JSON.stringify({ error: "Not known.", code: "payment_unknown" }), { status: 409 });
     const w = page(s.base, { answers: unknown });
-    await assert.rejects(click(w, `${s.base}/a`), /^Error: Not known\.$/);
-    await assert.rejects(click(w, `${s.base}/a`), /^Error: Not known\.$/);
+    await assert.rejects(click(w, `${s.base}/a`), /^Error: Not known\. Press the pay button again in ten minutes/);
+    await assert.rejects(click(w, `${s.base}/a`), /^Error: Not known\. Press the pay button again in ten minutes/);
     assert.deepEqual([w.asked, w.asks.length, w.tab.size], [2, 0, 1]);
+  } finally { s.close(); }
+});
+
+test("pay again: still being paid is a wait, also when a relay in between dropped Retry-After; and the answer keeps its headers", async () => {
+  const s = await shop();
+  try {
+    for (const code of ["payment_in_use", "payment_id_in_use", "payment_open"]) {
+      const w = page(s.base, { answers: async (n) => (n === 1 ? new Response(JSON.stringify({ error: "Busy.", code }), { status: 409 }) : new Response("ok", { status: 200, headers: { "content-type": "text/plain", "payment-response": "abc" } })) });
+      const res = await click(w, `${s.base}/a`);
+      assert.deepEqual([res.status, res.headers.get("content-type"), res.headers.get("payment-response"), await res.text()], [200, "text/plain", "abc", "ok"]);
+      assert.deepEqual([w.asked, w.tab.size, w.asks.length], [2, 0, 0], code);
+    }
   } finally { s.close(); }
 });
 
