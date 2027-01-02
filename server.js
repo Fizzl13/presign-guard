@@ -487,7 +487,7 @@ app.use(errorReporter.expressHandler());
 errorReporter.installProcessHooks();
 
 // All headers of a request together. Node stops at 16 KB (431), and a payment with post-quantum signatures can be larger.
-http.createServer({ maxHeaderSize: 64 * 1024 }, app).listen(PORT, () => {
+http.createServer({ maxHeaderSize: 32 * 1024 }, app).listen(PORT, () => {
   console.log(`presign-guard on :${PORT} (${NETWORK}${MAINNET ? ", MAINNET" : ""})`);
   // BACKGROUND_JOBS=off: a second copy (the old host while moving) answers requests but pings no one and settles no
   // MPP sessions (src/mpp-session.js).
