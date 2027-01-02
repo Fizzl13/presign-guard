@@ -155,7 +155,7 @@ function attemptedNetwork(req) {
 // web browser, otherwise the first product token of the User-Agent (e.g.
 // "SmitheryBot/1.0", "python-requests/2.32", "node"). No IP addresses.
 function agentOf(userAgent) {
-  const ua = String(userAgent || '').trim();
+  const ua = String(userAgent || '').slice(0, 500).trim(); // the search below takes the square of its length
   if (!ua) return 'none';
   const bot = /([A-Za-z0-9._-]*(?:bot|crawler|spider|scan|monitor)[A-Za-z0-9._-]*)(?:\/[\w.-]+)?/i.exec(ua);
   if (bot) return clip(bot[0], 60);

@@ -205,3 +205,8 @@ test("usage log: whatever a payment header holds, the call is logged; and what c
   assert.deepEqual([...new Set(lines.map((l) => l.network))], [undefined, "__proto__", "base"], "only a network that is a name");
   assert.deepEqual(said, ["[usage-log] a call was not logged: not today"]);
 });
+
+test("agentOf searches only the first 500 characters of a user agent", async () => {
+  const { agentOf } = (await import("../src/usage-log.cjs")).default;
+  assert.equal(agentOf(`node ${"x ".repeat(300)}latebot/1.0`), "node");
+});
