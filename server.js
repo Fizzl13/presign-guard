@@ -6,6 +6,7 @@ import { createRefusalRoutes, PATH as REFUSAL_PATH } from "./src/refusal.js";
 import { createRefusalLog } from "./src/refusal-log.js";
 import { createErrorReporter } from "./src/error-report.js";
 import express from "express";
+import http from "node:http";
 import { securityHeaders } from "./src/security-headers.js";
 import { servePayAgain } from "./src/pay-again.js";
 import { securityTxtRoute } from "./src/security-txt.js";
@@ -485,8 +486,8 @@ const errorReporter = createErrorReporter({ dsn: process.env.SENTRY_DSN, service
 app.use(errorReporter.expressHandler());
 errorReporter.installProcessHooks();
 
-app.listen(PORT, (err) => {
-  if (err) throw err; // the port is taken: Express hands that to this function
+// All headers of a request together. Node stops at 16 KB (431), and a payment with post-quantum signatures can be larger.
+http.createServer({ maxHeaderSize: 64 * 1024 }, app).listen(PORT, () => {
   console.log(`presign-guard on :${PORT} (${NETWORK}${MAINNET ? ", MAINNET" : ""})`);
   // BACKGROUND_JOBS=off: a second copy (the old host while moving) answers requests but pings no one and settles no
   // MPP sessions (src/mpp-session.js).
